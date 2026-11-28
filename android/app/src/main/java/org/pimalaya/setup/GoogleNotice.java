@@ -80,8 +80,7 @@ final class GoogleNotice {
     /** The intro, a row per asked service, the card, then the fine print. */
     private static View body(Host host, Set<String> asked) {
         boolean mail = asked.contains(Oauth.GOOGLE_MAIL_SCOPE);
-        boolean list = asked.contains(Oauth.GOOGLE_CALENDAR_LIST_SCOPE);
-        boolean calendar = list || asked.contains(Oauth.GOOGLE_EVENTS_SCOPE);
+        boolean calendar = asked.contains(Oauth.GOOGLE_CALENDAR_SCOPE);
         boolean contacts = asked.contains(Oauth.GOOGLE_PEOPLE_SCOPE);
 
         LinearLayout column = new LinearLayout(host);
@@ -115,7 +114,7 @@ final class GoogleNotice {
         column.addView(card(host), spaced(host.dp(12), 0));
         // NOTE: the sign-in check reads an address only off the mailbox or
         // the calendar list (rust/src/account/identity.rs).
-        column.addView(fine(host, mail || list, calendar || contacts), spaced(host.dp(12), 0));
+        column.addView(fine(host, mail || calendar, calendar || contacts), spaced(host.dp(12), 0));
 
         ScrollView scroll = new ScrollView(host);
         scroll.addView(column);

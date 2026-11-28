@@ -24,10 +24,10 @@ use crate::{
 const MAIL_SCOPE: &str = "https://mail.google.com/";
 
 /// The calendar scopes, under which the primary calendar is the address: the
-/// calendar list's, and the full one older grants hold.
+/// full one, and the calendar list's older grants hold.
 const CALENDAR_SCOPES: [&str; 2] = [
-    "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
     "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 ];
 
 /// The hosts one token of that authorization server signs in to: its APIs,
@@ -254,9 +254,12 @@ mod tests {
         },
     };
 
-    /// The calendar scopes the app's Google client asks for.
-    const CALENDAR_GRANT: &str = "https://www.googleapis.com/auth/calendar.events \
-                                  https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+    /// The calendar scope the app's Google client asks for.
+    const CALENDAR_GRANT: &str = "https://www.googleapis.com/auth/calendar";
+
+    /// The calendar scopes earlier releases asked for.
+    const OLDER_CALENDAR_GRANT: &str = "https://www.googleapis.com/auth/calendar.events \
+                                        https://www.googleapis.com/auth/calendar.calendarlist.readonly";
 
     fn bases(bases: &[&str]) -> Vec<String> {
         bases.iter().map(|base| base.to_string()).collect()
@@ -335,8 +338,10 @@ mod tests {
             Identity::of(&calendar, CALENDAR_GRANT),
             Some(Identity::Calendar)
         );
-        let older = "https://www.googleapis.com/auth/calendar";
-        assert_eq!(Identity::of(&calendar, older), Some(Identity::Calendar));
+        assert_eq!(
+            Identity::of(&calendar, OLDER_CALENDAR_GRANT),
+            Some(Identity::Calendar)
+        );
         let events = "https://www.googleapis.com/auth/calendar.events";
         assert_eq!(Identity::of(&calendar, events), None);
 
@@ -381,29 +386,31 @@ mod tests {
         );
     }
 
-    /// A calendar grant reads its address off the calendar list, the one the
-    /// narrow scopes cover.
+    /// A calendar grant reads its address off the calendar list, under the
+    /// full scope or the older events and list.
     #[test]
     fn a_calendar_grant_for_another_address_is_refused() {
-        let mut client = Client::new(FakeServer::new(|request| {
-            assert_eq!(request.path, "/calendar/v3/users/me/calendarList/primary");
-            FakeResponse::json(200, &json!({ "id": "bob@gmail.com" }))
-        }));
+        for grant in [CALENDAR_GRANT, OLDER_CALENDAR_GRANT] {
+            let mut client = Client::new(FakeServer::new(|request| {
+                assert_eq!(request.path, "/calendar/v3/users/me/calendarList/primary");
+                FakeResponse::json(200, &json!({ "id": "bob@gmail.com" }))
+            }));
 
-        let check = client.check_grant(
-            &bases(&["google://alice@gmail.com"]),
-            CALENDAR_GRANT,
-            "token",
-            "alice@gmail.com",
-        );
+            let check = client.check_grant(
+                &bases(&["google://alice@gmail.com"]),
+                grant,
+                "token",
+                "alice@gmail.com",
+            );
 
-        assert_eq!(
-            check,
-            GrantCheck {
-                signed_as: Some("bob@gmail.com".into()),
-                refused: true,
-            }
-        );
+            assert_eq!(
+                check,
+                GrantCheck {
+                    signed_as: Some("bob@gmail.com".into()),
+                    refused: true,
+                }
+            );
+        }
     }
 
     #[test]

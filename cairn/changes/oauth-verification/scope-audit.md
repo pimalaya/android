@@ -15,11 +15,13 @@ Scope names drop the `https://www.googleapis.com/auth/` prefix; MGC is `https://
 | Domain | Today | Needed | Change |
 |---|---|---|---|
 | Mail | MGC | MGC | none: forced twice, see below |
-| Calendars | `calendar` | `calendar.events` + `calendar.calendarlist.readonly` | narrowed 2026-11-07 (narrow-google-calendar-scope) |
+| Calendars | `calendar` | `calendar.events` + `calendar.calendarlist.readonly` | narrowed 2026-11-07 (narrow-google-calendar-scope), moved back to `calendar` 2026-11-28 (google-calendar-full-scope) |
 | Tasks | `tasks` | `tasks` | none |
 | Contacts | `contacts` | `contacts` | none |
 
-Recommended final set, five scopes: MGC, `calendar.events`, `calendar.calendarlist.readonly`, `tasks`, `contacts`. No scope is requested and unused, none used without being requested, and no other Google API is called (no userinfo, openid, revocation, Play Services or Firebase).
+Recommended final set on 2026-11-07, five scopes: MGC, `calendar.events`, `calendar.calendarlist.readonly`, `tasks`, `contacts`. No scope is requested and unused, none used without being requested, and no other Google API is called (no userinfo, openid, revocation, Play Services or Firebase).
+
+Superseded on 2026-11-28 (owner, next-steps.md §3 D3; landed as google-calendar-full-scope): one broad scope per domain for the whole project, shared with its desktop clients, so release builds ask four scopes: MGC, `calendar`, `contacts`, `tasks`. For Android alone `calendar` is wider than its use (the pair still covers every call it makes); the project-level reason is the desktop clients. Grants holding the pair keep syncing until their next sign-in, which asks `calendar`. The halfway traps below were checked the same way in reverse: the identity check takes `calendar` or the calendar list's scope, `fixedScope` maps the pair to `calendar`, `covers` counts `calendar` as covering the pair, and the e2e token asks `calendar`.
 
 ## Mail
 

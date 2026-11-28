@@ -3574,7 +3574,8 @@ public final class OnboardingFlow {
             String asked = Oauth.fixedScope(shipped, Oauth.withTasks(shipped, scope));
             // NOTE: Google's consent page lets each permission be unticked,
             // so a domain is signed in only when its scopes come back, as
-            // asked: the full calendar scope a config names, narrowed.
+            // asked: an older grant's calendar events and list as the full
+            // calendar scope.
             Set<String> fixed = scopeSet(asked);
             for (Page member : group) {
                 Set<String> needs =

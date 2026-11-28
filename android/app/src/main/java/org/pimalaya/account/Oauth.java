@@ -79,18 +79,17 @@ public final class Oauth {
     /** Google Tasks, the task lists Google keeps apart from its calendars. */
     public static final String GOOGLE_TASKS_SCOPE = "https://www.googleapis.com/auth/tasks";
 
+    /** Google Calendar, every calendar the user can access. */
+    public static final String GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar";
+
     /**
-     * Google's full calendar scope, which io-pim-discovery names and older
-     * grants hold: the app asks for the two below in its place.
+     * The events of every calendar, which grants of earlier releases hold
+     * beside the list: the app asks for the full scope in their place.
      */
-    static final String GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar";
+    static final String GOOGLE_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events";
 
-    /** The events of every calendar the user can write to. */
-    public static final String GOOGLE_EVENTS_SCOPE =
-            "https://www.googleapis.com/auth/calendar.events";
-
-    /** The calendar list, which names the calendars and the primary one. */
-    public static final String GOOGLE_CALENDAR_LIST_SCOPE =
+    /** The calendar list, the events' partner in those older grants. */
+    static final String GOOGLE_CALENDAR_LIST_SCOPE =
             "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
 
     /**
@@ -100,8 +99,7 @@ public final class Oauth {
     private static final java.util.Set<String> GOOGLE_SCOPES =
             java.util.Set.of(
                     GOOGLE_MAIL_SCOPE,
-                    GOOGLE_EVENTS_SCOPE,
-                    GOOGLE_CALENDAR_LIST_SCOPE,
+                    GOOGLE_CALENDAR_SCOPE,
                     GOOGLE_TASKS_SCOPE,
                     GOOGLE_PEOPLE_SCOPE);
 
@@ -187,16 +185,17 @@ public final class Oauth {
 
     /**
      * A shipped client's scope: the requested one kept to the provider's set,
-     * Google's full calendar scope narrowed to the events and the list.
+     * an older grant's calendar events and list asked as the full calendar.
      */
     public static String fixedScope(Shipped client, String scope) {
         java.util.Set<String> allowed =
                 client == Shipped.GOOGLE ? GOOGLE_SCOPES : MICROSOFT_SCOPES;
         java.util.Set<String> kept = new java.util.LinkedHashSet<>();
         for (String part : scopes(scope)) {
-            if (client == Shipped.GOOGLE && part.equals(GOOGLE_CALENDAR_SCOPE)) {
-                kept.add(GOOGLE_EVENTS_SCOPE);
-                kept.add(GOOGLE_CALENDAR_LIST_SCOPE);
+            if (client == Shipped.GOOGLE
+                    && (part.equals(GOOGLE_EVENTS_SCOPE)
+                            || part.equals(GOOGLE_CALENDAR_LIST_SCOPE))) {
+                kept.add(GOOGLE_CALENDAR_SCOPE);
             } else if (allowed.contains(part)) {
                 kept.add(part);
             }
@@ -285,10 +284,16 @@ public final class Oauth {
     /**
      * Whether a grant of {@code granted} scopes covers all {@code wanted} ones.
      *
-     * <p>An unknown list on either side covers nothing.
+     * <p>An unknown list on either side covers nothing. Google's full calendar
+     * scope covers the events and the list an older grant holds.
      */
     static boolean covers(String granted, String wanted) {
         java.util.Set<String> want = scopes(wanted);
-        return granted != null && !want.isEmpty() && scopes(granted).containsAll(want);
+        java.util.Set<String> held = scopes(granted);
+        if (held.contains(GOOGLE_CALENDAR_SCOPE)) {
+            held.add(GOOGLE_EVENTS_SCOPE);
+            held.add(GOOGLE_CALENDAR_LIST_SCOPE);
+        }
+        return granted != null && !want.isEmpty() && held.containsAll(want);
     }
 }

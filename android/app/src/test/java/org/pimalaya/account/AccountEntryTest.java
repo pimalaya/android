@@ -177,4 +177,26 @@ public class AccountEntryTest {
         assertTrue(unrecorded.regrantable(google("new", GMAIL + " " + CONTACTS)).isEmpty());
         assertEquals(null, unrecorded.grantedScope(Oauth.GOOGLE_CLIENT_ID));
     }
+
+    /**
+     * A grant of the full calendar scope takes over a calendar an earlier
+     * release signed in with the events and the calendar list.
+     */
+    @Test
+    public void theFullCalendarTakesOverAnOlderEventsAndListGrant() {
+        String older =
+                "https://www.googleapis.com/auth/calendar.events"
+                        + " https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+        AccountEntry account =
+                AccountEntry.of(
+                        "jane@example.org",
+                        PimDomain.CALENDAR,
+                        "google://jane@example.org",
+                        google("calendar-consent", older));
+
+        AccountCredential full = google("full-consent", GMAIL + " " + CALENDAR);
+        AccountEntry connected = account.with(PimDomain.MAIL, "gmail://jane@example.org", full);
+
+        assertEquals(List.of(PimDomain.CALENDAR), connected.regrantable(full));
+    }
 }

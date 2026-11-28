@@ -268,3 +268,52 @@ Best regards,
 Clément Douin
 Pimalaya
 ```
+
+## 6. Data access justifications, both clients (2026-11-28)
+
+For the update of the Data Access page once the Android client asks `calendar` and the Desktop client joins (next-steps.md §7, step 6). Four scopes: `https://mail.google.com/`, `calendar`, `contacts`, `tasks`. Each paragraph names only uses filmed in one of the two videos; the bracketed part waits for unfog's Google Tasks backend and its clip, and goes if the desktop client ships without `tasks`.
+
+Restricted scopes:
+
+```text
+Pimalaya is open-source mail, contacts, calendar and task software with no server: an Android app (https://github.com/pimalaya/android, Android OAuth client) and command-line tools (https://github.com/pimalaya, Desktop OAuth client). Users read, search, compose, send, label, move, archive and delete their Gmail messages. The scope is needed for one reason no narrower scope covers: both clients delete a message for good when the user deletes it from Trash (Gmail API users.messages.delete), which gmail.modify does not permit. This is the "email client that allows users to compose, send, read, and process email via a user interface" use case of the Gmail API policy.
+```
+
+Sensitive scopes:
+
+```text
+Pimalaya syncs the user's Google calendars, contacts and tasks with the user's own device only. calendar: the command-line calendar client reaches Google Calendar over CalDAV, which refuses writes under every narrower scope we tried, alone or all together (calendar.readonly reads only; calendar.events, calendar.calendars, calendar.calendarlist and calendar.acls answer 403), and over the Calendar API it creates, shares and deletes calendars; in both clients users list, create, edit and delete events, recurring ones and attendees included. contacts: users list, create, edit and delete contacts and change their labels; contacts.readonly would make them read-only. tasks: users list, create, complete, edit and delete tasks in the Android app[ and the command-line task client]; tasks.readonly would make them read-only.
+```
+
+Check each box's length (under 1000 characters) before pasting: `wc -m` on the text.
+
+## 7. CASA with TAC Security (2026-11-28)
+
+Google's link leads to TAC's self-service portal, https://casa.tacsecurity.com/site/home ("ESOF AppSec ADA CASA"): register, sign the statement of work, upload the code, scans run there. Prices seen on 2026-11-28 (web search; the portal itself answers 403 to scripts): Basic, one AL1 assessment with two revalidation cycles and TAC's Letter of Validation, $675 per application on the portal ($540 in TAC's older FAQ); Premium, unlimited revalidation, $720 to $855. Questions about payment, scans or the letter go to casasupport@tacsecurity.com (TAC's FAQ).
+
+So the price needs no request; what does is what "per application" means here, before registering. To casasupport@tacsecurity.com, from the project's developer contact on pimalaya.org, English:
+
+```text
+Subject: CASA AL1 scope for Google Cloud project pimalaya-513918
+
+Hello,
+
+Google's Trust and Safety team asked us on 2026-11-15 for an ADA CASA AL1 assessment of Google Cloud project pimalaya-513918 (number 803561575535), due by 2027-02-12, for the restricted scope https://mail.google.com/. Before registering on casa.tacsecurity.com we have a few questions about scope.
+
+Pimalaya is open-source mail, contacts, calendar and task software, developed by a sole proprietor in France (https://pimalaya.org/). The Google project holds two OAuth clients:
+
+- an Android app (package org.pimalaya, Java with a Rust native library): https://github.com/pimalaya/android
+- a Desktop OAuth client shared by open-source command-line tools written in Rust, for Linux, macOS and Windows: https://github.com/pimalaya
+
+Neither has a server: both run the OAuth authorization code flow with PKCE on the user's device, call Google's APIs (and Gmail's IMAP and SMTP servers) directly from the device, and keep the data and the tokens only on the device. There is no backend, web app or API of ours.
+
+1. Does one Basic engagement cover the whole Google project, both OAuth clients, or is each client a separate "application" to pay for?
+2. Are command-line tools behind a Desktop OAuth client in scope of CASA, and how are they scanned (source code, binaries)?
+3. For the Android app, do you scan the APK, the source code, or both?
+4. How long from registration to the Letter of Validation, and the latest date to start that still meets 2027-02-12?
+
+Best regards,
+Clément Douin
+Pimalaya
+https://pimalaya.org/
+```

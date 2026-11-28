@@ -133,26 +133,44 @@ public class OauthTest {
     }
 
     /**
-     * Google's full calendar scope, which discovery names and older grants
-     * hold, is asked as the events and the calendar list, with the tasks.
+     * Google's calendars are asked as the full calendar scope, with the tasks,
+     * whether discovery names it or an older grant holds the events and the
+     * calendar list.
      */
     @Test
-    public void googlesCalendarIsAskedAsItsEventsAndItsList() {
+    public void googlesCalendarIsAskedAsTheFullScope() {
         String events = "https://www.googleapis.com/auth/calendar.events";
         String list = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
         String tasks = "https://www.googleapis.com/auth/tasks";
         Oauth.Shipped google = Oauth.Shipped.GOOGLE;
 
         assertEquals(
-                events + " " + list + " " + tasks,
+                CALENDAR + " " + tasks,
                 Oauth.fixedScope(google, Oauth.withTasks(google, CALENDAR)));
         assertEquals(
-                events + " " + list + " " + tasks,
+                CALENDAR + " " + tasks,
                 Oauth.fixedScope(google, Oauth.withTasks(google, events + " " + list)));
         assertEquals(
-                CALENDAR + " " + events + " " + list + " " + tasks,
+                GMAIL + " " + CALENDAR + " " + tasks + " " + CONTACTS,
+                Oauth.fixedScope(
+                        google,
+                        GMAIL + " " + events + " " + list + " " + tasks + " " + CONTACTS));
+        assertEquals(
+                events + " " + list + " " + tasks,
                 Oauth.domainScope(
-                        PimDomain.CALENDAR,
-                        GMAIL + " " + CALENDAR + " " + events + " " + list + " " + tasks));
+                        PimDomain.CALENDAR, GMAIL + " " + events + " " + list + " " + tasks));
+    }
+
+    /** The full calendar scope covers an older grant's events and list. */
+    @Test
+    public void theFullCalendarCoversTheOlderEventsAndList() {
+        String older =
+                GMAIL
+                        + " https://www.googleapis.com/auth/calendar.events"
+                        + " https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+
+        assertTrue(Oauth.covers(GMAIL + " " + CALENDAR, older));
+        assertFalse(Oauth.covers(CALENDAR, older));
+        assertFalse(Oauth.covers(older, GMAIL + " " + CALENDAR));
     }
 }

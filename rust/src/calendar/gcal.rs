@@ -77,7 +77,7 @@ pub struct Gcal<'c, H> {
 
 impl<H: Host> Gcal<'_, H> {
     /// The primary calendar's id, the address of the account it belongs to,
-    /// read off the calendar list: the calendar list's scope covers it.
+    /// read off the calendar list, which older grants' list scope covers too.
     pub fn primary_id(&mut self) -> Result<Option<String>, BridgeError> {
         let auth = HttpAuthBearer::new(self.token);
         let coroutine =

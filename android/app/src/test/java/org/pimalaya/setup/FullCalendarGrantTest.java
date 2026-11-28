@@ -41,11 +41,12 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 
 /**
- * A Google calendar signing in again asks for its events and its calendar
- * list, not every calendar, and lands only when both come back.
+ * A Google calendar an earlier release granted its events and its calendar
+ * list signs in again asking the full calendar scope, and lands only when it
+ * comes back.
  */
 @RunWith(RobolectricTestRunner.class)
-public class NarrowCalendarGrantTest {
+public class FullCalendarGrantTest {
     private static final String ALICE = "alice@gmail.com";
     private static final String CALENDAR = "https://www.googleapis.com/auth/calendar";
     private static final String EVENTS = "https://www.googleapis.com/auth/calendar.events";
@@ -69,8 +70,8 @@ public class NarrowCalendarGrantTest {
         io.setAccessible(true);
         io.set(host, new Parked());
 
-        // NOTE: a grant from before the app narrowed its calendar scope.
-        String older = CALENDAR + " " + TASKS;
+        // NOTE: a grant from the releases that asked the events and the list.
+        String older = EVENTS + " " + LIST + " " + TASKS;
         PimdirDb pimdir = new PimdirDb(context);
         store = new SecureStore(context);
         store.connect(
@@ -107,18 +108,19 @@ public class NarrowCalendarGrantTest {
     }
 
     @Test
-    public void theGrantAsksForTheEventsAndTheListInPlaceOfEveryCalendar() {
+    public void theGrantAsksForEveryCalendarInPlaceOfTheEventsAndTheList() {
         host.findViewById(R.id.signin_continue).performClick();
         GoogleNoticeTest.agree();
 
         Intent browser = Shadows.shadowOf(host).getNextStartedActivity();
         String scope = browser.getData().getQueryParameter("scope");
         List<String> asked = Arrays.asList(scope.split("[ +]"));
-        assertTrue(scope, asked.containsAll(List.of(EVENTS, LIST, TASKS)));
-        assertFalse(scope, asked.contains(CALENDAR));
+        assertTrue(scope, asked.containsAll(List.of(CALENDAR, TASKS)));
+        assertFalse(scope, asked.contains(EVENTS));
+        assertFalse(scope, asked.contains(LIST));
     }
 
-    /** The older grant's full calendar scope does not ride into the token. */
+    /** The older grant's events and list do not ride into the token. */
     @Test
     public void theGrantDoesNotTakeBackTheOlderGrantsScopes() {
         host.findViewById(R.id.signin_continue).performClick();
@@ -129,13 +131,13 @@ public class NarrowCalendarGrantTest {
         assertEquals(url, null, browser.getData().getQueryParameter("include_granted_scopes"));
     }
 
-    /** The user unticked the calendar list on Google's consent page. */
+    /** The user unticked the calendar on Google's consent page. */
     @Test
-    public void aGrantWithoutTheCalendarListLeavesTheCalendarOut() {
+    public void aGrantWithoutTheCalendarLeavesTheCalendarOut() {
         host.findViewById(R.id.signin_continue).performClick();
         GoogleNoticeTest.agree();
 
-        String granted = EVENTS + " " + TASKS;
+        String granted = TASKS;
         flow.land(ALICE, null, tokens("new", granted), grant(granted));
 
         AccountEntry stored = AccountEntry.find(store.loadAll(), ALICE);
