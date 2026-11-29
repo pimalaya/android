@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Added
 
+- Added finger-tracked drawer opening from a rightward swipe on all five main tabs, without taking vertical scrolling or pull-to-refresh gestures.
 - Added mail, contacts, calendars, tasks and files in one app, merged across accounts.
 - Added IMAP and SMTP, JMAP, Microsoft Graph, the Gmail API, CardDAV, CalDAV, the Google People, Calendar and Tasks APIs, and Microsoft To Do.
 - Added automatic setup from an email address or a domain.
