@@ -12,7 +12,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
-<androidx.drawerlayout.widget.DrawerLayout
+<org.pimalaya.ui.SwipeDrawerLayout
     android:id="@+id/drawer"
     android:layout_width="match_parent"
     android:layout_height="match_parent">
@@ -1284,7 +1284,7 @@
 
     </LinearLayout>
 
-</androidx.drawerlayout.widget.DrawerLayout>
+</org.pimalaya.ui.SwipeDrawerLayout>
 
     <!-- One account's settings: same overlay treatment, but above the
          DrawerLayout, so the drawer's account rows raise it over the
