@@ -99,7 +99,7 @@ Every crate keeps a `client` feature pulling neither a std client nor pimalaya-s
 
 Gaps and moving parts:
 
-1. `jmap_blob_download` (io-jmap src/rfc8620/blob_download.rs:102) always sends `Authorization` and fails a redirect with `UnexpectedRedirect`, never asking `HttpRedirectDecide`. cairn/spec/network-trust.md requires a download redirected to a CDN to be followed without the token (pump 4 does it with `CrossOrigin::Anonymous`). Question 4.
+1. `jmap_blob_download` (io-jmap src/rfc8620/blob_download.rs:102) always sends `Authorization` and fails a redirect with `UnexpectedRedirect`, never asking `HttpRedirectDecide`. cairn/spec/network-trust.md requires a download redirected to a CDN to be followed without the token (pump 4 does it with `CrossOrigin::Anonymous`). Question 4. Closed upstream on 2026-12-07: io-jmap 65a4bdd asks `HttpRedirectDecide` for a download (with io-http 3b6785f never following a redirect leaving https), and `Jmap::download` calls `jmap_blob_download` once, the pump deciding by `Redirects` with `CrossOrigin::Anonymous`.
 2. The audit lane (~/code/pimalaya/.lanes/audit-2026-12-06) still moves APIs before the libraries' 1.0.0: a base crate io-google under the four Google crates (their `SendError` and `ApiError` types, which error.rs downcasts and client/throttle.rs parses), one error type per protocol, the query module in io-http. A port started before they land redoes error.rs and five connectors.
 3. io-free's requests spec says a host SHALL offer the ALPN protocols a TLS session asks. Transport.java offers none, and the platform API to do so needs Android 10 while `minSdk` is 26 [E]. Question 5.
 
@@ -209,7 +209,7 @@ The 28 files weigh one io-imap, but call sites are rewritten, not coroutines: sp
 
 - Question 1 is answered by the owner's word, relayed by the planning session: "sur des branches coroutine-v2 comme himalaya". The port runs now, on git pins, on a `coroutine-v2` branch, as Himalaya's did; step 0 (the throwaway spike) is folded into step B.
 - So deny.toml opens its sources to the pimalaya GitHub organisation (`allow-org = { github = ["pimalaya"] }`) and rust/Cargo.toml carries a `[patch.crates-io]` block of git pins. Both live on the `coroutine-v2` branch only and never reach master: the squash of step E removes the pins and restores `allow-git = []` alone, released 1.0.0 crates in their place (risk 10).
-- The glue workarounds stay as they are, the blob download redirect of client/jmap.rs included: no library change is decided.
+- The glue workarounds stay as they are, the blob download redirect of client/jmap.rs included: no library change is decided. Superseded later on 2026-12-07: the owner granted the io-jmap fix, and the download redirect loop is gone (see gap 1).
 - Questions 2 to 7 take the recommendation as a default, to be confirmed by the owner: Java's pool and client/throttle.rs kept (2), no client trait pair (3), the CDN download followed by glue until io-jmap asks `HttpRedirectDecide` (4), no ALPN (5), master's head as the baseline with `error` texts excluded (6), the live check left to the owner (7).
 
 ## Owner points from the step D review, 2026-12-07

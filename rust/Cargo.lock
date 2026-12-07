@@ -621,7 +621,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#d720c51fa8e057cefeb02c5e9af89f5f5ffcbc11"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#3b6785fe56658a23b8728b8a018328b361a9f893"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -650,7 +650,7 @@ dependencies = [
 [[package]]
 name = "io-jmap"
 version = "0.11.1"
-source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#ab3114b14ab4d4e4197603f212a839d1e1e956d3"
+source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#65a4bdd4d08aa1c3e6cb7658224ae8ad31c5c91e"
 dependencies = [
  "ical-rs",
  "io-free",

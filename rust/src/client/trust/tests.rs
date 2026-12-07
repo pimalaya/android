@@ -125,13 +125,20 @@ fn a_redirect_on_the_same_server_keeps_the_credential() {
 }
 
 /// A redirect from https to http is refused before anything is sent.
+///
+/// io-http refuses it before asking the bridge, so the error is the
+/// library's unexpected redirect.
 #[test]
 fn a_redirect_to_plain_http_is_refused() {
     let mut client = Client::new(Scripted::new(&[&moved("http://dav.example.org/")]));
 
     let err = principal(&mut client).unwrap_err();
 
-    assert!(err.message.contains("unencrypted"), "{}", err.message);
+    assert!(
+        err.message.contains("unexpected redirect to http://"),
+        "{}",
+        err.message
+    );
     assert_eq!(client.host.writes.len(), 1);
 }
 
@@ -187,8 +194,46 @@ fn a_blob_download_follows_a_cdn_without_the_token() {
     assert!(!client.host.writes[1].1.contains("token"));
 }
 
+/// A download redirected on its own origin keeps the token, and a chain
+/// that left the origin does not get it back when it returns.
+#[test]
+fn a_blob_download_keeps_the_token_on_its_origin_only() {
+    let mut client = Client::new(Scripted::new(&[
+        "HTTP/1.1 302 Found\r\nLocation: /download/a1/b2\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: https://cdn.example.net/b2\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: https://api.example.org/download/a1/b3\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nblob",
+    ]));
+    let start: Url = "https://api.example.org/download/a1/b1".parse().unwrap();
+    let auth = SecretString::from("Bearer token");
+
+    let out = Jmap {
+        client: &mut client,
+        session_url: start.clone(),
+        auth: Auth::Bearer("token"),
+    }
+    .download(&start, &auth)
+    .unwrap();
+
+    assert_eq!(out, b"blob");
+    assert_eq!(
+        client.host.writes[1].0,
+        "https://api.example.org/download/a1/b2"
+    );
+    assert!(client.host.authorized(1));
+    assert!(!client.host.authorized(2));
+    assert_eq!(
+        client.host.writes[3].0,
+        "https://api.example.org/download/a1/b3"
+    );
+    assert!(!client.host.authorized(3));
+}
+
 /// A download redirected without end stops after the bound, its hops off
-/// the credential's origin included: the chain is its only bound.
+/// the credential's origin included.
+///
+/// io-jmap stops the sixth redirect itself, at the same bound as the
+/// bridge's chain, so the error is the library's unexpected redirect.
 #[test]
 fn an_endless_download_redirect_stops_after_five_hops() {
     let looping = moved("https://cdn.example.net/b1");
@@ -205,7 +250,7 @@ fn an_endless_download_redirect_stops_after_five_hops() {
     .unwrap_err();
 
     assert!(
-        err.message.contains("Too many redirects"),
+        err.message.contains("unexpected redirect"),
         "{}",
         err.message
     );
@@ -213,6 +258,9 @@ fn an_endless_download_redirect_stops_after_five_hops() {
 }
 
 /// Even without its token, a download is not followed to plain http.
+///
+/// io-jmap refuses it before asking the bridge, so the error is the
+/// library's unexpected redirect.
 #[test]
 fn a_blob_download_is_not_followed_to_plain_http() {
     let mut client = Client::new(Scripted::new(&[&moved("http://cdn.example.net/b1")]));
@@ -227,7 +275,11 @@ fn a_blob_download_is_not_followed_to_plain_http() {
     .download(&start, &auth)
     .unwrap_err();
 
-    assert!(err.message.contains("unencrypted"), "{}", err.message);
+    assert!(
+        err.message.contains("unexpected redirect to http://"),
+        "{}",
+        err.message
+    );
     assert_eq!(client.host.writes.len(), 1);
 }
 

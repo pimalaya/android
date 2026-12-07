@@ -21,21 +21,12 @@ use std::{
 };
 
 use io_free::io::Io;
-use io_http::{
-    coroutine::{Http, HttpSendParams},
-    rfc9110::{
-        request::HttpRequest,
-        send::{HTTP_DEFAULT_MAX_BODY_LEN, HttpRedirect},
-    },
-};
+use io_http::{coroutine::Http, rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN};
 use io_jmap::{
     calendars::JMAP_CALENDARS_CAPABILITY,
     rfc8620::{
-        blob_download::{JmapBlobDownloadError, jmap_blob_download},
-        changes::*,
-        error::JmapMethodError,
-        session::JmapSession,
-        session_get::jmap_session_get,
+        blob_download::jmap_blob_download, changes::*, error::JmapMethodError,
+        session::JmapSession, session_get::jmap_session_get,
     },
     rfc8621::{JMAP_MAIL_CAPABILITY, email_submission::JMAP_SUBMISSION_CAPABILITY},
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::changes::*},
@@ -50,10 +41,10 @@ use url::Url;
 use crate::{
     client::{
         Auth, Client, Host,
-        http::HttpWay,
-        trust::{CrossOrigin, Redirects},
+        http::{HttpKey, HttpRedirectRule, HttpWay},
+        trust::CrossOrigin,
     },
-    error::{BridgeError, coroutine_error, host_failure},
+    error::{BridgeError, coroutine_error},
     mail::listing::JMAP_PAGE,
 };
 
@@ -97,7 +88,7 @@ impl<H: Host> Jmap<'_, H> {
     }
 
     /// Fetches and caches the session resource, following redirects on
-    /// its origin ([`Redirects`]).
+    /// its origin ([`Redirects`](crate::client::trust::Redirects)).
     ///
     /// A bare origin triggers /.well-known/jmap discovery.
     fn fetch_session(&mut self) -> Result<JmapSession, BridgeError> {
@@ -169,49 +160,23 @@ impl<H: Host> Jmap<'_, H> {
             .http(HttpWay::fixed(api_url.as_str()), coroutine)
     }
 
-    /// A blob from `url`, its redirects taken by [`Redirects`]: to another
-    /// origin (a CDN) without the credential, never to plain http.
+    /// A blob from `url`, its redirects decided by [`Redirects`]: to
+    /// another origin (a CDN) without the credential, never off https.
     ///
-    /// io-jmap fails a download's redirect rather than asking the host
-    /// about it, so the bridge follows it, the hops past the credential's
-    /// origin as bare `GET`s.
+    /// io-jmap asks the bridge about each redirect, so every hop is a
+    /// request of the coroutine on its own URL's stream.
+    ///
+    /// [`Redirects`]: crate::client::trust::Redirects
     pub fn download(&mut self, url: &Url, auth: &SecretString) -> Result<Vec<u8>, BridgeError> {
-        let mut chain = Redirects::new(url, CrossOrigin::Anonymous);
-        let mut from = url.clone();
-
-        loop {
-            let to = match chain.credentialed() {
-                true => {
-                    let download = jmap_blob_download(IO, auth, &from, HTTP_DEFAULT_MAX_BODY_LEN);
-                    match self.try_run(&from, download)? {
-                        Ok(blob) => return Ok(blob),
-                        Err(JmapBlobDownloadError::UnexpectedRedirect(to)) => to,
-                        Err(err) => return Err(coroutine_error(&err)),
-                    }
-                }
-                false => {
-                    let params = HttpSendParams::new(HttpRequest::get(from.clone()));
-                    let response = match self.client.http_send(HttpWay::request(), params) {
-                        Ok(response) => response,
-                        Err(err) => match host_failure(&err) {
-                            Some(failure) => return Err(failure.clone()),
-                            None => return Err(coroutine_error(&err)),
-                        },
-                    };
-                    match HttpRedirect::from_response(&from, &response) {
-                        Some(redirect) => redirect.url,
-                        None if response.status.is_success() => return Ok(response.body),
-                        None => {
-                            let err = JmapBlobDownloadError::HttpStatus(*response.status);
-                            return Err(coroutine_error(&err));
-                        }
-                    }
-                }
-            };
-
-            chain.follow(&from, &to)?;
-            from = to;
-        }
+        let way = HttpWay {
+            key: HttpKey::Request,
+            throttled: true,
+            redirect: HttpRedirectRule::Trust(CrossOrigin::Anonymous),
+        };
+        let download = pin!(jmap_blob_download(IO, auth, url, HTTP_DEFAULT_MAX_BODY_LEN));
+        self.client
+            .http(way, download)?
+            .map_err(|err| coroutine_error(&err))
     }
 }
 
