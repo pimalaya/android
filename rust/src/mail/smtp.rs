@@ -11,28 +11,40 @@
 //! the plain socket carries the greeting, `EHLO` and `STARTTLS` and nothing
 //! else, the transport upgrading it before anything is authenticated.
 
-use core::fmt::{Display, Formatter, Result as FmtResult};
+use core::{
+    error::Error,
+    fmt::{Display, Formatter, Result as FmtResult},
+    future::Future,
+    pin::{Pin, pin},
+};
 
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::{Handle, NetYield},
+    pump::{Pump, PumpState},
+};
 use io_smtp::{
-    coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-    message::{SmtpMessageSend, SmtpMessageSendError, SmtpMessageSendOptions},
-    rfc3207::starttls::SmtpStartTls,
+    coroutine::{Smtp, SmtpYield},
+    message::{SmtpMessageSendError, SmtpMessageSendOptions, smtp_message_send},
+    rfc3207::starttls::smtp_start_tls,
     rfc5321::{
         SmtpEhloDomain, SmtpForwardPath, SmtpLocalPart, SmtpMailbox, SmtpReversePath,
-        SmtpSyntaxError, data::SmtpDataError, ehlo::SmtpEhlo, greeting::SmtpGreetingGet,
-        mail::SmtpMailError, quit::SmtpQuit, rcpt::SmtpRcptError,
+        SmtpSyntaxError, data::SmtpDataError, ehlo::smtp_ehlo, greeting::smtp_greeting_get,
+        quit::smtp_quit,
     },
     sasl::{
-        auth_plain::{SmtpAuthPlain, SmtpAuthPlainOptions},
-        auth_xoauth2::{SmtpAuthXoauth2, SmtpAuthXoauth2Options},
+        auth_plain::{SmtpAuthPlainOptions, smtp_auth_plain},
+        auth_xoauth2::{SmtpAuthXoauth2Options, smtp_auth_xoauth2},
     },
+    send::{SMTP_MAX_REPLY_LEN, SmtpCommandError, SmtpCommandFailure},
 };
 use secrecy::SecretString;
 use url::Url;
 
 use crate::{
     client::{Auth, Client, Host, url_user},
-    error::BridgeError,
+    error::{BridgeError, chain, host_failure},
     mail::compose::Composed,
 };
 
@@ -43,10 +55,27 @@ use crate::{
 /// what this is rather than claiming a domain that does not exist.
 const EHLO_DOMAIN: &str = "pimalaya.android";
 
+/// The token every SMTP coroutine of a session runs over.
+const IO: Io<Smtp> = Io::new();
+
+/// The session's one stream: the transport's connection on its URL.
+const STREAM: Handle = Handle(0);
+
+/// The size the read buffer starts at, in octets.
+const READ_BUFFER_SIZE: usize = 4 * 1024;
+
 /// One SMTP session: the call's client and the URL its socket is keyed by.
 pub struct SmtpSession<'a, H> {
     client: &'a mut Client<H>,
     url: String,
+    /// The octets read past the last reply, the next command's.
+    buffer: ReadBuffer,
+    /// Whether the data's final `.` is on its way: past it, a failure with
+    /// no reply cannot tell a message taken from one unseen.
+    handed_over: bool,
+    /// The last octets written, so a final `.` line split across two
+    /// writes is seen.
+    tail: Vec<u8>,
 }
 
 impl<'a, H: Host> SmtpSession<'a, H> {
@@ -55,28 +84,55 @@ impl<'a, H: Host> SmtpSession<'a, H> {
         Self {
             client,
             url: url.to_string(),
+            buffer: ReadBuffer::new(READ_BUFFER_SIZE, 2 * SMTP_MAX_REPLY_LEN),
+            handed_over: false,
+            tail: Vec::new(),
         }
     }
 
-    /// Runs a coroutine to completion over the client's stream for the URL.
-    fn run<C, T, E>(&mut self, mut coroutine: C) -> Result<T, BridgeError>
+    /// Runs a coroutine to completion over the client's stream for the URL,
+    /// the transport's failure as it came and the coroutine's read as its
+    /// chain of messages.
+    fn run<T, E>(&mut self, coroutine: impl Future<Output = Result<T, E>>) -> Result<T, BridgeError>
     where
-        C: SmtpCoroutine<Yield = SmtpYield, Return = Result<T, E>>,
-        E: core::fmt::Display,
+        E: Error + 'static,
     {
-        let mut arg: Option<Vec<u8>> = None;
+        self.pump(pin!(coroutine))
+            .map_err(|err| match host_failure(&err) {
+                Some(wire) => wire.clone(),
+                None => chain(&err).into(),
+            })
+    }
+
+    /// Runs a coroutine to its end, the network answered over the client on
+    /// the session's URL, noting when a write hands the message over.
+    fn pump<T, E>(
+        &mut self,
+        coroutine: Pin<&mut dyn Future<Output = Result<T, E>>>,
+    ) -> Result<T, E> {
+        let Self {
+            client,
+            url,
+            buffer,
+            handed_over,
+            tail,
+        } = self;
+        let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffer);
 
         loop {
-            match coroutine.resume(arg.as_deref()) {
-                SmtpCoroutineState::Complete(Ok(value)) => return Ok(value),
-                SmtpCoroutineState::Complete(Err(err)) => return Err(err.to_string().into()),
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    arg = Some(self.client.read(&self.url)?);
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: SmtpYield::Net(ask),
+                    answer,
+                } => {
+                    if let NetYield::Write((_, bytes)) = &ask {
+                        tail.extend_from_slice(&bytes[bytes.len().saturating_sub(5)..]);
+                        *handed_over |= handed(tail);
+                        tail.drain(..tail.len().saturating_sub(4));
+                    }
+                    client.answer(url, ask, answer);
                 }
-                SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                    self.client.write(&self.url, &bytes)?;
-                    arg = None;
-                }
+                PumpState::Complete(output) => return output,
             }
         }
     }
@@ -87,43 +143,45 @@ impl<'a, H: Host> SmtpSession<'a, H> {
     /// AUTH PLAIN for a password, as on the IMAP side, and XOAUTH2 for a
     /// token as the user the URL names.
     fn connect(&mut self, auth: &Auth) -> Result<(), BridgeError> {
-        self.run(SmtpGreetingGet::new())?;
-        self.run(SmtpEhlo::new(domain()))?;
+        self.run(smtp_greeting_get(IO, STREAM))?;
+        self.run(smtp_ehlo(IO, STREAM, &domain()))?;
 
         if self.url.starts_with("smtp://") {
             // NOTE: RFC 3207 section 6 forbids anything past the 220, so
             // more is an injection, refused before it crosses the upgrade.
-            let trailing = self.run(SmtpStartTls::new())?;
-            if !trailing.is_empty() {
-                return Err("SMTP server sent data past its STARTTLS reply".into());
-            }
+            self.run(smtp_start_tls(IO, STREAM))?;
             self.client.starttls(&self.url)?;
             // NOTE: the session restarts with the upgrade (RFC 3207
             // section 4.2), so the server is asked again what it offers.
-            self.run(SmtpEhlo::new(domain()))?;
+            self.run(smtp_ehlo(IO, STREAM, &domain()))?;
         }
 
         let password = SecretString::from(auth.secret().to_string());
         let signed = match *auth {
             Auth::Bearer(_) => {
                 let user = url_user(&self.url)?;
-                self.run(SmtpAuthXoauth2::new(
+                let options = SmtpAuthXoauth2Options::default();
+                self.run(smtp_auth_xoauth2(
+                    IO,
+                    STREAM,
                     &user,
                     &password,
-                    domain(),
-                    SmtpAuthXoauth2Options::default(),
+                    &domain(),
+                    &options,
                 ))
-                .map(|_| ())
             }
-            Auth::Basic { login, .. } => self
-                .run(SmtpAuthPlain::new(
-                    None::<&str>,
+            Auth::Basic { login, .. } => {
+                let options = SmtpAuthPlainOptions::default();
+                self.run(smtp_auth_plain(
+                    IO,
+                    STREAM,
+                    None,
                     login,
                     &password,
-                    domain(),
-                    SmtpAuthPlainOptions::default(),
+                    &domain(),
+                    &options,
                 ))
-                .map(|_| ()),
+            }
         };
 
         // NOTE: the credential refused, the 401 of the HTTP backends as IMAP's.
@@ -137,8 +195,9 @@ impl<'a, H: Host> SmtpSession<'a, H> {
     /// Hands one composed message over, then closes the session.
     ///
     /// The envelope is the composition's, as headers name no blind copy. The
-    /// loop is spelled out, not [`Self::run`], so the failure stays typed: the
-    /// queue parks or retries, and a string cannot say which.
+    /// send is pumped apart, not through [`Self::run`], so the failure stays
+    /// typed: the queue parks or retries, and a string cannot say which. A
+    /// refusal is the verdict even when the transport then lost the `RSET`.
     fn submit(&mut self, composed: &Composed) -> Result<(), SmtpSendError> {
         // NOTE: no later try spells an address better, so the row is parked.
         let unspelled = |err: BridgeError| SmtpSendError::Refused(err.message);
@@ -150,39 +209,25 @@ impl<'a, H: Host> SmtpSession<'a, H> {
             recipients.push(SmtpForwardPath::from(recipient));
         }
 
-        let mut send = SmtpMessageSend::new(
-            SmtpReversePath::from(sender),
-            recipients,
-            composed.message.clone(),
-            SmtpMessageSendOptions::default(),
-        );
-        let mut arg: Option<Vec<u8>> = None;
-        // NOTE: set once the data's final `.` is on its way: past it, a
-        // failure with no reply cannot tell a message taken from one unseen.
-        let mut handed_over = false;
+        let sender = SmtpReversePath::from(sender);
+        let options = SmtpMessageSendOptions::default();
+        let message = &composed.message;
+        let send = smtp_message_send(IO, STREAM, &sender, &recipients, message, &options);
 
-        loop {
-            match send.resume(arg.as_deref()) {
-                SmtpCoroutineState::Complete(Ok(_)) => break,
-                SmtpCoroutineState::Complete(Err(err)) => return Err(refusal(err, handed_over)),
-                SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                    let read = self.client.read(&self.url);
-                    arg = Some(read.map_err(|err| SmtpSendError::lost(err, handed_over))?);
-                }
-                SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                    handed_over |= handed(&bytes);
-                    self.client
-                        .write(&self.url, &bytes)
-                        .map_err(|err| SmtpSendError::lost(err, handed_over))?;
-                    arg = None;
-                }
-            }
+        self.handed_over = false;
+        self.tail.clear();
+        if let Err(err) = self.pump(pin!(send)) {
+            let wire = host_failure(&err).filter(|_| reply_code(&err) == 0);
+            return Err(match wire.cloned() {
+                Some(wire) => SmtpSendError::lost(wire, self.handed_over),
+                None => refusal(err, self.handed_over),
+            });
         }
 
         // NOTE: QUIT, as the transport pools by origin and the next send
         // would meet a connection the server half forgot. The message was
         // accepted: a failed QUIT is no failed send, which would resend it.
-        if let Err(err) = self.run(SmtpQuit::new()) {
+        if let Err(err) = self.run(smtp_quit(IO, STREAM)) {
             log::debug!("quit after an accepted message failed: {err}");
         }
         Ok(())
@@ -197,7 +242,7 @@ impl<'a, H: Host> SmtpSession<'a, H> {
     /// connection is in no known state.
     fn abandon(&mut self, err: &SmtpSendError) {
         if !err.is_uncertain()
-            && let Err(quit) = self.run(SmtpQuit::new())
+            && let Err(quit) = self.run(smtp_quit(IO, STREAM))
         {
             log::debug!("quit after a failed send failed: {quit}");
         }
@@ -276,10 +321,39 @@ impl Display for SmtpSendError {
 /// reply code is no verdict: a retry before the message was
 /// `handed_over`, uncertain after.
 fn refusal(err: SmtpMessageSendError, handed_over: bool) -> SmtpSendError {
-    let code = match &err {
-        SmtpMessageSendError::MailFrom(SmtpMailError::Rejected { code, .. })
+    let code = reply_code(&err);
+    let text = match &err {
+        SmtpMessageSendError::ResetFailed { failure, .. } => {
+            format!("{}, and the RSET after it failed", chain(&**failure))
+        }
+        err => chain(err),
+    };
+
+    if (500..600).contains(&code) && names_a_sending_limit(&text) {
+        SmtpSendError::Transient(text)
+    } else if (500..600).contains(&code) {
+        SmtpSendError::Refused(text)
+    } else if code == 0 {
+        SmtpSendError::lost(text, handed_over)
+    } else {
+        SmtpSendError::Transient(text)
+    }
+}
+
+/// The reply code a send was refused with, that of the refusal an RSET
+/// followed, 0 for none.
+fn reply_code(err: &SmtpMessageSendError) -> u16 {
+    match err {
+        SmtpMessageSendError::MailFrom(SmtpCommandError {
+            failure: SmtpCommandFailure::Rejected { code, .. },
+            ..
+        })
         | SmtpMessageSendError::RcptTo {
-            error: SmtpRcptError::Rejected { code, .. },
+            error:
+                SmtpCommandError {
+                    failure: SmtpCommandFailure::Rejected { code, .. },
+                    ..
+                },
             ..
         }
         | SmtpMessageSendError::Data(SmtpDataError::CommandRejected { code, .. })
@@ -289,22 +363,20 @@ fn refusal(err: SmtpMessageSendError, handed_over: bool) -> SmtpSendError {
             let codes = refusals.iter().map(|refusal| refusal.code);
             codes.min().unwrap_or(0)
         }
-        SmtpMessageSendError::MailFrom(SmtpMailError::Send(_))
+        SmtpMessageSendError::ResetFailed { failure, .. } => reply_code(failure),
+        SmtpMessageSendError::MailFrom(SmtpCommandError {
+            failure: SmtpCommandFailure::Send(_),
+            ..
+        })
         | SmtpMessageSendError::RcptTo {
-            error: SmtpRcptError::Send(_),
+            error:
+                SmtpCommandError {
+                    failure: SmtpCommandFailure::Send(_),
+                    ..
+                },
             ..
         }
         | SmtpMessageSendError::Data(_) => 0,
-    };
-
-    if (500..600).contains(&code) && names_a_sending_limit(&err.to_string()) {
-        SmtpSendError::Transient(err.to_string())
-    } else if (500..600).contains(&code) {
-        SmtpSendError::Refused(err.to_string())
-    } else if code == 0 {
-        SmtpSendError::lost(err, handed_over)
-    } else {
-        SmtpSendError::Transient(err.to_string())
     }
 }
 
@@ -373,7 +445,7 @@ pub fn check<H: Host>(client: &mut Client<H>, url: &Url, auth: &Auth) -> Result<
     session.connect(auth)?;
     // NOTE: as after a send, so the pooled connection is not left half
     // open; the credential was taken, which is all this asks.
-    if let Err(err) = session.run(SmtpQuit::new()) {
+    if let Err(err) = session.run(smtp_quit(IO, STREAM)) {
         log::debug!("quit after a sign-in check failed: {err}");
     }
     Ok(())
@@ -399,10 +471,11 @@ pub fn send<H: Host>(
 
 #[cfg(test)]
 mod tests {
+    use io_free::io::WRITE_CHUNK;
     use io_smtp::{
         message::{SmtpMessageSendError, SmtpMessageSendRefusal},
-        rfc5321::{SmtpForwardPath, data::SmtpDataError, mail::SmtpMailError, rcpt::SmtpRcptError},
-        send::SmtpCommandSendError,
+        rfc5321::{SmtpForwardPath, data::SmtpDataError},
+        send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
     };
 
     use std::collections::VecDeque;
@@ -426,10 +499,13 @@ mod tests {
     /// The server refusing one recipient with `code`.
     fn rcpt_refused(address: &'static str, code: u16) -> SmtpMessageSendError {
         SmtpMessageSendError::RcptTo {
-            forward_path: SmtpForwardPath::from(mailbox(address).unwrap()),
-            error: SmtpRcptError::Rejected {
-                code,
-                message: "No such recipient".into(),
+            forward_path: Box::new(SmtpForwardPath::from(mailbox(address).unwrap())),
+            error: SmtpCommandError {
+                command: "RCPT TO",
+                failure: SmtpCommandFailure::Rejected {
+                    code,
+                    message: "No such recipient".into(),
+                },
             },
         }
     }
@@ -548,9 +624,12 @@ mod tests {
 
     #[test]
     fn a_4yz_reply_asks_for_the_same_message_later() {
-        let err = SmtpMessageSendError::MailFrom(SmtpMailError::Rejected {
-            code: 450,
-            message: "Mailbox busy".into(),
+        let err = SmtpMessageSendError::MailFrom(SmtpCommandError {
+            command: "MAIL FROM",
+            failure: SmtpCommandFailure::Rejected {
+                code: 450,
+                message: "Mailbox busy".into(),
+            },
         });
 
         assert!(
@@ -615,6 +694,15 @@ mod tests {
         commands: Vec<String>,
         /// How many connections were opened.
         connections: usize,
+        /// The command, or `.` for the data, the server answers nothing.
+        mute: Option<&'static str>,
+        /// What the client wrote past its last complete line.
+        partial: String,
+        /// What `RSET` answers: `lost` for a connection the transport loses,
+        /// `closed` for one the server ends.
+        rset: Option<&'static str>,
+        /// Whether the next read fails, the connection lost.
+        lost: bool,
     }
 
     impl Scripted {
@@ -622,12 +710,26 @@ mod tests {
             if self.data {
                 if line == "." {
                     self.data = false;
+                    if self.mute == Some(".") {
+                        return "";
+                    }
                     return "250 2.0.0 queued\r\n";
                 }
                 return "";
             }
             self.commands.push(line.to_string());
             let verb = line.split([' ', ':']).next().unwrap_or_default();
+            if self
+                .mute
+                .is_some_and(|mute| verb.eq_ignore_ascii_case(mute))
+            {
+                return "";
+            }
+            if let Some(rset) = self.rset.filter(|_| verb.eq_ignore_ascii_case("RSET")) {
+                self.lost = rset == "lost";
+                self.ended = rset == "closed";
+                return if self.lost || self.ended { "" } else { rset };
+            }
             match verb.to_ascii_uppercase().as_str() {
                 "EHLO" => "250-smtp.example.org\r\n250 AUTH PLAIN\r\n",
                 "AUTH" => "235 2.7.0 accepted\r\n",
@@ -652,6 +754,10 @@ mod tests {
 
     impl Host for Scripted {
         fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
+            if self.lost {
+                self.lost = false;
+                return Err("Connection reset".into());
+            }
             if !self.open {
                 self.open = true;
                 self.ended = false;
@@ -669,9 +775,11 @@ mod tests {
         }
 
         fn write(&mut self, _url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            for line in text.split_terminator("\r\n") {
-                let reply = self.answer(line);
+            self.partial.push_str(&String::from_utf8_lossy(bytes));
+            while let Some((line, rest)) = self.partial.split_once("\r\n") {
+                let (line, rest) = (line.to_string(), rest.to_string());
+                self.partial = rest;
+                let reply = self.answer(&line);
                 self.pending.extend(reply.as_bytes());
             }
             Ok(())
@@ -687,6 +795,7 @@ mod tests {
             self.open = false;
             self.data = false;
             self.pending.clear();
+            self.partial.clear();
         }
 
         fn starttls(&mut self, _url: &str) -> Result<(), BridgeError> {
@@ -729,6 +838,101 @@ mod tests {
             client.host.commands.last().map(String::as_str),
             Some("QUIT")
         );
+    }
+
+    /// A reply the transport loses past the final dot leaves no telling
+    /// whether the server took the message; lost at the envelope, nothing
+    /// was handed over and the message waits.
+    #[test]
+    fn a_reply_lost_to_the_transport_is_uncertain_past_the_data_alone() {
+        let url = Url::parse("smtps://jane@smtp.example.org").unwrap();
+        let auth = Auth::Basic {
+            login: "jane",
+            password: "secret",
+        };
+        let lost = |mute| {
+            let server = Scripted {
+                mute: Some(mute),
+                ..Default::default()
+            };
+            let mut client = Client::new(server);
+            send(&mut client, &url, &auth, &to("bob@example.org")).unwrap_err()
+        };
+
+        let data = lost(".");
+        let rcpt = lost("RCPT");
+
+        assert!(data.is_uncertain(), "{data}");
+        assert!(!rcpt.is_uncertain() && !rcpt.is_permanent(), "{rcpt}");
+    }
+
+    /// A sending limit refused at `RCPT`, the `RSET` after it unread: the
+    /// limit is read in the refusal, and the message waits.
+    #[test]
+    fn a_sending_limit_behind_a_failed_rset_keeps_the_message_queued() {
+        let url = Url::parse("smtps://jane@smtp.example.org").unwrap();
+        let auth = Auth::Basic {
+            login: "jane",
+            password: "secret",
+        };
+        let server = Scripted {
+            rset: Some("closed"),
+            ..Default::default()
+        };
+        let mut client = Client::new(server);
+
+        let limited = send(&mut client, &url, &auth, &to("limited@example.org")).unwrap_err();
+
+        assert!(
+            !limited.is_permanent() && !limited.is_uncertain(),
+            "{limited}"
+        );
+    }
+
+    /// A recipient refused for good, the `RSET` after it lost by the
+    /// transport: the refusal is the verdict, and the message is parked.
+    #[test]
+    fn a_refusal_behind_an_rset_the_transport_lost_is_parked() {
+        let url = Url::parse("smtps://jane@smtp.example.org").unwrap();
+        let auth = Auth::Basic {
+            login: "jane",
+            password: "secret",
+        };
+        let server = Scripted {
+            rset: Some("lost"),
+            ..Default::default()
+        };
+        let mut client = Client::new(server);
+
+        let refused = send(&mut client, &url, &auth, &to("refused@example.org")).unwrap_err();
+
+        assert!(refused.is_permanent(), "{refused}");
+    }
+
+    /// A message whose final `.` line is split across two writes is handed
+    /// over all the same: a reply lost past it is uncertain.
+    #[test]
+    fn a_final_dot_split_across_writes_hands_the_message_over() {
+        let url = Url::parse("smtps://jane@smtp.example.org").unwrap();
+        let auth = Auth::Basic {
+            login: "jane",
+            password: "secret",
+        };
+        let mut composed = to("bob@example.org");
+        let filler = WRITE_CHUNK - composed.message.len() - 1;
+        let body = composed.message.len() - b"hi\r\n".len();
+        composed
+            .message
+            .splice(body..body, core::iter::repeat_n(b'x', filler));
+        let server = Scripted {
+            mute: Some("."),
+            ..Default::default()
+        };
+        let mut client = Client::new(server);
+
+        let lost = send(&mut client, &url, &auth, &composed).unwrap_err();
+
+        assert!(lost.is_uncertain(), "{lost}");
     }
 
     /// A 5yz naming a sending limit (Gmail's 5.4.5, Microsoft's 5.7.232 and

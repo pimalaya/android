@@ -3,22 +3,27 @@
 //! The [`Msgraph`] backend: the runners and the JSON batching that the
 //! contact, calendar and mail Graph verbs share.
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
-use io_msgraph::{
-    coroutine::*,
-    v1::{
-        rest::batch::{
-            MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatch, MsgraphBatchRequest, MsgraphBatchResponse,
-        },
-        send::{MSGRAPH_API_BASE, MsgraphSendError, MsgraphSendOutput},
+use core::future::Future;
+use std::pin::pin;
+
+use io_free::io::Io;
+use io_http::coroutine::Http;
+use io_msgraph::v1::{
+    rest::batch::{
+        MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponse, msgraph_batch,
     },
+    send::{MSGRAPH_API_BASE, MsgraphSendError, MsgraphSendOutput},
 };
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    client::{Client, Host},
+    client::{Auth, Client, Host, http::HttpWay},
     error::{BridgeError, coroutine_error},
 };
+
+/// The vocabulary token of every Graph coroutine.
+pub const IO: Io<Http> = Io::new();
 
 /// A Microsoft account's Graph API, signed in to with an OAuth 2.0 token.
 pub struct Msgraph<'c, H> {
@@ -26,16 +31,13 @@ pub struct Msgraph<'c, H> {
     pub token: &'c str,
 }
 
-/// Graph coroutine runners, routing every yield to the Graph origin.
+/// Graph coroutine runners, every request on the Graph origin's stream.
 impl<H: Host> Msgraph<'_, H> {
     /// Runs a Microsoft Graph coroutine to completion.
-    pub fn run<C, T>(&mut self, coroutine: C) -> Result<T, BridgeError>
-    where
-        C: MsgraphCoroutine<
-                Yield = MsgraphYield,
-                Return = Result<MsgraphSendOutput<T>, MsgraphSendError>,
-            >,
-    {
+    pub fn run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<MsgraphSendOutput<T>, MsgraphSendError>>,
+    ) -> Result<T, BridgeError> {
         self.try_run(coroutine)?
             .map_err(|err| coroutine_error(&err))
     }
@@ -43,31 +45,20 @@ impl<H: Host> Msgraph<'_, H> {
     /// [`Self::run`] keeping Graph's own error inside the transport's.
     ///
     /// A caller can then tell its status apart (an expired delta link).
-    pub fn try_run<C, T>(
+    pub fn try_run<T>(
         &mut self,
-        mut coroutine: C,
-    ) -> Result<Result<T, MsgraphSendError>, BridgeError>
-    where
-        C: MsgraphCoroutine<
-                Yield = MsgraphYield,
-                Return = Result<MsgraphSendOutput<T>, MsgraphSendError>,
-            >,
-    {
-        let mut arg: Option<Vec<u8>> = None;
+        coroutine: impl Future<Output = Result<MsgraphSendOutput<T>, MsgraphSendError>>,
+    ) -> Result<Result<T, MsgraphSendError>, BridgeError> {
+        let coroutine = pin!(coroutine);
+        let output = self
+            .client
+            .http(HttpWay::fixed(MSGRAPH_API_BASE), coroutine)?;
+        Ok(output.map(|output| output.response))
+    }
 
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                MsgraphCoroutineState::Complete(Ok(output)) => return Ok(Ok(output.response)),
-                MsgraphCoroutineState::Complete(Err(err)) => return Ok(Err(err)),
-                MsgraphCoroutineState::Yielded(MsgraphYield::WantsRead) => {
-                    arg = Some(self.client.http_read(MSGRAPH_API_BASE)?);
-                }
-                MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes)) => {
-                    self.client.http_write(MSGRAPH_API_BASE, &bytes)?;
-                    arg = None;
-                }
-            }
-        }
+    /// The `Authorization` value of the account's token.
+    pub fn auth(&self) -> SecretString {
+        Auth::Bearer(self.token).authorization()
     }
 }
 
@@ -78,8 +69,8 @@ impl<H: Host> Msgraph<'_, H> {
         &mut self,
         requests: &[MsgraphBatchRequest],
     ) -> Result<Vec<MsgraphBatchResponse>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphBatch::new(&auth, requests).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_batch(IO, &auth, requests);
         Ok(self.run(coroutine)?.responses)
     }
 }

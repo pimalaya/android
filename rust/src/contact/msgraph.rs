@@ -10,32 +10,29 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
-use io_msgraph::{
-    coroutine::*,
-    v1::{
-        rest::users::{
-            contact_folders::{
-                MsgraphContactFolder,
-                child_folders::MsgraphContactChildFoldersList,
-                list::{MsgraphContactFoldersList, MsgraphContactFoldersListResponse},
-            },
-            contacts::{
-                MsgraphContact,
-                create::MsgraphContactCreate,
-                delete::MsgraphContactDelete,
-                delta::{MsgraphContactsDelta, MsgraphContactsDeltaResponse},
-                get::MsgraphContactGet,
-                list::{
-                    MsgraphContactsList, MsgraphContactsListParams, MsgraphContactsListResponse,
-                },
-                update::MsgraphContactUpdate,
-                vcard::MSGRAPH_CONTACT_STASH_EXPAND,
-            },
+use core::future::Future;
+
+use io_msgraph::v1::{
+    rest::users::{
+        contact_folders::{
+            MsgraphContactFolder,
+            child_folders::msgraph_contact_child_folder_list,
+            list::{MsgraphContactFolderListResponse, msgraph_contact_folder_list},
         },
-        send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput},
+        contacts::{
+            MsgraphContact,
+            create::msgraph_contact_create,
+            delete::msgraph_contact_delete,
+            delta::{MsgraphContactDeltaResponse, msgraph_contact_delta},
+            get::msgraph_contact_get,
+            list::{MsgraphContactListParams, MsgraphContactListResponse, msgraph_contact_list},
+            update::msgraph_contact_update,
+            vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+        },
     },
+    send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send},
 };
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -43,13 +40,13 @@ use url::Url;
 use crate::{
     client::{
         Host,
-        msgraph::{Msgraph, alone, batched, graph_url, parse_graph_url},
+        msgraph::{IO, Msgraph, alone, batched, graph_url, parse_graph_url},
     },
     contact::{
         Addressbook, Card, CardDelta,
         push::{PushChange, PushOutcome, rejected, required},
     },
-    error::{BridgeError, coroutine_error, graph_refuses},
+    error::{BridgeError, chain, coroutine_error, graph_refuses},
     offline::default_role,
 };
 
@@ -66,7 +63,7 @@ impl<H: Host> Msgraph<'_, H> {
     /// A book is keyed by its folder's id, never by its name. URLs are left
     /// empty for the caller, which alone knows the account.
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
 
         let mut books = vec![graph_default_book()];
         let mut parents: VecDeque<Option<String>> = VecDeque::from([None]);
@@ -75,13 +72,11 @@ impl<H: Host> Msgraph<'_, H> {
             let params = Default::default();
             let page = match &parent {
                 None => {
-                    let coroutine = MsgraphContactFoldersList::new(&auth, "me", &params)
-                        .map_err(|err| err.to_string())?;
+                    let coroutine = msgraph_contact_folder_list(IO, &auth, "me", &params);
                     self.run(coroutine)?
                 }
                 Some(id) => {
-                    let coroutine = MsgraphContactChildFoldersList::new(&auth, "me", id, &params)
-                        .map_err(|err| err.to_string())?;
+                    let coroutine = msgraph_contact_child_folder_list(IO, &auth, "me", id, &params);
                     self.run(coroutine)?
                 }
             };
@@ -113,8 +108,8 @@ impl<H: Host> Msgraph<'_, H> {
     /// Every folder of a contact folder listing, following its next links.
     fn contact_folder_pages(
         &mut self,
-        auth: &HttpAuthBearer,
-        mut page: MsgraphContactFoldersListResponse,
+        auth: &SecretString,
+        mut page: MsgraphContactFolderListResponse,
     ) -> Result<Vec<MsgraphContactFolder>, BridgeError> {
         let mut folders = Vec::new();
 
@@ -123,8 +118,9 @@ impl<H: Host> Msgraph<'_, H> {
             match page.next_link {
                 Some(next) => {
                     let url = parse_graph_url(&next)?;
-                    page = self.run(MsgraphSend::<MsgraphContactFoldersListResponse>::get(
-                        auth, url,
+                    let request = MsgraphRequest::get(auth, url);
+                    page = self.run(msgraph_send::<_, MsgraphContactFolderListResponse>(
+                        IO, request,
                     ))?;
                 }
                 None => break,
@@ -137,16 +133,15 @@ impl<H: Host> Msgraph<'_, H> {
     /// Lists the contacts of the folder, an empty id naming the default
     /// Contacts folder.
     pub fn list_cards(&mut self, folder: &str) -> Result<Vec<Card>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let folder = (!folder.is_empty()).then_some(folder);
 
-        let params = MsgraphContactsListParams {
+        let params = MsgraphContactListParams {
             top: Some(100),
             expand: Some(MSGRAPH_CONTACT_STASH_EXPAND),
             ..Default::default()
         };
-        let coroutine = MsgraphContactsList::new(&auth, "me", folder, &params)
-            .map_err(|err| err.to_string())?;
+        let coroutine = msgraph_contact_list(IO, &auth, "me", folder, &params, None);
         let mut page = self.run(coroutine)?;
 
         let mut cards = Vec::new();
@@ -156,7 +151,8 @@ impl<H: Host> Msgraph<'_, H> {
             match page.next_link {
                 Some(next) => {
                     let url = parse_graph_url(&next)?;
-                    page = self.run(MsgraphSend::<MsgraphContactsListResponse>::get(&auth, url))?;
+                    let request = MsgraphRequest::get(&auth, url);
+                    page = self.run(msgraph_send::<_, MsgraphContactListResponse>(IO, request))?;
                 }
                 None => break,
             }
@@ -169,11 +165,10 @@ impl<H: Host> Msgraph<'_, H> {
     /// default one), under the id Graph assigns.
     pub fn create_card(&mut self, folder: &str, vcard: &str) -> Result<Card, BridgeError> {
         let contact = MsgraphContact::create_from_vcard(vcard)?;
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let folder = (!folder.is_empty()).then_some(folder);
 
-        let coroutine = MsgraphContactCreate::new(&auth, "me", folder, &contact)
-            .map_err(|err| err.to_string())?;
+        let coroutine = msgraph_contact_create(IO, &auth, "me", folder, &contact);
         let mut created = self.run(coroutine)?;
 
         // NOTE: create responses cannot $expand, so the stash just sent
@@ -185,9 +180,9 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// Reads the Graph contact `id` as a vCard.
     pub fn read_card(&mut self, id: &str) -> Result<Card, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphContactGet::new(&auth, "me", id, Some(MSGRAPH_CONTACT_STASH_EXPAND))
-            .map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let expand = Some(MSGRAPH_CONTACT_STASH_EXPAND);
+        let coroutine = msgraph_contact_get(IO, &auth, "me", id, expand);
         Ok(graph_card(self.run(coroutine)?))
     }
 
@@ -249,10 +244,9 @@ impl<H: Host> Msgraph<'_, H> {
             Some(base) => MsgraphContact::update_from_vcard(vcard, base)?,
             None => MsgraphContact::create_from_vcard(vcard)?,
         };
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
 
-        let coroutine =
-            MsgraphContactUpdate::new(&auth, "me", id, &contact).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_contact_update(IO, &auth, "me", id, &contact);
         let mut updated = self.run(coroutine)?;
 
         // NOTE: update responses cannot $expand, so the full stash
@@ -300,9 +294,8 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// Deletes the Graph contact `id`.
     pub fn delete_card(&mut self, id: &str) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphContactDelete::new(&auth, "me", id).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_contact_delete(IO, &auth, "me", id);
         self.run(coroutine)?;
 
         Ok(())
@@ -323,7 +316,7 @@ impl<H: Host> Msgraph<'_, H> {
         folder: &str,
         changes: &[PushChange],
     ) -> Result<Vec<PushOutcome>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let create_url = if folder.is_empty() {
             "/me/contacts".to_string()
         } else {
@@ -385,8 +378,9 @@ impl<H: Host> Msgraph<'_, H> {
 
             let url = parse_graph_url(&format!("{MSGRAPH_API_BASE}$batch"))?;
             let batch = GraphBatch { requests };
-            let coroutine = MsgraphSend::<GraphBatchReplies>::post_json(&auth, url, &batch)
-                .map_err(|err| err.to_string())?;
+            let request =
+                MsgraphRequest::post_json(&auth, url, &batch).map_err(|err| chain(&err))?;
+            let coroutine = msgraph_send::<_, GraphBatchReplies>(IO, request);
             let out = self.run(coroutine)?;
 
             let mut replies: BTreeMap<String, GraphBatchReply> = out
@@ -449,17 +443,17 @@ impl<H: Host> Msgraph<'_, H> {
         folder: &str,
         delta_link: Option<&str>,
     ) -> Result<Option<CardDelta>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let folder = (!folder.is_empty()).then_some(folder);
 
         let first = match delta_link {
             Some(link) => {
                 let url = parse_graph_url(link)?;
-                self.run_delta(MsgraphSend::get(&auth, url))?
+                self.run_delta(msgraph_send(IO, MsgraphRequest::get(&auth, url)))?
             }
             None => {
-                let coroutine = MsgraphContactsDelta::new(&auth, "me", folder, Some("changeKey"))
-                    .map_err(|err| err.to_string())?;
+                let select = Some("changeKey");
+                let coroutine = msgraph_contact_delta(IO, &auth, "me", folder, select, None);
                 self.run_delta(coroutine)?
             }
         };
@@ -496,10 +490,11 @@ impl<H: Host> Msgraph<'_, H> {
             match page.next_link {
                 Some(next) => {
                     let url = parse_graph_url(&next)?;
-                    page = match self.run_delta(MsgraphSend::get(&auth, url))? {
-                        Some(page) => page,
-                        None => return Ok(None),
-                    };
+                    page =
+                        match self.run_delta(msgraph_send(IO, MsgraphRequest::get(&auth, url)))? {
+                            Some(page) => page,
+                            None => return Ok(None),
+                        };
                 }
                 None => break,
             }
@@ -510,16 +505,12 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// Runs one delta request, an expired link (HTTP 410) as [`None`]:
     /// [`Self::run`] erases the status the fallback needs.
-    fn run_delta<C>(
+    fn run_delta(
         &mut self,
-        coroutine: C,
-    ) -> Result<Option<MsgraphContactsDeltaResponse>, BridgeError>
-    where
-        C: MsgraphCoroutine<
-                Yield = MsgraphYield,
-                Return = Result<MsgraphSendOutput<MsgraphContactsDeltaResponse>, MsgraphSendError>,
-            >,
-    {
+        coroutine: impl Future<
+            Output = Result<MsgraphSendOutput<MsgraphContactDeltaResponse>, MsgraphSendError>,
+        >,
+    ) -> Result<Option<MsgraphContactDeltaResponse>, BridgeError> {
         match self.try_run(coroutine)? {
             Ok(page) => Ok(Some(page)),
             Err(err) if err.status() == Some(410) => Ok(None),
@@ -573,14 +564,14 @@ fn graph_default_book() -> Addressbook {
 impl<H: Host> Msgraph<'_, H> {
     /// Reads one contact, its stash expanded.
     fn contact(&mut self, id: &str) -> Result<MsgraphContact, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphContactGet::new(&auth, "me", id, Some(MSGRAPH_CONTACT_STASH_EXPAND))
-            .map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let expand = Some(MSGRAPH_CONTACT_STASH_EXPAND);
+        let coroutine = msgraph_contact_get(IO, &auth, "me", id, expand);
         self.run(coroutine)
     }
 }
 
-/// The address one contact is read at: the read [`MsgraphContactGet`]
+/// The address one contact is read at: the read [`msgraph_contact_get`]
 /// sends, its stash expanded.
 fn contact_url(id: &str) -> Result<Url, BridgeError> {
     let mut url = graph_url(&format!("me/contacts/{id}"))?;
@@ -641,12 +632,9 @@ mod tests {
 
     use std::collections::{BTreeMap, BTreeSet};
 
-    use io_msgraph::{
-        coroutine::{MsgraphCoroutine, MsgraphCoroutineState, MsgraphYield},
-        v1::rest::batch::{
-            MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponse,
-            MsgraphBatchResponses,
-        },
+    use io_msgraph::v1::rest::batch::{
+        MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponse,
+        MsgraphBatchResponses,
     };
     use serde_json::{Value, json};
 
@@ -654,7 +642,7 @@ mod tests {
         account::{Account, Backend},
         client::{
             Auth, Client,
-            fake::{FakeRequest, FakeResponse, FakeServer},
+            fake::{FakeOnce, FakeRequest, FakeResponse, FakeServer},
             msgraph::relative,
         },
         contact::{CardUpdate, Contacts, msgraph::*},
@@ -961,23 +949,26 @@ mod tests {
     }
 
     /// The path and query a coroutine's request line asks for.
-    fn requested<C>(mut coroutine: C) -> String
-    where
-        C: MsgraphCoroutine<Yield = MsgraphYield>,
-    {
-        match coroutine.resume(None) {
-            MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes)) => {
-                let request = String::from_utf8(bytes).unwrap();
-                let line = request.lines().next().unwrap();
-                line.split(' ').nth(1).unwrap().to_owned()
-            }
-            _ => panic!("no request"),
-        }
+    fn requested<T>(
+        coroutine: impl Future<Output = Result<MsgraphSendOutput<T>, MsgraphSendError>>,
+    ) -> String {
+        let mut client = Client::new(FakeOnce::new(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        ));
+        let mut msgraph = Msgraph {
+            client: &mut client,
+            token: "token",
+        };
+        let _ = msgraph.try_run(coroutine);
+
+        let request = String::from_utf8(client.host.written).unwrap();
+        let line = request.lines().next().expect("no request");
+        line.split(' ').nth(1).unwrap().to_owned()
     }
 
     #[test]
     fn a_batched_read_asks_what_the_single_read_asks() {
-        let auth = HttpAuthBearer::new("token");
+        let auth = Auth::Bearer("token").authorization();
         let ids = ["AAMk-1=", "AAMkAGI2_x-y=="];
 
         let mut asked = BTreeSet::new();
@@ -992,10 +983,8 @@ mod tests {
         .unwrap();
 
         for id in ids {
-            let single = requested(
-                MsgraphContactGet::new(&auth, "me", id, Some(MSGRAPH_CONTACT_STASH_EXPAND))
-                    .unwrap(),
-            );
+            let expand = Some(MSGRAPH_CONTACT_STASH_EXPAND);
+            let single = requested(msgraph_contact_get(IO, &auth, "me", id, expand));
             let batched = relative(&contact_url(id).unwrap());
             assert_eq!(single, format!("/v1.0{batched}"));
             assert!(asked.contains(&batched));

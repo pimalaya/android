@@ -15,7 +15,7 @@ use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::{
-    client::fake::{BoxedServer, FakeRequest, FakeResponse, FakeServer},
+    client::fake::{BoxedServer, FakeOnce, FakeRequest, FakeResponse, FakeServer},
     mail::gmail::*,
 };
 
@@ -181,26 +181,20 @@ fn minimal_json(id: &str, size: u64) -> String {
     .to_string()
 }
 
-/// Runs a Gmail coroutine against one canned answer.
-fn drive<C, T>(mut coroutine: C, answer: &[u8]) -> Result<GmailSendOutput<T>, GmailSendError>
-where
-    C: GmailCoroutine<Yield = GmailYield, Return = Result<GmailSendOutput<T>, GmailSendError>>,
-{
-    let mut answered = false;
-    let mut arg: Option<&[u8]> = None;
-    loop {
-        match coroutine.resume(arg.take()) {
-            GmailCoroutineState::Complete(result) => return result,
-            GmailCoroutineState::Yielded(GmailYield::WantsWrite(_)) => {}
-            GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                arg = Some(match answered {
-                    false => answer,
-                    true => &[],
-                });
-                answered = true;
-            }
-        }
-    }
+/// Runs a Gmail coroutine against one canned answer, unthrottled, so the
+/// answer reaches the coroutine as it is.
+fn drive<T>(
+    coroutine: impl Future<Output = Result<T, GmailSendError>>,
+    answer: &[u8],
+) -> Result<T, GmailSendError> {
+    let reply = std::str::from_utf8(answer).unwrap();
+    let mut client = Client::new(FakeOnce::new(reply));
+    let way = HttpWay {
+        throttled: false,
+        ..HttpWay::fixed(GMAIL_API_BASE)
+    };
+    let coroutine = pin!(coroutine);
+    client.http(way, coroutine).unwrap()
 }
 
 fn http(status: &str, content_type: &str, body: &str) -> Vec<u8> {
@@ -220,34 +214,40 @@ fn batch_answer(parts: &[(&str, &str, String)]) -> Vec<u8> {
     )
 }
 
-fn batch_of(ids: &[&str], read: Read) -> GmailBatch<GmailMessage> {
+/// Runs a batch reading `ids` as `read` against one canned answer.
+fn batch_of(
+    ids: &[&str],
+    read: Read,
+    answer: &[u8],
+) -> Result<Vec<GmailBatchResponse<GmailMessage>>, GmailSendError> {
     let requests: Vec<GmailBatchRequest> = ids
         .iter()
         .map(|id| GmailBatchRequest::message_get(id, "me", id, read.format(), read.headers()))
         .collect::<Result<_, _>>()
         .unwrap();
-    GmailBatch::new(&HttpAuthBearer::new("token"), &requests).unwrap()
+    let auth = Auth::Bearer("token").authorization();
+    drive(gmail_batch(IO, &auth, &requests), answer)
 }
 
 #[test]
 fn a_batched_read_equals_a_single_read() {
     let json = metadata_json("18b0a1");
 
-    let auth = HttpAuthBearer::new("token");
-    let get = GmailMessageGet::new(
+    let auth = Auth::Bearer("token").authorization();
+    let get = gmail_message_get(
+        IO,
         &auth,
         "me",
         "18b0a1",
         GmailMessageFormat::Metadata,
         &ENVELOPE_HEADERS,
-    )
-    .unwrap();
+    );
     let single = drive(get, &http("200 OK", "application/json", &json)).unwrap();
-    let single = envelope(single.response);
+    let single = envelope(single);
 
     let answer = batch_answer(&[("18b0a1", "200 OK", json.clone())]);
-    let batched = drive(batch_of(&["18b0a1"], Read::Metadata), &answer).unwrap();
-    let message = batched.response.into_iter().next().unwrap().result.unwrap();
+    let batched = batch_of(&["18b0a1"], Read::Metadata, &answer).unwrap();
+    let message = batched.into_iter().next().unwrap().result.unwrap();
 
     assert_eq!(envelope(message), single);
     assert_eq!(single.summary.subject, "Réunion");
@@ -277,10 +277,9 @@ fn an_inner_answer_is_read_gone_busy_minute_daily_or_failed() {
     ]);
     // NOTE: e5 has no part in the answer at all.
     let ids = ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"];
-    let batched = drive(batch_of(&ids, Read::Metadata), &answer).unwrap();
+    let batched = batch_of(&ids, Read::Metadata, &answer).unwrap();
 
     let taken: BTreeMap<String, String> = batched
-        .response
         .into_iter()
         .map(|answer| {
             let kind = match inner(answer.result) {
@@ -722,19 +721,17 @@ fn a_raw_read_names_a_message_gone_apart_from_the_read() {
 /// One message write answered `answer`, as a removal, move or marker sees it.
 ///
 /// The failure is the bridge's, as [`Gmail::run`] reports it.
-fn write_answered<C, T>(coroutine: C, answer: &[u8]) -> Result<Option<T>, BridgeError>
-where
-    C: GmailCoroutine<Yield = GmailYield, Return = Result<GmailSendOutput<T>, GmailSendError>>,
-{
-    let sent = drive(coroutine, answer)
-        .map(|output| output.response)
-        .map_err(|err| coroutine_error(&err));
+fn write_answered<T>(
+    coroutine: impl Future<Output = Result<T, GmailSendError>>,
+    answer: &[u8],
+) -> Result<Option<T>, BridgeError> {
+    let sent = drive(coroutine, answer).map_err(|err| coroutine_error(&err));
     converged(sent)
 }
 
 #[test]
 fn a_write_on_a_message_gone_converges() {
-    let auth = HttpAuthBearer::new("token");
+    let auth = Auth::Bearer("token").authorization();
     let gone = http(
         "404 Not Found",
         "application/json",
@@ -744,32 +741,32 @@ fn a_write_on_a_message_gone_converges() {
 
     // NOTE: a message deleted for good, purged, or a draft saved under a
     // new id since the listing: nothing is left to write.
-    let delete = GmailMessageDelete::new(&auth, "me", "m1").unwrap();
+    let delete = gmail_message_delete(IO, &auth, "me", "m1");
     assert!(write_answered(delete, &gone).unwrap().is_none());
-    let trash = GmailMessageTrash::new(&auth, "me", "m1").unwrap();
+    let trash = gmail_message_trash(IO, &auth, "me", "m1");
     assert!(write_answered(trash, &gone).unwrap().is_none());
-    let untrash = GmailMessageUntrash::new(&auth, "me", "m1").unwrap();
+    let untrash = gmail_message_untrash(IO, &auth, "me", "m1");
     assert!(write_answered(untrash, &gone).unwrap().is_none());
-    let modify = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
+    let modify = gmail_message_modify(IO, &auth, "me", "m1", &label, &[]);
     assert!(write_answered(modify, &gone).unwrap().is_none());
 
     // NOTE: the 404 crosses as one, for a copy of nothing to be refused.
-    let copy = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
+    let copy = gmail_message_modify(IO, &auth, "me", "m1", &label, &[]);
     let refused = drive(copy, &gone).unwrap_err();
     assert_eq!(coroutine_error(&refused).status, Some(404));
 }
 
 #[test]
 fn a_write_failing_otherwise_still_fails() {
-    let auth = HttpAuthBearer::new("token");
+    let auth = Auth::Bearer("token").authorization();
     let label = ["STARRED".to_string()];
 
-    let modify = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
+    let modify = gmail_message_modify(IO, &auth, "me", "m1", &label, &[]);
     let busy = http("503 Service Unavailable", "application/json", "{}");
     let failed = write_answered(modify, &busy).unwrap_err();
     assert_eq!(failed.status, Some(503));
 
-    let modify = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
+    let modify = gmail_message_modify(IO, &auth, "me", "m1", &label, &[]);
     let done = http(
         "200 OK",
         "application/json",
@@ -858,4 +855,21 @@ fn a_removal_from_sent_or_drafts_is_a_trash() {
         moved.unwrap();
         assert_eq!(requests, trash, "{from}");
     }
+}
+
+/// A send refused before any byte went out (an argument the coroutine
+/// refuses, a URL or a body that would not build) or answered by a status
+/// is not taken; a failure of the exchange may have sent it.
+#[test]
+fn a_send_refused_inside_the_coroutine_is_not_taken() {
+    use io_gmail::v1::send::GmailSendError;
+    use io_http::coroutine::HttpSendError;
+
+    let refused = GmailSendError::InvalidRequest("no user".into());
+    assert!(!super::send_taken(&refused));
+    let unbuilt = GmailSendError::ParseUrl(url::ParseError::EmptyHost);
+    assert!(!super::send_taken(&unbuilt));
+
+    let lost = GmailSendError::Send(HttpSendError::UrlUnsupportedScheme("ftp".into()));
+    assert!(super::send_taken(&lost));
 }

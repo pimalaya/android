@@ -5,39 +5,37 @@
 //!
 //! A native call builds a client, runs one operation and drops it, the
 //! Java transport owning the sockets (one per origin, TLS included) and
-//! the bridge naming the URL each yield wants. [`throttle`] paces and
-//! retries HTTP, [`trust`] guards credentials and redirects.
+//! the bridge naming the URL each yield wants. [`net`] answers io-free's
+//! network requests over it, [`http`] answers io-http's exchanges,
+//! [`throttle`] paces and retries HTTP, [`trust`] guards credentials and
+//! redirects.
 //!
 //! [`webdav`], [`msgraph`] and [`jmap`] hold the backends serving several
 //! domains, each domain adding its verbs in its own file.
 
 #[cfg(test)]
 pub mod fake;
+pub mod http;
 pub mod jmap;
 pub mod msgraph;
+pub mod net;
 pub mod throttle;
 pub mod trust;
 pub mod webdav;
 
-use core::error::Error as StdError;
 use std::{collections::HashSet, thread, time::Duration};
 
-use io_webdav::{
-    coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-    rfc4918::coroutine::WebdavRedirectYield,
-};
+use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
 use jiff::Timestamp;
 use percent_encoding::percent_decode_str;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_string};
 use url::Url;
 
 use crate::{
-    client::{
-        throttle::Exchange,
-        trust::{CrossOrigin, Redirects, refuse_cleartext_credential},
-    },
-    error::{BridgeError, coroutine_error},
+    client::{throttle::Exchange, trust::refuse_cleartext_credential},
+    error::BridgeError,
 };
 
 /// The `User-Agent` of every WebDAV request and of the discovery walk.
@@ -68,6 +66,18 @@ impl<'a> Auth<'a> {
             Self::Basic { password, .. } => password,
             Self::Bearer(token) => token,
         }
+    }
+
+    /// The whole `Authorization` value: Basic (RFC 7617) for a login and
+    /// its password, Bearer (RFC 6750) for a token.
+    pub fn authorization(&self) -> SecretString {
+        let value = match *self {
+            Self::Basic { login, password } => {
+                HttpAuthBasic::new(login, password).to_authorization()
+            }
+            Self::Bearer(token) => HttpAuthBearer::new(token).to_authorization(),
+        };
+        SecretString::from(value)
     }
 }
 
@@ -142,78 +152,6 @@ impl<H: Host> Client<H> {
             gmail_pace: None,
             urgent: false,
             upgraded: Vec::new(),
-        }
-    }
-}
-
-/// WebDAV coroutine runners, routing every yield to the target's stream.
-impl<H: Host> Client<H> {
-    /// Runs a coroutine that follows no redirect against `target`.
-    pub fn run<C, T, E>(&mut self, target: &Url, mut coroutine: C) -> Result<T, BridgeError>
-    where
-        C: WebdavCoroutine<Yield = WebdavYield, Return = Result<T, E>>,
-        E: StdError + 'static,
-    {
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                WebdavCoroutineState::Complete(Ok(value)) => return Ok(value),
-                WebdavCoroutineState::Complete(Err(err)) => return Err(coroutine_error(&err)),
-                WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-                    self.http_write(target.as_str(), &bytes)?;
-                    arg = None;
-                }
-                WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-                    arg = Some(self.http_read(target.as_str())?);
-                }
-            }
-        }
-    }
-
-    /// Runs a coroutine that may answer 3xx, rebuilding it per target.
-    ///
-    /// [`Redirects`] bounds the chain: a WebDAV request carries the
-    /// account's credential, so a redirect to another origin is refused.
-    pub fn run_redirect<C, T, E>(
-        &mut self,
-        start: &Url,
-        make: impl Fn(&Url) -> C,
-    ) -> Result<T, BridgeError>
-    where
-        C: WebdavCoroutine<Yield = WebdavRedirectYield, Return = Result<T, E>>,
-        E: StdError + 'static,
-    {
-        let mut redirects = Redirects::new(start, CrossOrigin::Refuse);
-        let mut target = start.clone();
-
-        loop {
-            let mut coroutine = make(&target);
-            let mut arg: Option<Vec<u8>> = None;
-
-            loop {
-                match coroutine.resume(arg.as_deref()) {
-                    WebdavCoroutineState::Complete(Ok(value)) => return Ok(value),
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return Err(coroutine_error(&err));
-                    }
-                    WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsWrite(bytes)) => {
-                        self.http_write(target.as_str(), &redirects.request(&bytes))?;
-                        arg = None;
-                    }
-                    WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRead) => {
-                        arg = Some(self.http_read(target.as_str())?);
-                    }
-                    WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRedirect {
-                        url,
-                        ..
-                    }) => {
-                        redirects.follow(&target, &url)?;
-                        target = url;
-                        break;
-                    }
-                }
-            }
         }
     }
 }

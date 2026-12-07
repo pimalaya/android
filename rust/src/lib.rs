@@ -46,6 +46,18 @@
 //! across calls instead ([`mail::session`]), handed to Java as a handle,
 //! holding the protocol state an IMAP conversation needs.
 //!
+//! ## Coroutines
+//!
+//! Every protocol crate is an io-free one: its coroutines yield requests
+//! and the bridge answers them over the [`client::Host`], so the crate is
+//! a host whose network is Java's. Four pumps do it: the net answers of
+//! `client::net` (reads, writes, a TLS upgrade, a close), the HTTP pump
+//! of `client::http` (io-http's exchange over those answers, every byte
+//! through the throttling of `client::throttle`, a redirect decided by
+//! `client::trust`), the discovery pump, and the IMAP and SMTP sessions'.
+//! No std client of a family crate is used, and a failure crosses as its
+//! chain of causes ([`error::chain`]).
+//!
 //! ## Offline engine
 //!
 //! The `offline*` exports run io-pimdir's sync engine through

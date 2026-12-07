@@ -6,18 +6,18 @@
 //! The session and [`JmapCalls`] are [`crate::client::jmap`]'s; the account
 //! step and the pool run its deltas share are [`crate::mail::jmap_step`]'s.
 
+use core::future::Future;
+
 use std::{collections::BTreeMap, path::Path};
 
 use io_jmap::{
-    coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
     rfc8620::{
-        blob_download::JmapBlobDownload,
-        blob_upload::JmapBlobUpload,
+        blob_upload::jmap_blob_upload,
         changes::*,
         error::JmapMethodError,
         filter::JmapFilter,
         get::JmapUnparsed,
-        query::{JmapQuery, JmapQueryOptions},
+        query::{JmapQueryOptions, jmap_query},
         send::JmapSendError,
         session::JmapSession,
     },
@@ -26,7 +26,7 @@ use io_jmap::{
         email::{
             JMAP_KEYWORD_ANSWERED, JMAP_KEYWORD_DRAFT, JMAP_KEYWORD_FLAGGED, JMAP_KEYWORD_SEEN,
             JmapEmail, JmapEmailProperty,
-            changes::{JmapEmailChanges, JmapEmailChangesError, JmapEmailChangesOptions},
+            changes::{JmapEmailChangesError, JmapEmailChangesOptions, jmap_email_changes},
             get::*,
             import::*,
             query::*,
@@ -50,8 +50,7 @@ use url::Url;
 use crate::{
     client::{
         Host,
-        jmap::{Jmap, JmapCalls, max_objects_in_get, page_size, paged, refused, sessions},
-        trust::CrossOrigin,
+        jmap::{IO, Jmap, JmapCalls, max_objects_in_get, page_size, paged, refused, sessions},
     },
     error::{BridgeError, converged, coroutine_error},
     mail::{
@@ -165,8 +164,7 @@ impl<H: Host> Jmap<'_, H> {
             properties: Some(SUMMARY_PROPERTIES.to_vec()),
             ..Default::default()
         };
-        let coroutine =
-            JmapEmailQuery::new(&session, &auth, opts).map_err(|err| err.to_string())?;
+        let coroutine = jmap_email_query(IO, &session, &auth, opts);
         let out = self.run(&api_url, coroutine)?;
         parsed(&out.unparsed, "Email/query")?;
 
@@ -220,15 +218,15 @@ impl<H: Host> Jmap<'_, H> {
                 calculate_total: true,
                 ..Default::default()
             };
-            let coroutine = JmapQuery::new(
+            let coroutine = jmap_query(
+                IO,
                 account.to_string(),
                 auth,
                 api_url,
                 "Email/query",
                 vec![JMAP_MAIL_CAPABILITY.to_string()],
                 opts,
-            )
-            .map_err(|err| err.to_string())?;
+            );
             let page = self.run(api_url, coroutine)?;
             Ok((page.ids, page.total, page.position))
         })?;
@@ -271,8 +269,7 @@ impl<H: Host> Jmap<'_, H> {
                 properties: Some(vec![JmapEmailProperty::Id, JmapEmailProperty::SentAt]),
                 ..Default::default()
             };
-            let coroutine =
-                JmapEmailQuery::new(&session, &auth, opts).map_err(|err| err.to_string())?;
+            let coroutine = jmap_email_query(IO, &session, &auth, opts);
             let out = self.run(&api_url, coroutine)?;
             parsed(&out.unparsed, "Email/query")?;
 
@@ -301,8 +298,7 @@ impl<H: Host> Jmap<'_, H> {
             properties: Some(vec![JmapEmailProperty::Id]),
             ..Default::default()
         };
-        let coroutine =
-            JmapEmailGet::new(session, auth, Vec::new(), opts).map_err(|err| err.to_string())?;
+        let coroutine = jmap_email_get(IO, session, auth, Vec::new(), opts);
         Ok(self.run(api_url, coroutine)?.new_state)
     }
 
@@ -323,13 +319,8 @@ impl<H: Host> Jmap<'_, H> {
         let mut since = state.to_string();
 
         loop {
-            let coroutine = JmapEmailChanges::new(
-                session,
-                auth,
-                since.clone(),
-                JmapEmailChangesOptions::default(),
-            )
-            .map_err(|err| err.to_string())?;
+            let opts = JmapEmailChangesOptions::default();
+            let coroutine = jmap_email_changes(IO, session, auth, since.clone(), opts);
             let Some(out) = self.run_email_changes(api_url, coroutine)? else {
                 return Ok(None);
             };
@@ -351,8 +342,7 @@ impl<H: Host> Jmap<'_, H> {
                 properties: Some(SUMMARY_PROPERTIES.to_vec()),
                 ..Default::default()
             };
-            let coroutine = JmapEmailGet::new(session, auth, ids.to_vec(), opts)
-                .map_err(|err| err.to_string())?;
+            let coroutine = jmap_email_get(IO, session, auth, ids.to_vec(), opts);
             let out = self.run(api_url, coroutine)?;
             parsed(&out.unparsed, "Email/get")?;
             gone.extend(out.not_found);
@@ -371,27 +361,16 @@ impl<H: Host> Jmap<'_, H> {
     fn run_email_changes(
         &mut self,
         api_url: &Url,
-        mut coroutine: JmapEmailChanges,
+        coroutine: impl Future<Output = Result<JmapChangesOutput, JmapEmailChangesError>>,
     ) -> Result<Option<JmapChangesOutput>, BridgeError> {
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                JmapCoroutineState::Complete(Ok(out)) => return Ok(Some(out)),
-                JmapCoroutineState::Complete(Err(JmapEmailChangesError::Changes(
-                    JmapChangesError::Method(JmapMethodError::CannotCalculateChanges { .. }),
-                ))) => return Ok(None),
-                JmapCoroutineState::Complete(Err(err)) => {
-                    sessions().forget(api_url);
-                    return Err(coroutine_error(&err));
-                }
-                JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-                    arg = Some(self.client.http_read(api_url.as_str())?);
-                }
-                JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                    self.client.http_write(api_url.as_str(), &bytes)?;
-                    arg = None;
-                }
+        match self.try_run(api_url, coroutine)? {
+            Ok(out) => Ok(Some(out)),
+            Err(JmapEmailChangesError::Changes(JmapChangesError::Method(
+                JmapMethodError::CannotCalculateChanges { .. },
+            ))) => Ok(None),
+            Err(err) => {
+                sessions().forget(api_url);
+                Err(coroutine_error(&err))
             }
         }
     }
@@ -408,7 +387,7 @@ impl<H: Host> Jmap<'_, H> {
         api_url: &Url,
     ) -> Result<Vec<(String, String, String)>, BridgeError> {
         let opts = JmapMailboxGetOptions::default();
-        let coroutine = JmapMailboxGet::new(session, auth, opts).map_err(|err| err.to_string())?;
+        let coroutine = jmap_mailbox_get(IO, session, auth, opts);
         let out = self.run(api_url, coroutine)?;
         parsed(&out.unparsed, "Mailbox/get")?;
 
@@ -510,8 +489,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
     /// bare `Ok` would claim a write nobody made. A message gone fails with
     /// 404: a removal, move or keyword converges ([`converged`]), a copy not.
     fn run_email_set(&mut self, args: JmapEmailSetArgs, id: &str) -> Result<(), BridgeError> {
-        let coroutine =
-            JmapEmailSet::new(&self.session, &self.auth, args).map_err(|err| err.to_string())?;
+        let coroutine = jmap_email_set(IO, &self.session, &self.auth, args);
         let out = self.jmap.run(&self.session.api_url, coroutine)?;
 
         email_set_refusal(id, out.not_updated.get(id).or(out.not_destroyed.get(id)))
@@ -641,8 +619,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             properties: Some(vec![JmapEmailProperty::Id, JmapEmailProperty::BlobId]),
             ..Default::default()
         };
-        let coroutine = JmapEmailGet::new(&self.session, &self.auth, ids, opts)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_email_get(IO, &self.session, &self.auth, ids, opts);
         let out = self.jmap.run(&self.session.api_url, coroutine)?;
         parsed(&out.unparsed, "Email/get")?;
         Ok(out.emails)
@@ -651,13 +628,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
     /// One message's blob, downloaded from the session's download URL.
     pub fn download_blob(&mut self, blob: &str) -> Result<Vec<u8>, BridgeError> {
         let url = download_url(&self.session, blob)?;
-        let auth = &self.auth;
-        let out = self
-            .jmap
-            .run_redirect(&url, CrossOrigin::Anonymous, |target| {
-                Ok(JmapBlobDownload::new(auth, target))
-            })?;
-        Ok(out.data)
+        self.jmap.download(&url, &self.auth)
     }
 }
 
@@ -785,8 +756,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
     /// The identities the account may send as.
     pub fn identities(&mut self) -> Result<Vec<JmapIdentity>, BridgeError> {
         let opts = JmapIdentityGetOptions::default();
-        let coroutine =
-            JmapIdentityGet::new(&self.session, &self.auth, opts).map_err(|err| err.to_string())?;
+        let coroutine = jmap_identity_get(IO, &self.session, &self.auth, opts);
         Ok(self.jmap.run(&self.session.api_url, coroutine)?.identities)
     }
 
@@ -797,12 +767,8 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             .session
             .resolve_upload_url(&account)
             .map_err(|err| format!("Invalid upload URL: {err}"))?;
-        let auth = &self.auth;
-        let out = self
-            .jmap
-            .run_redirect(&url, CrossOrigin::Refuse, |target| {
-                JmapBlobUpload::new(auth, target, "message/rfc822", message.clone())
-            })?;
+        let coroutine = jmap_blob_upload(IO, &self.auth, &url, "message/rfc822", message);
+        let out = self.jmap.run(&url, coroutine)?;
         Ok(out.blob_id)
     }
 
@@ -822,8 +788,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             received_at: None,
         };
         let emails = BTreeMap::from([("m0".to_string(), import)]);
-        let coroutine = JmapEmailImport::new(&self.session, &self.auth, emails)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_email_import(IO, &self.session, &self.auth, emails);
         self.jmap.run(&self.session.api_url, coroutine)
     }
 
@@ -835,8 +800,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         &mut self,
         args: JmapEmailSubmissionSetArgs,
     ) -> Result<JmapEmailSubmissionSetOutput, SendFailure> {
-        let coroutine = JmapEmailSubmissionSet::new(&self.session, &self.auth, args)
-            .map_err(|err| SendFailure::unsent(err.to_string()))?;
+        let coroutine = jmap_email_submission_set(IO, &self.session, &self.auth, args);
         let api_url = self.session.api_url.clone();
         let failed = match self.jmap.try_run(&api_url, coroutine) {
             Ok(Ok(out)) => return Ok(out),

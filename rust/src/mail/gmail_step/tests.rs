@@ -22,7 +22,7 @@ use io_gmail::v1::rest::{
     },
     messages::{
         GmailMessage, GmailMessageHeader, GmailMessageId, GmailMessagePayload, encode_raw,
-        list::GmailMessagesListResponse,
+        list::GmailMessageListResponse,
     },
     users::get_profile::GmailProfile,
 };
@@ -329,7 +329,7 @@ impl Account {
             .param("pageToken")
             .map_or(0, |page| page.parse().unwrap());
         let end = (offset + size).min(matching.len());
-        let page = GmailMessagesListResponse {
+        let page = GmailMessageListResponse {
             messages: matching[offset..end]
                 .iter()
                 .map(|(id, _)| GmailMessageId {

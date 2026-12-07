@@ -24,16 +24,21 @@ use ical::{
     prop::{IcalProp, IcalPropName},
     value::{IcalValue, text::IcalText},
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
 use io_msgraph::v1::rest::users::todo::{
     lists::{
         MsgraphTodoList, MsgraphTodoWellknownListName as Wellknown,
-        list::{MsgraphTodoListsList, MsgraphTodoListsListParams},
+        list::{
+            MsgraphTodoListListParams, msgraph_todo_list_list, msgraph_todo_list_list_from_link,
+        },
     },
     tasks::{
-        MsgraphTodoTask, create::MsgraphTodoTaskCreate, delete::MsgraphTodoTaskDelete,
-        delta::MsgraphTodoTasksDelta, get::MsgraphTodoTaskGet,
-        ical::MSGRAPH_TODO_TASK_STASH_EXPAND, update::MsgraphTodoTaskUpdate,
+        MsgraphTodoTask,
+        create::msgraph_todo_task_create,
+        delete::msgraph_todo_task_delete,
+        delta::{msgraph_todo_task_delta, msgraph_todo_task_delta_from_link},
+        get::msgraph_todo_task_get,
+        ical::MSGRAPH_TODO_TASK_STASH_EXPAND,
+        update::msgraph_todo_task_update,
     },
 };
 use url::Url;
@@ -46,7 +51,7 @@ use crate::{
     },
     client::{
         Host,
-        msgraph::{Msgraph, alone, batched, graph_url},
+        msgraph::{IO, Msgraph, alone, batched, graph_url},
     },
     error::{BridgeError, coroutine_error},
     offline::default_role,
@@ -66,14 +71,13 @@ impl<H: Host> Msgraph<'_, H> {
     /// Lists the user's To Do lists. Collection URLs are left empty: the
     /// caller composes them, only it knowing the account they belong to.
     pub fn list_task_lists(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let params = MsgraphTodoListsListParams {
+        let auth = self.auth();
+        let params = MsgraphTodoListListParams {
             top: Some(PAGE_SIZE),
             ..Default::default()
         };
 
-        let coroutine =
-            MsgraphTodoListsList::new(&auth, "me", &params).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_todo_list_list(IO, &auth, "me", &params);
         let mut page = self.run(coroutine)?;
 
         let mut lists = Vec::new();
@@ -82,8 +86,7 @@ impl<H: Host> Msgraph<'_, H> {
             let Some(next) = page.next_link else {
                 break;
             };
-            let coroutine =
-                MsgraphTodoListsList::from_link(&auth, &next).map_err(|err| err.to_string())?;
+            let coroutine = msgraph_todo_list_list_from_link(IO, &auth, &next);
             page = self.run(coroutine)?;
         }
 
@@ -98,14 +101,19 @@ impl<H: Host> Msgraph<'_, H> {
         list: &str,
         cursor: Option<&str>,
     ) -> Result<Option<EventDelta>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = match cursor {
-            Some(link) => MsgraphTodoTasksDelta::from_link(&auth, link),
-            None => MsgraphTodoTasksDelta::new(&auth, "me", list, None),
-        }
-        .map_err(|err| err.to_string())?
-        .max_page_size(PAGE_SIZE);
-        let mut page = match self.try_run(coroutine)? {
+        let auth = self.auth();
+        let size = Some(PAGE_SIZE);
+        let first = match cursor {
+            Some(link) => {
+                let coroutine = msgraph_todo_task_delta_from_link(IO, &auth, link, size);
+                self.try_run(coroutine)?
+            }
+            None => {
+                let coroutine = msgraph_todo_task_delta(IO, &auth, "me", list, None, size);
+                self.try_run(coroutine)?
+            }
+        };
+        let mut page = match first {
             Ok(page) => page,
             // NOTE: an expired or unknown sync state; a list gone answers
             // 404 on the full round too, which then errors.
@@ -143,9 +151,7 @@ impl<H: Host> Msgraph<'_, H> {
             let Some(next) = page.next_link else {
                 return Err(format!("The To Do round of list {list} ended with no link").into());
             };
-            let coroutine = MsgraphTodoTasksDelta::from_link(&auth, &next)
-                .map_err(|err| err.to_string())?
-                .max_page_size(PAGE_SIZE);
+            let coroutine = msgraph_todo_task_delta_from_link(IO, &auth, &next, size);
             page = self.run(coroutine)?;
         }
     }
@@ -201,19 +207,17 @@ impl<H: Host> Msgraph<'_, H> {
         ical: &str,
         zone: &str,
     ) -> Result<EventRef, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let task = MsgraphTodoTask::create_from_ical(to_graph(ical)?.as_bytes(), zone)
             .map_err(|err| err.to_string())?;
         let uid = task.stashed_uid();
 
-        let coroutine =
-            MsgraphTodoTaskCreate::new(&auth, "me", list, &task).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_todo_task_create(IO, &auth, "me", list, &task);
         let created = self.run(coroutine)?;
         let stored = self.fetch_task(list, &created.id)?;
 
         if uid.is_some() && stored.stashed_uid() != uid {
-            let coroutine = MsgraphTodoTaskDelete::new(&auth, "me", list, &created.id)
-                .map_err(|err| err.to_string())?;
+            let coroutine = msgraph_todo_task_delete(IO, &auth, "me", list, &created.id);
             if let Err(err) = self.run(coroutine) {
                 log::warn!("cannot delete task {} that lost its UID: {err}", created.id);
             }
@@ -241,7 +245,7 @@ impl<H: Host> Msgraph<'_, H> {
         if_match: Option<&str>,
         zone: &str,
     ) -> Result<Option<String>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let current = self.fetch_task(list, id)?;
         check_revision(id, current.etag.as_deref(), if_match)?;
 
@@ -249,8 +253,7 @@ impl<H: Host> Msgraph<'_, H> {
         let task =
             MsgraphTodoTask::update_from_ical(to_graph(ical)?.as_bytes(), base.as_bytes(), zone)
                 .map_err(|err| err.to_string())?;
-        let coroutine = MsgraphTodoTaskUpdate::new(&auth, "me", list, id, &task)
-            .map_err(|err| err.to_string())?;
+        let coroutine = msgraph_todo_task_update(IO, &auth, "me", list, id, &task);
         let updated = self.run(coroutine)?;
 
         Ok(updated.etag)
@@ -263,14 +266,13 @@ impl<H: Host> Msgraph<'_, H> {
         id: &str,
         if_match: Option<&str>,
     ) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         if if_match.is_some() {
             let current = self.fetch_task(list, id)?;
             check_revision(id, current.etag.as_deref(), if_match)?;
         }
 
-        let coroutine =
-            MsgraphTodoTaskDelete::new(&auth, "me", list, id).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_todo_task_delete(IO, &auth, "me", list, id);
         self.run(coroutine)?;
 
         Ok(())
@@ -278,16 +280,9 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// Reads one task with its stash.
     fn fetch_task(&mut self, list: &str, id: &str) -> Result<MsgraphTodoTask, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphTodoTaskGet::new(
-            &auth,
-            "me",
-            list,
-            id,
-            None,
-            Some(MSGRAPH_TODO_TASK_STASH_EXPAND),
-        )
-        .map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let expand = Some(MSGRAPH_TODO_TASK_STASH_EXPAND);
+        let coroutine = msgraph_todo_task_get(IO, &auth, "me", list, id, None, expand);
 
         self.run(coroutine)
     }

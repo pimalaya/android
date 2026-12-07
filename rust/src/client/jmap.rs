@@ -9,22 +9,33 @@
 
 use core::{
     error::Error as StdError,
+    future::Future,
     hash::{Hash, Hasher},
 };
 
 use std::{
     collections::BTreeMap,
+    pin::pin,
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
-use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
+use io_free::io::Io;
+use io_http::{
+    coroutine::{Http, HttpSendParams},
+    rfc9110::{
+        request::HttpRequest,
+        send::{HTTP_DEFAULT_MAX_BODY_LEN, HttpRedirect},
+    },
+};
 use io_jmap::{
     calendars::JMAP_CALENDARS_CAPABILITY,
-    coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
     rfc8620::{
-        changes::*, coroutine::JmapRedirectYield, error::JmapMethodError, session::JmapSession,
-        session_get::*,
+        blob_download::{JmapBlobDownloadError, jmap_blob_download},
+        changes::*,
+        error::JmapMethodError,
+        session::JmapSession,
+        session_get::jmap_session_get,
     },
     rfc8621::{JMAP_MAIL_CAPABILITY, email_submission::JMAP_SUBMISSION_CAPABILITY},
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::changes::*},
@@ -39,11 +50,15 @@ use url::Url;
 use crate::{
     client::{
         Auth, Client, Host,
+        http::HttpWay,
         trust::{CrossOrigin, Redirects},
     },
-    error::{BridgeError, coroutine_error},
+    error::{BridgeError, coroutine_error, host_failure},
     mail::listing::JMAP_PAGE,
 };
+
+/// The vocabulary token of every JMAP coroutine.
+pub const IO: Io<Http> = Io::new();
 
 /// A JMAP account reached through its session resource.
 pub struct Jmap<'c, H> {
@@ -81,71 +96,34 @@ impl<H: Host> Jmap<'_, H> {
         }
     }
 
-    /// Fetches and caches the session resource, following redirects.
+    /// Fetches and caches the session resource, following redirects on
+    /// its origin ([`Redirects`]).
     ///
     /// A bare origin triggers /.well-known/jmap discovery.
     fn fetch_session(&mut self) -> Result<JmapSession, BridgeError> {
         let http_auth = self.auth.authorization();
         let session_url = self.session_url.clone();
-        let out = self.run_redirect(&session_url, CrossOrigin::Refuse, |target| {
-            Ok(JmapSessionGet::new(&http_auth, target))
-        })?;
+        let coroutine = pin!(jmap_session_get(IO, &http_auth, &session_url));
+        let session = self
+            .client
+            .http(HttpWay::request(), coroutine)?
+            .map_err(|err| coroutine_error(&err))?;
+
         let key = session_key(&session_url, &http_auth);
-        sessions().put(key, Instant::now(), out.session.clone());
-        Ok(out.session)
-    }
-
-    /// Runs a coroutine that may answer 3xx, within [`Redirects`].
-    ///
-    /// `make` builds it for each target, failing as the coroutine does.
-    pub fn run_redirect<C, T, E>(
-        &mut self,
-        start: &Url,
-        cross_origin: CrossOrigin,
-        make: impl Fn(&Url) -> Result<C, E>,
-    ) -> Result<T, BridgeError>
-    where
-        C: JmapCoroutine<Yield = JmapRedirectYield, Return = Result<T, E>>,
-        E: StdError + 'static,
-    {
-        let mut redirects = Redirects::new(start, cross_origin);
-        let mut target = start.clone();
-
-        loop {
-            let mut coroutine = make(&target).map_err(|err| coroutine_error(&err))?;
-            let mut arg: Option<Vec<u8>> = None;
-
-            loop {
-                match coroutine.resume(arg.as_deref()) {
-                    JmapCoroutineState::Complete(Ok(out)) => return Ok(out),
-                    JmapCoroutineState::Complete(Err(err)) => return Err(coroutine_error(&err)),
-                    JmapCoroutineState::Yielded(JmapRedirectYield::WantsWrite(bytes)) => {
-                        self.client
-                            .http_write(target.as_str(), &redirects.request(&bytes))?;
-                        arg = None;
-                    }
-                    JmapCoroutineState::Yielded(JmapRedirectYield::WantsRead) => {
-                        arg = Some(self.client.http_read(target.as_str())?);
-                    }
-                    JmapCoroutineState::Yielded(JmapRedirectYield::WantsRedirect {
-                        url, ..
-                    }) => {
-                        redirects.follow(&target, &url)?;
-                        target = url;
-                        break;
-                    }
-                }
-            }
-        }
+        sessions().put(key, Instant::now(), session.clone());
+        Ok(session)
     }
 
     /// Runs a JMAP method coroutine against the session's API URL.
     ///
     /// A failure drops the sessions cached for that API, so the next verb
     /// reads the session again rather than trusting a stale one.
-    pub fn run<C, T, E>(&mut self, api_url: &Url, coroutine: C) -> Result<T, BridgeError>
+    pub fn run<T, E>(
+        &mut self,
+        api_url: &Url,
+        coroutine: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, BridgeError>
     where
-        C: JmapCoroutine<Yield = JmapYield, Return = Result<T, E>>,
         E: StdError + 'static,
     {
         self.try_run(api_url, coroutine)?.map_err(|err| {
@@ -160,7 +138,7 @@ impl<H: Host> Jmap<'_, H> {
     pub fn run_changes(
         &mut self,
         api_url: &Url,
-        coroutine: JmapContactCardChanges,
+        coroutine: impl Future<Output = Result<JmapChangesOutput, JmapContactCardChangesError>>,
     ) -> Result<Option<JmapChangesOutput>, BridgeError> {
         match self.try_run(api_url, coroutine)? {
             Ok(out) => Ok(Some(out)),
@@ -174,31 +152,65 @@ impl<H: Host> Jmap<'_, H> {
         }
     }
 
-    /// Runs a JMAP method coroutine, keeping its own result inside.
+    /// Runs a JMAP coroutine, keeping its own result inside.
     ///
     /// The outer error is the transport's, for the runners above to read
     /// the coroutine's as it completed.
-    pub fn try_run<C, T, E>(
+    pub fn try_run<T, E>(
         &mut self,
         api_url: &Url,
-        mut coroutine: C,
+        coroutine: impl Future<Output = Result<T, E>>,
     ) -> Result<Result<T, E>, BridgeError>
     where
-        C: JmapCoroutine<Yield = JmapYield, Return = Result<T, E>>,
+        E: StdError + 'static,
     {
-        let mut arg: Option<Vec<u8>> = None;
+        let coroutine = pin!(coroutine);
+        self.client
+            .http(HttpWay::fixed(api_url.as_str()), coroutine)
+    }
+
+    /// A blob from `url`, its redirects taken by [`Redirects`]: to another
+    /// origin (a CDN) without the credential, never to plain http.
+    ///
+    /// io-jmap fails a download's redirect rather than asking the host
+    /// about it, so the bridge follows it, the hops past the credential's
+    /// origin as bare `GET`s.
+    pub fn download(&mut self, url: &Url, auth: &SecretString) -> Result<Vec<u8>, BridgeError> {
+        let mut chain = Redirects::new(url, CrossOrigin::Anonymous);
+        let mut from = url.clone();
 
         loop {
-            match coroutine.resume(arg.as_deref()) {
-                JmapCoroutineState::Complete(result) => return Ok(result),
-                JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-                    arg = Some(self.client.http_read(api_url.as_str())?);
+            let to = match chain.credentialed() {
+                true => {
+                    let download = jmap_blob_download(IO, auth, &from, HTTP_DEFAULT_MAX_BODY_LEN);
+                    match self.try_run(&from, download)? {
+                        Ok(blob) => return Ok(blob),
+                        Err(JmapBlobDownloadError::UnexpectedRedirect(to)) => to,
+                        Err(err) => return Err(coroutine_error(&err)),
+                    }
                 }
-                JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                    self.client.http_write(api_url.as_str(), &bytes)?;
-                    arg = None;
+                false => {
+                    let params = HttpSendParams::new(HttpRequest::get(from.clone()));
+                    let response = match self.client.http_send(HttpWay::request(), params) {
+                        Ok(response) => response,
+                        Err(err) => match host_failure(&err) {
+                            Some(failure) => return Err(failure.clone()),
+                            None => return Err(coroutine_error(&err)),
+                        },
+                    };
+                    match HttpRedirect::from_response(&from, &response) {
+                        Some(redirect) => redirect.url,
+                        None if response.status.is_success() => return Ok(response.body),
+                        None => {
+                            let err = JmapBlobDownloadError::HttpStatus(*response.status);
+                            return Err(coroutine_error(&err));
+                        }
+                    }
                 }
-            }
+            };
+
+            chain.follow(&from, &to)?;
+            from = to;
         }
     }
 }
@@ -330,20 +342,6 @@ fn served_capabilities(session: &JmapSession) -> Vec<&'static str> {
     })
     .map(|(urn, _)| urn)
     .collect()
-}
-
-impl Auth<'_> {
-    /// The `Authorization` header value: Bearer for a token, else Basic.
-    pub fn authorization(&self) -> SecretString {
-        let value = match *self {
-            Self::Basic { login, password } => {
-                HttpAuthBasic::new(login, password).to_authorization()
-            }
-            Self::Bearer(token) => HttpAuthBearer::new(token).to_authorization(),
-        };
-
-        SecretString::from(value)
-    }
 }
 
 /// The server's `maxObjectsInGet` (RFC 8620 §2), else [`JMAP_PAGE`].

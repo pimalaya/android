@@ -9,8 +9,6 @@
 //!
 //! [`Client::write`]: crate::client::Client::write
 
-use std::borrow::Cow;
-
 use url::{Host, Origin, Url};
 
 use crate::error::BridgeError;
@@ -99,13 +97,9 @@ impl Redirects {
         Ok(())
     }
 
-    /// The request bytes to write, without `Authorization` once uncredentialed.
-    pub fn request<'b>(&self, bytes: &'b [u8]) -> Cow<'b, [u8]> {
-        if self.credentialed {
-            Cow::Borrowed(bytes)
-        } else {
-            strip_authorization(bytes)
-        }
+    /// Whether the next request of the chain carries the credential.
+    pub fn credentialed(&self) -> bool {
+        self.credentialed
     }
 }
 
@@ -255,35 +249,6 @@ fn http_head(bytes: &[u8]) -> Option<Vec<&[u8]>> {
 /// Whether one header line is `Authorization`.
 fn authorization(line: &[u8]) -> bool {
     starts_with_ignore_case(line, b"authorization:")
-}
-
-/// `bytes` without their request head's `Authorization` header.
-fn strip_authorization(bytes: &[u8]) -> Cow<'_, [u8]> {
-    let Some(head) = http_head(bytes) else {
-        return Cow::Borrowed(bytes);
-    };
-    if !head.iter().any(|line| authorization(line)) {
-        return Cow::Borrowed(bytes);
-    }
-
-    let mut stripped = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    let mut in_head = true;
-    while !rest.is_empty() {
-        let end = rest
-            .windows(2)
-            .position(|pair| pair == b"\r\n")
-            .map_or(rest.len(), |at| at + 2);
-        let (line, next) = rest.split_at(end);
-        if in_head && line == b"\r\n" {
-            in_head = false;
-        }
-        if !(in_head && authorization(line)) {
-            stripped.extend_from_slice(line);
-        }
-        rest = next;
-    }
-    Cow::Owned(stripped)
 }
 
 /// Whether an IMAP line is `AUTHENTICATE` or `LOGIN` (RFC 9051 sec. 6.2).

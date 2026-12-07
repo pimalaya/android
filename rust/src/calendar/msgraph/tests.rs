@@ -166,7 +166,8 @@ mod batch {
 
     use std::collections::BTreeMap;
 
-    use io_msgraph::coroutine::{MsgraphCoroutine, MsgraphCoroutineState, MsgraphYield};
+    use core::future::Future;
+
     use io_msgraph::v1::rest::batch::{
         MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponse,
         MsgraphBatchResponses,
@@ -176,8 +177,8 @@ mod batch {
     use crate::{
         calendar::msgraph::*,
         client::{
-            Client,
-            fake::{BoxedServer, FakeRequest, FakeResponse, FakeServer},
+            Auth, Client,
+            fake::{BoxedServer, FakeOnce, FakeRequest, FakeResponse, FakeServer},
             msgraph::relative,
         },
     };
@@ -545,49 +546,50 @@ mod batch {
     }
 
     /// The path and query a coroutine's request line asks for.
-    fn requested<C>(mut coroutine: C) -> String
-    where
-        C: MsgraphCoroutine<Yield = MsgraphYield>,
-    {
-        match coroutine.resume(None) {
-            MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes)) => {
-                let request = String::from_utf8(bytes).unwrap();
-                let line = request.lines().next().unwrap();
-                line.split(' ').nth(1).unwrap().to_owned()
-            }
-            _ => panic!("no request"),
-        }
+    fn requested<T>(
+        coroutine: impl Future<Output = Result<MsgraphSendOutput<T>, MsgraphSendError>>,
+    ) -> String {
+        let mut client = Client::new(FakeOnce::new(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        ));
+        let mut msgraph = Msgraph {
+            client: &mut client,
+            token: "token",
+        };
+        let _ = msgraph.try_run(coroutine);
+
+        let request = String::from_utf8(client.host.written).unwrap();
+        let line = request.lines().next().expect("no request");
+        line.split(' ').nth(1).unwrap().to_owned()
     }
 
     #[test]
     fn a_batched_read_asks_what_the_single_reads_ask() {
-        let auth = HttpAuthBearer::new("token");
+        let auth = Auth::Bearer("token").authorization();
 
-        let single = requested(
-            MsgraphEventGet::new(
-                &auth,
-                "me",
-                "AAMk-1=",
-                Some(MSGRAPH_EVENT_ICAL_SELECT),
-                Some(MSGRAPH_EVENT_STASH_EXPAND),
-            )
-            .unwrap(),
-        );
+        let single = requested(msgraph_event_get(
+            IO,
+            &auth,
+            "me",
+            "AAMk-1=",
+            Some(MSGRAPH_EVENT_ICAL_SELECT),
+            Some(MSGRAPH_EVENT_STASH_EXPAND),
+        ));
         assert_eq!(
             single,
             format!("/v1.0{}", relative(&event_url("AAMk-1=").unwrap()))
         );
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             ..Default::default()
         };
         let start = "2021-10-07T00:00:00Z";
         let end = "2026-10-06T00:00:00Z";
-        let single = requested(
-            MsgraphEventInstances::new(&auth, "me", "AAMk-1=", start, end, &params).unwrap(),
-        );
+        let single = requested(msgraph_event_instance_list(
+            IO, &auth, "me", "AAMk-1=", start, end, &params,
+        ));
         assert_eq!(
             single,
             format!(

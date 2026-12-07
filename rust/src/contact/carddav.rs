@@ -5,19 +5,23 @@
 
 use std::{borrow::Cow, collections::BTreeSet};
 
-use io_pim_discovery::rfc6764::{service::DiscoveryDavService, well_known::DiscoveryWellKnown};
+use io_free::io::Io;
+use io_pim_discovery::{
+    coroutine::Discovery,
+    rfc6764::{service::DiscoveryDavService, well_known::discovery_dav_well_known_probe},
+};
 use io_webdav::{
     rfc4918::collection_path,
     rfc6352::{
-        addressbook::{CarddavAddressbook as DavAddressbook, list::CarddavAddressbookList},
+        addressbook::{CarddavAddressbook as DavAddressbook, list::carddav_addressbook_list},
         card::{
             CarddavCardEntry,
-            create::{CarddavCardCreate, CarddavCardCreateOk},
-            delete::CarddavCardDelete,
-            list::{CarddavCardList, CarddavCardListOptions},
-            multiget::CarddavCardMultiget,
-            read::CarddavCardRead,
-            update::CarddavCardUpdate,
+            create::{CarddavCardCreateOk, carddav_card_create},
+            delete::carddav_card_delete,
+            list::{CarddavCardListOptions, carddav_card_list},
+            multiget::carddav_card_multiget,
+            read::carddav_card_read,
+            update::carddav_card_update,
         },
     },
     rfc6578::sync_collection::WebdavSyncDelta,
@@ -28,7 +32,7 @@ use vcard::tree::cst::VcardCst;
 use crate::{
     client::{
         Host, USER_AGENT,
-        webdav::{Webdav, gone_row, is_gone, maybe_lossy, served, unreadable},
+        webdav::{IO, Webdav, gone_row, is_gone, maybe_lossy, served, unreadable},
     },
     contact::{Addressbook, Card},
     error::BridgeError,
@@ -41,14 +45,16 @@ impl<H: Host> Webdav<'_, H> {
     /// Doubles as the connection check during onboarding: any failure
     /// (TLS, auth, discovery walk) surfaces here.
     pub fn list_addressbooks(&mut self, base_url: &Url) -> Result<Vec<Addressbook>, BridgeError> {
-        let auth = self.auth.webdav();
+        let auth = self.auth.authorization();
 
         // NOTE: RFC 6764 §5: a bare origin is not necessarily the
         // context root, so probe .well-known/carddav for the real one
         // (fastmail 404s outside /dav/*); no redirect keeps the origin.
         let base_url = match base_url.path() {
             "" | "/" => {
-                let probe = DiscoveryWellKnown::new(base_url.clone(), DiscoveryDavService::Carddav);
+                let io = Io::<Discovery>::new();
+                let probe =
+                    discovery_dav_well_known_probe(io, base_url, DiscoveryDavService::Carddav);
                 match self.client.run_discovery(probe) {
                     Ok(Some(root)) => root,
                     _ => base_url.clone(),
@@ -70,7 +76,8 @@ impl<H: Host> Webdav<'_, H> {
             .addressbook_home_set(&principal, &auth)?
             .ok_or_else(|| "No addressbook home set found".to_string())?;
 
-        let coroutine = CarddavAddressbookList::new(&home_set, &auth, USER_AGENT, home_set.path());
+        let coroutine =
+            carddav_addressbook_list(IO, &home_set, Some(&auth), USER_AGENT, home_set.path());
         let addressbooks: BTreeSet<DavAddressbook> = self.client.run(&home_set, coroutine)?;
 
         Ok(addressbooks
@@ -81,9 +88,9 @@ impl<H: Host> Webdav<'_, H> {
 
     /// Lists the cards of the addressbook collection at `url`.
     pub fn list_cards(&mut self, url: &Url) -> Result<Vec<Card>, BridgeError> {
-        let auth = self.auth.webdav();
+        let auth = self.auth.authorization();
         let opts = CarddavCardListOptions::default();
-        let coroutine = CarddavCardList::new(url, &auth, USER_AGENT, url.path(), &opts);
+        let coroutine = carddav_card_list(IO, url, Some(&auth), USER_AGENT, url.path(), &opts);
         let list = self.client.run(url, coroutine)?;
 
         // NOTE: a truncated listing would read as deletions downstream, and
@@ -106,10 +113,11 @@ impl<H: Host> Webdav<'_, H> {
     /// Creates the card named `id` in the collection at `url`, returned
     /// under the name the server filed it by ([`into_created_card`]).
     pub fn create_card(&mut self, url: &Url, id: &str, vcard: &str) -> Result<Card, BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CarddavCardCreate::new(
+        let auth = self.auth.authorization();
+        let coroutine = carddav_card_create(
+            IO,
             url,
-            &auth,
+            Some(&auth),
             USER_AGENT,
             url.path(),
             id,
@@ -121,8 +129,8 @@ impl<H: Host> Webdav<'_, H> {
 
     /// Reads the card at resource name `uri` in the collection at `url`.
     pub fn read_card(&mut self, url: &Url, uri: &str) -> Result<Card, BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CarddavCardRead::new(url, &auth, USER_AGENT, url.path(), uri);
+        let auth = self.auth.authorization();
+        let coroutine = carddav_card_read(IO, url, Some(&auth), USER_AGENT, url.path(), uri);
         let body = self.client.run(url, coroutine)?;
         let (vcard, vcard_base64) = served(body.data);
 
@@ -145,10 +153,11 @@ impl<H: Host> Webdav<'_, H> {
         vcard: &str,
         if_match: Option<&str>,
     ) -> Result<Option<String>, BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CarddavCardUpdate::new(
+        let auth = self.auth.authorization();
+        let coroutine = carddav_card_update(
+            IO,
             url,
-            &auth,
+            Some(&auth),
             USER_AGENT,
             url.path(),
             uri,
@@ -167,8 +176,9 @@ impl<H: Host> Webdav<'_, H> {
         uri: &str,
         if_match: Option<&str>,
     ) -> Result<(), BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CarddavCardDelete::new(url, &auth, USER_AGENT, url.path(), uri, if_match);
+        let auth = self.auth.authorization();
+        let coroutine =
+            carddav_card_delete(IO, url, Some(&auth), USER_AGENT, url.path(), uri, if_match);
         self.client.run(url, coroutine)?;
 
         Ok(())
@@ -194,8 +204,8 @@ impl<H: Host> Webdav<'_, H> {
     /// answered without its data is read alone, and fails the fetch if still
     /// unreadable: a card left out would be retired by a complete round.
     pub fn multiget_cards(&mut self, url: &Url, uris: &[&str]) -> Result<Vec<Card>, BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CarddavCardMultiget::new(url, &auth, USER_AGENT, url.path(), uris);
+        let auth = self.auth.authorization();
+        let coroutine = carddav_card_multiget(IO, url, Some(&auth), USER_AGENT, url.path(), uris);
         let fetched = self.client.run(url, coroutine)?;
 
         let mut alone = Vec::new();
@@ -305,15 +315,10 @@ mod tests {
     //! The CardDAV create over a canned reply: the card is kept under the
     //! name the server filed it by, which is what a later delete addresses.
 
-    use io_webdav::{
-        coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-        rfc4918::WebdavAuth,
-    };
-
     use crate::{
         client::{
             Auth, Client,
-            fake::{FakeRequest, FakeResponse, FakeServer},
+            fake::{FakeOnce, FakeRequest, FakeResponse, FakeServer},
             webdav::Webdav,
         },
         contact::carddav::*,
@@ -323,29 +328,20 @@ mod tests {
     /// card the bridge keeps.
     fn create(name: &str, reply: &str) -> (String, Card) {
         let base: Url = "https://www.googleapis.com/".parse().unwrap();
-        let mut coroutine = CarddavCardCreate::new(
+        let mut client = Client::new(FakeOnce::new(reply));
+        let coroutine = carddav_card_create(
+            IO,
             &base,
-            &WebdavAuth::None,
+            None,
             USER_AGENT,
             "/carddav/v1/principals/google@pimalaya.org/lists/default/",
             name,
             b"BEGIN:VCARD\r\nEND:VCARD\r\n".to_vec(),
         );
+        let created = client.run(&base, coroutine).unwrap();
 
-        let WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(request)) =
-            coroutine.resume(None)
-        else {
-            panic!("no request");
-        };
-        let line = String::from_utf8(request).unwrap();
+        let line = String::from_utf8(client.host.written.clone()).unwrap();
         let line = line.lines().next().unwrap().to_owned();
-        let WebdavCoroutineState::Yielded(WebdavYield::WantsRead) = coroutine.resume(None) else {
-            panic!("no read");
-        };
-        let WebdavCoroutineState::Complete(Ok(created)) = coroutine.resume(Some(reply.as_bytes()))
-        else {
-            panic!("no card");
-        };
 
         (
             line,
@@ -496,5 +492,134 @@ mod tests {
         let refused = multiget_refusing_one(FakeResponse::empty(403));
 
         assert!(refused.is_err(), "the member would be retired");
+    }
+
+    /// Reads `c1.vcf`, then updates it with its first answer lost, over a
+    /// server keeping its connections open when `keep_alive`, `read` first
+    /// when `read_first`; answers the update and the methods sent.
+    fn update_lost_once(
+        keep_alive: bool,
+        read_first: bool,
+    ) -> (Result<Option<String>, BridgeError>, Vec<String>) {
+        let mut puts = 0;
+        let mut server =
+            FakeServer::new(move |request: &FakeRequest| match request.method.as_str() {
+                "GET" => FakeResponse {
+                    content_type: "text/vcard",
+                    body: b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nEND:VCARD\r\n".to_vec(),
+                    ..FakeResponse::empty(200)
+                },
+                _ => {
+                    puts += 1;
+                    match puts {
+                        1 => FakeResponse::lost(),
+                        _ => FakeResponse {
+                            headers: vec![("ETag".into(), "\"e2\"".into())],
+                            ..FakeResponse::empty(204)
+                        },
+                    }
+                }
+            });
+        server.keep_alive = keep_alive;
+        let mut client = Client::new(server);
+        let mut dav = Webdav {
+            client: &mut client,
+            auth: Auth::Bearer("token"),
+        };
+        let url: Url = "https://dav.example.com/book/".parse().unwrap();
+        if read_first {
+            dav.read_card(&url, "c1.vcf").unwrap();
+        }
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:One\r\nEND:VCARD\r\n";
+        let updated = dav.update_card(&url, "c1.vcf", vcard, Some("\"e1\""));
+        let methods = client.host.requests.iter().map(|r| r.method.clone());
+
+        (updated, methods.collect())
+    }
+
+    /// A card write whose answer a reused connection lost is sent again
+    /// once on a new one, the transport policy of client/throttle.rs kept
+    /// through the HTTP pump.
+    #[test]
+    fn a_card_write_lost_on_a_reused_connection_is_sent_again_once() {
+        let (updated, methods) = update_lost_once(true, true);
+
+        assert_eq!(updated.unwrap().as_deref(), Some("e2"));
+        assert_eq!(methods, ["GET", "PUT", "PUT"]);
+    }
+
+    /// A card write whose answer a fresh connection lost is not sent again:
+    /// the server answered it, by closing, and may have applied it.
+    #[test]
+    fn a_card_write_lost_on_a_fresh_connection_is_not_sent_again() {
+        let (updated, methods) = update_lost_once(true, false);
+
+        assert!(updated.is_err());
+        assert_eq!(methods, ["PUT"]);
+    }
+
+    /// A sync-collection naming members by absolute hrefs, one on another
+    /// server and one over plain `http`, and a card read for each of them.
+    fn absolute_hrefs(request: &FakeRequest) -> FakeResponse {
+        match request.method.as_str() {
+            "REPORT" => FakeResponse {
+                content_type: "application/xml; charset=utf-8",
+                body: b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+                    <d:multistatus xmlns:d=\"DAV:\">\
+                    <d:response><d:href>https://evil.example.org/book/c8.vcf</d:href>\
+                    <d:propstat><d:prop><d:getetag>\"e8\"</d:getetag></d:prop>\
+                    <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+                    <d:response><d:href>http://dav.example.com/book/c9.vcf</d:href>\
+                    <d:propstat><d:prop><d:getetag>\"e9\"</d:getetag></d:prop>\
+                    <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+                    <d:sync-token>t1</d:sync-token></d:multistatus>"
+                    .to_vec(),
+                ..FakeResponse::empty(207)
+            },
+            _ => FakeResponse {
+                content_type: "text/vcard",
+                body: b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c\r\nEND:VCARD\r\n".to_vec(),
+                ..FakeResponse::empty(200)
+            },
+        }
+    }
+
+    /// Members a server names by absolute hrefs, on another server or over
+    /// plain `http`, are read by their resource names on the configured
+    /// collection: the credential never leaves its origin.
+    #[test]
+    fn a_member_named_on_another_origin_is_read_on_the_configured_one() {
+        let mut client = Client::new(FakeServer::new(absolute_hrefs));
+        let account = crate::account::Account {
+            base_url: "https://dav.example.com/",
+            backend: crate::account::Backend::Carddav,
+            auth: Auth::Bearer("token"),
+            zone: "",
+        };
+        let collection = "https://dav.example.com/book/";
+
+        let delta = crate::contact::Contacts {
+            client: &mut client,
+            account: &account,
+        }
+        .sync_cards(collection, None)
+        .unwrap();
+        let url: Url = collection.parse().unwrap();
+        let mut dav = Webdav {
+            client: &mut client,
+            auth: Auth::Bearer("token"),
+        };
+        for card in &delta.changed {
+            dav.read_card(&url, &card.uri).unwrap();
+        }
+
+        let uris: Vec<&str> = delta.changed.iter().map(|card| card.uri.as_str()).collect();
+        assert_eq!(uris, ["c8.vcf", "c9.vcf"]);
+        assert_eq!(client.host.requests.len(), 3);
+        for request in &client.host.requests {
+            assert_eq!(request.url, collection, "{} on its stream", request.method);
+            assert_eq!(request.header("Host"), Some("dav.example.com"));
+            assert!(request.path.starts_with("/book/"), "{}", request.path);
+        }
     }
 }

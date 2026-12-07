@@ -6,22 +6,28 @@
 //! The enumeration is neither addressbook- nor calendar-shaped: it asks a
 //! collection what changed since a token and answers hrefs and ETags.
 
-use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
+use core::future::Future;
+use std::pin::pin;
+
+use io_free::io::Io;
+use io_http::coroutine::Http;
 use io_webdav::{
-    coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-    rfc4918::{GETETAG, WebdavAuth, send::WebdavSendError},
+    rfc4918::{GETETAG, send::WebdavSendError},
     rfc6578::sync_collection::{
-        WebdavSyncCollection, WebdavSyncCollectionError, WebdavSyncCollectionOptions,
-        WebdavSyncDelta,
+        WebdavSyncCollectionError, WebdavSyncCollectionOptions, WebdavSyncDelta,
+        webdav_sync_collection,
     },
 };
 use url::Url;
 
 use crate::{
-    client::{Auth, Client, Host, USER_AGENT},
+    client::{Auth, Client, Host, USER_AGENT, http::HttpWay},
     error::{BridgeError, coroutine_error},
     mail::base64,
 };
+
+/// The vocabulary token of every WebDAV coroutine.
+pub const IO: Io<Http> = Io::new();
 
 /// How many truncated rounds one `sync-collection` drain follows, so a
 /// server answering truncated forever cannot spin the sync.
@@ -83,20 +89,6 @@ pub fn href_resource(href: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-impl Auth<'_> {
-    /// The WebDAV auth scheme: Bearer (RFC 6750) for a token, else Basic.
-    ///
-    /// Basic is the only password scheme DAV servers negotiate in practice.
-    pub fn webdav(&self) -> WebdavAuth {
-        match *self {
-            Self::Basic { login, password } => {
-                WebdavAuth::Basic(HttpAuthBasic::new(login, password))
-            }
-            Self::Bearer(token) => WebdavAuth::Bearer(HttpAuthBearer::new(token)),
-        }
-    }
-}
-
 /// A WebDAV server signed in to.
 pub struct Webdav<'c, H> {
     pub client: &'c mut Client<H>,
@@ -122,15 +114,16 @@ impl<H: Host> Webdav<'_, H> {
         sync_token: Option<&str>,
         mut opts: WebdavSyncCollectionOptions,
     ) -> Result<Option<WebdavSyncDelta>, BridgeError> {
-        let auth = self.auth.webdav();
+        let auth = self.auth.authorization();
         let mut token = sync_token.map(str::to_string);
         let mut delta = WebdavSyncDelta::default();
         let mut rounds = 0;
 
         loop {
-            let coroutine = WebdavSyncCollection::new(
+            let coroutine = webdav_sync_collection(
+                IO,
                 url,
-                &auth,
+                Some(&auth),
                 USER_AGENT,
                 url.path(),
                 token.as_deref(),
@@ -186,44 +179,26 @@ impl<H: Host> Webdav<'_, H> {
 }
 
 impl<H: Host> Client<H> {
-    /// Runs one `sync-collection` round, surfacing the refusals acted on.
-    ///
-    /// [`Client::run`] would erase the error variants they ride in.
+    /// Runs one `sync-collection` round on `target`, surfacing the
+    /// refusals acted on.
     fn run_sync_collection(
         &mut self,
         target: &Url,
-        mut coroutine: WebdavSyncCollection,
+        coroutine: impl Future<Output = Result<WebdavSyncDelta, WebdavSyncCollectionError>>,
     ) -> Result<SyncRound, BridgeError> {
-        let mut arg: Option<Vec<u8>> = None;
+        let coroutine = pin!(coroutine);
 
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                WebdavCoroutineState::Complete(Ok(delta)) => return Ok(SyncRound::Page(delta)),
-                WebdavCoroutineState::Complete(Err(
-                    WebdavSyncCollectionError::InvalidSyncToken,
-                )) => {
-                    return Ok(SyncRound::InvalidToken);
-                }
-                WebdavCoroutineState::Complete(Err(
-                    WebdavSyncCollectionError::UnsupportedReport,
-                )) => {
-                    return Ok(SyncRound::UnsupportedReport);
-                }
-                WebdavCoroutineState::Complete(Err(
-                    err @ WebdavSyncCollectionError::Send(WebdavSendError::HttpStatus {
-                        status: 400,
-                        ..
-                    }),
-                )) => return Ok(SyncRound::BadRequest(coroutine_error(&err))),
-                WebdavCoroutineState::Complete(Err(err)) => return Err(coroutine_error(&err)),
-                WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-                    self.http_write(target.as_str(), &bytes)?;
-                    arg = None;
-                }
-                WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-                    arg = Some(self.http_read(target.as_str())?);
-                }
-            }
+        match self.http(HttpWay::fixed(target.as_str()), coroutine)? {
+            Ok(delta) => Ok(SyncRound::Page(delta)),
+            Err(WebdavSyncCollectionError::InvalidSyncToken) => Ok(SyncRound::InvalidToken),
+            Err(WebdavSyncCollectionError::UnsupportedReport) => Ok(SyncRound::UnsupportedReport),
+            Err(
+                err @ WebdavSyncCollectionError::Send(WebdavSendError::HttpStatus {
+                    status: 400,
+                    ..
+                }),
+            ) => Ok(SyncRound::BadRequest(coroutine_error(&err))),
+            Err(err) => Err(coroutine_error(&err)),
         }
     }
 }

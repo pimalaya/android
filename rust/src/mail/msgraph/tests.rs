@@ -24,8 +24,8 @@ use io_msgraph::v1::{
             messages::{
                 MsgraphEmailAddress, MsgraphFlagStatus, MsgraphFollowupFlag,
                 MsgraphInternetMessageHeader, MsgraphMessage, MsgraphRecipient,
-                delta::{MsgraphMessageDelta, MsgraphMessagesDeltaResponse},
-                list::MsgraphMessagesListResponse,
+                delta::{MsgraphMessageDelta, MsgraphMessageDeltaResponse},
+                list::MsgraphMessageListResponse,
             },
         },
     },
@@ -336,7 +336,7 @@ impl FakeGraph {
             .map(|(id, _)| (*id).clone())
             .collect();
         self.listed += ids.len();
-        let page = MsgraphMessagesListResponse {
+        let page = MsgraphMessageListResponse {
             value: ids.iter().map(|id| self.message(id)).collect(),
             next_link: (matching.len() > take).then(|| format!("{MESSAGES}?$skip={take}")),
             ..Default::default()
@@ -392,7 +392,7 @@ impl FakeGraph {
                 let value: Vec<MsgraphMessageDelta> =
                     touched.iter().map(|id| self.row(id)).collect();
                 self.delta_rows += value.len();
-                let page = MsgraphMessagesDeltaResponse {
+                let page = MsgraphMessageDeltaResponse {
                     value,
                     next_link: None,
                     delta_link: Some(format!("{DELTA}?$deltatoken={}", self.log.len())),
@@ -425,7 +425,7 @@ impl FakeGraph {
             ),
             false => (None, Some(format!("{DELTA}?$deltatoken={mark}"))),
         };
-        let page = MsgraphMessagesDeltaResponse {
+        let page = MsgraphMessageDeltaResponse {
             value,
             next_link,
             delta_link,
@@ -2191,4 +2191,21 @@ fn a_slash_in_a_folders_own_name_keys_a_collection_of_its_own() {
         .map(|(id, name, label)| (id.to_string(), name.to_string(), label.to_string()))
         .collect();
     assert_eq!(roster, expected);
+}
+
+/// A send refused before any byte went out (an argument the coroutine
+/// refuses, a URL or a body that would not build) or answered by a status
+/// is not taken; a failure of the exchange may have sent it.
+#[test]
+fn a_send_refused_inside_the_coroutine_is_not_taken() {
+    use io_http::coroutine::HttpSendError;
+    use io_msgraph::v1::send::MsgraphSendError;
+
+    let refused = MsgraphSendError::InvalidRequest("no user".into());
+    assert!(!super::send_taken(&refused));
+    let unbuilt = MsgraphSendError::ParseUrl(url::ParseError::EmptyHost);
+    assert!(!super::send_taken(&unbuilt));
+
+    let lost = MsgraphSendError::Send(HttpSendError::UrlUnsupportedScheme("ftp".into()));
+    assert!(super::send_taken(&lost));
 }

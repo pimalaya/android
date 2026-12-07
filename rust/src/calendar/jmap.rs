@@ -7,6 +7,8 @@
 //! `CalendarEvent/set` takes ([`jscalendar_event`]), or the update patch
 //! between two such entries ([`JmapCalendarEventPatch::diff`]).
 
+use core::future::Future;
+
 use std::collections::BTreeMap;
 
 use ical::ical::Ical;
@@ -25,7 +27,9 @@ use crate::{
     calendar::{Calendar, Event, EventRef, cst_of, read::organized},
     client::{
         Host,
-        jmap::{Jmap, JmapCalls, etag, jmap_collection_path, page_size, paged, refused, sessions},
+        jmap::{
+            IO, Jmap, JmapCalls, etag, jmap_collection_path, page_size, paged, refused, sessions,
+        },
     },
     error::{BridgeError, coroutine_error},
     offline::default_role,
@@ -45,8 +49,7 @@ impl<H: Host> Jmap<'_, H> {
         let api_url = session.api_url.clone();
 
         let opts = JmapCalendarGetOptions::default();
-        let coroutine =
-            JmapCalendarGet::new(&session, &auth, opts).map_err(|err| err.to_string())?;
+        let coroutine = jmap_calendar_get(IO, &session, &auth, opts);
         let out = self.run(&api_url, coroutine)?;
 
         Ok(out
@@ -116,7 +119,7 @@ impl<H: Host> Jmap<'_, H> {
     fn run_event_set(
         &mut self,
         api_url: &Url,
-        coroutine: JmapCalendarEventSet,
+        coroutine: impl Future<Output = Result<JmapCalendarEventSetOutput, JmapCalendarEventSetError>>,
     ) -> Result<JmapCalendarEventSetOutput, BridgeError> {
         self.try_run(api_url, coroutine)?.map_err(|err| {
             sessions().forget(api_url);
@@ -145,8 +148,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             limit: Some(limit),
             ..Default::default()
         };
-        let coroutine = JmapCalendarEventQuery::new(&self.session, &self.auth, opts)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_calendar_event_query(IO, &self.session, &self.auth, opts);
         self.jmap.run(&self.session.api_url, coroutine)
     }
 
@@ -157,8 +159,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             ids: Some(vec![id.to_string()]),
             ..Default::default()
         };
-        let coroutine = JmapCalendarEventGet::new(&self.session, &self.auth, opts)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_calendar_event_get(IO, &self.session, &self.auth, opts);
         let out = self.jmap.run(&self.session.api_url, coroutine)?;
         Ok((out.events.into_iter().next(), out.new_state))
     }
@@ -169,8 +170,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         &mut self,
         args: JmapCalendarEventSetArgs,
     ) -> Result<JmapCalendarEventSetOutput, BridgeError> {
-        let coroutine = JmapCalendarEventSet::new(&self.session, &self.auth, args)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_calendar_event_set(IO, &self.session, &self.auth, args);
         self.jmap.run_event_set(&self.session.api_url, coroutine)
     }
 }

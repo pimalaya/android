@@ -3,44 +3,45 @@
 //! The [`Gpeople`] backend: contact groups and connections as addressbooks
 //! and cards, the batch verbs, group memberships and the sync-token round.
 
-use std::collections::HashMap;
+use core::future::Future;
+use std::{collections::HashMap, pin::pin};
 
-use io_gpeople::{
-    coroutine::{GpeopleCoroutine, GpeopleCoroutineState, GpeopleYield},
-    v1::{
-        rest::{
-            contact_groups::{
-                GpeopleContactGroup, GpeopleContactGroupType,
-                list::{GpeopleContactGroupsList, GpeopleContactGroupsListParams},
-                members::modify::GpeopleContactGroupMembersModify,
-            },
-            people::{
-                GpeoplePerson, GpeoplePersonField, GpeoplePersonResponse,
-                batch_create_contacts::GpeopleContactsBatchCreate,
-                batch_delete_contacts::GpeopleContactsBatchDelete,
-                connections::list::{
-                    GpeopleConnectionsList, GpeopleConnectionsListParams,
-                    GpeopleConnectionsListResponse,
-                },
-                create_contact::GpeopleContactCreate,
-                delete_contact::GpeopleContactDelete,
-                get::GpeoplePersonGet,
-                get_batch_get::GpeoplePersonsBatchGet,
-                update_contact::GpeopleContactUpdate,
-                vcard::{GPEOPLE_PERSON_VCARD_FIELDS, GpeoplePersonVcard},
-            },
+use io_free::io::Io;
+use io_gpeople::v1::{
+    rest::{
+        contact_groups::{
+            GpeopleContactGroup, GpeopleContactGroupType,
+            list::{GpeopleContactGroupListParams, gpeople_contact_group_list},
+            members::modify::gpeople_contact_group_member_modify,
         },
-        send::{GPEOPLE_API_BASE, GpeopleSendError, GpeopleSendOutput},
+        people::{
+            GpeoplePerson, GpeoplePersonField, GpeoplePersonResponse,
+            batch_create_contacts::gpeople_contact_batch_create,
+            batch_delete_contacts::gpeople_contact_batch_delete,
+            connections::list::{
+                GpeopleConnectionListParams, GpeopleConnectionListResponse, gpeople_connection_list,
+            },
+            create_contact::gpeople_contact_create,
+            delete_contact::gpeople_contact_delete,
+            get::gpeople_person_get,
+            get_batch_get::gpeople_person_batch_get,
+            update_contact::gpeople_contact_update,
+            vcard::{GPEOPLE_PERSON_VCARD_FIELDS, GpeoplePersonVcard},
+        },
     },
+    send::{GPEOPLE_API_BASE, GpeopleSendError},
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_http::coroutine::Http;
 
 use crate::{
-    client::{Client, Host},
+    client::{Auth, Client, Host, http::HttpWay},
     contact::{Addressbook, Card, CardDelta},
     error::{BridgeError, coroutine_error},
     offline::default_role,
 };
+
+/// The vocabulary token of every People coroutine.
+const IO: Io<Http> = Io::new();
 
 /// The person fields an update with no base replaces: every field the
 /// vCard projection writes, the `clientData` stash included.
@@ -84,17 +85,16 @@ impl<H: Host> Gpeople<'_, H> {
     /// Doubles as the onboarding connection check. URLs are left empty
     /// for the caller to compose.
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::Bearer(self.token).authorization();
 
         let mut books = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
-            let params = GpeopleContactGroupsListParams {
+            let params = GpeopleContactGroupListParams {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let coroutine = GpeopleContactGroupsList::new(&auth, &[], &params)
-                .map_err(|err| err.to_string())?;
+            let coroutine = gpeople_contact_group_list(IO, &auth, &[], &params);
             let page = self.run(coroutine)?;
 
             for book in page.contact_groups.into_iter().filter_map(google_book) {
@@ -143,7 +143,7 @@ impl<H: Host> Gpeople<'_, H> {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GpeopleConnectionsListParams {
+            let params = GpeopleConnectionListParams {
                 page_size: Some(PEOPLE_PAGE_SIZE),
                 page_token: page_token.as_deref(),
                 request_sync_token: true,
@@ -228,10 +228,10 @@ impl<H: Host> Gpeople<'_, H> {
     /// Creates the vCard as a contact, under the id the server assigns.
     pub fn create_card(&mut self, vcard: &str) -> Result<Card, BridgeError> {
         let person = written_person(vcard)?;
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::Bearer(self.token).authorization();
 
-        let coroutine = GpeopleContactCreate::new(&auth, &person, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-            .map_err(|err| err.to_string())?;
+        let coroutine =
+            gpeople_contact_create(IO, &auth, &person, GPEOPLE_PERSON_VCARD_FIELDS, &[]);
         Ok(google_card(self.run(coroutine)?))
     }
 
@@ -304,15 +304,15 @@ impl<H: Host> Gpeople<'_, H> {
             person.merge_unprojected(&read, &fields);
             person.etag = etag.clone().unwrap_or_default();
 
-            let auth = HttpAuthBearer::new(self.token);
-            let coroutine = GpeopleContactUpdate::new(
+            let auth = Auth::Bearer(self.token).authorization();
+            let coroutine = gpeople_contact_update(
+                IO,
                 &auth,
                 &person,
                 &fields,
                 GPEOPLE_PERSON_VCARD_FIELDS,
                 &[],
-            )
-            .map_err(|err| err.to_string())?;
+            );
             match self.run(coroutine) {
                 Ok(updated) => return Ok(google_card(updated)),
                 Err(err) if is_stale_etag(&err) && !last => etag = None,
@@ -326,9 +326,9 @@ impl<H: Host> Gpeople<'_, H> {
 
     /// Deletes the People contact `id`.
     pub fn delete_card(&mut self, id: &str) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = GpeopleContactDelete::new(&auth, &format!("people/{id}"))
-            .map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let resource_name = format!("people/{id}");
+        let coroutine = gpeople_contact_delete(IO, &auth, &resource_name);
         self.run(coroutine)?;
 
         Ok(())
@@ -340,7 +340,7 @@ impl<H: Host> Gpeople<'_, H> {
     /// A create carries no correlation key: request order is the
     /// response's contract.
     pub fn create_cards(&mut self, vcards: &[String]) -> Result<Vec<Card>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::Bearer(self.token).authorization();
 
         let persons = vcards
             .iter()
@@ -350,8 +350,7 @@ impl<H: Host> Gpeople<'_, H> {
         let mut cards = Vec::with_capacity(persons.len());
         for chunk in persons.chunks(GOOGLE_CREATE_CHUNK) {
             let coroutine =
-                GpeopleContactsBatchCreate::new(&auth, chunk, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                    .map_err(|err| err.to_string())?;
+                gpeople_contact_batch_create(IO, &auth, chunk, GPEOPLE_PERSON_VCARD_FIELDS, &[]);
             let response = self.run(coroutine)?;
 
             // NOTE: a count mismatch would misattribute server ids to
@@ -377,12 +376,11 @@ impl<H: Host> Gpeople<'_, H> {
 
     /// Deletes the contacts `ids`, [`GOOGLE_DELETE_CHUNK`] a call.
     pub fn delete_cards(&mut self, ids: &[String]) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::Bearer(self.token).authorization();
 
         let names: Vec<String> = ids.iter().map(|id| format!("people/{id}")).collect();
         for chunk in names.chunks(GOOGLE_DELETE_CHUNK) {
-            let coroutine =
-                GpeopleContactsBatchDelete::new(&auth, chunk).map_err(|err| err.to_string())?;
+            let coroutine = gpeople_contact_batch_delete(IO, &auth, chunk);
             self.run(coroutine)?;
         }
 
@@ -400,17 +398,12 @@ impl<H: Host> Gpeople<'_, H> {
         add: &[String],
         remove: &[String],
     ) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::Bearer(self.token).authorization();
         let person = vec![format!("people/{id}")];
 
         for group in add {
-            let coroutine = GpeopleContactGroupMembersModify::new(
-                &auth,
-                &format!("contactGroups/{group}"),
-                &person,
-                &[],
-            )
-            .map_err(|err| err.to_string())?;
+            let group = format!("contactGroups/{group}");
+            let coroutine = gpeople_contact_group_member_modify(IO, &auth, &group, &person, &[]);
             let out = self.run(coroutine)?;
 
             if !out.not_found_resource_names.is_empty() {
@@ -423,13 +416,8 @@ impl<H: Host> Gpeople<'_, H> {
         }
 
         for group in remove {
-            let coroutine = GpeopleContactGroupMembersModify::new(
-                &auth,
-                &format!("contactGroups/{group}"),
-                &[],
-                &person,
-            )
-            .map_err(|err| err.to_string())?;
+            let group = format!("contactGroups/{group}");
+            let coroutine = gpeople_contact_group_member_modify(IO, &auth, &group, &[], &person);
             let out = self.run(coroutine)?;
 
             if !out
@@ -454,13 +442,10 @@ impl<H: Host> Gpeople<'_, H> {
 /// The People coroutine runner.
 impl<H: Host> Gpeople<'_, H> {
     /// Runs a People coroutine to completion on the People API origin.
-    fn run<C, T>(&mut self, coroutine: C) -> Result<T, BridgeError>
-    where
-        C: GpeopleCoroutine<
-                Yield = GpeopleYield,
-                Return = Result<GpeopleSendOutput<T>, GpeopleSendError>,
-            >,
-    {
+    fn run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, GpeopleSendError>>,
+    ) -> Result<T, BridgeError> {
         self.try_run(coroutine)?
             .map_err(|err| coroutine_error(&err))
     }
@@ -468,31 +453,13 @@ impl<H: Host> Gpeople<'_, H> {
     /// [`Self::run`] keeping People's own error, so a caller can
     /// tell its reasons apart (an expired sync token); the outer error
     /// is the transport's.
-    fn try_run<C, T>(
+    fn try_run<T>(
         &mut self,
-        mut coroutine: C,
-    ) -> Result<Result<T, GpeopleSendError>, BridgeError>
-    where
-        C: GpeopleCoroutine<
-                Yield = GpeopleYield,
-                Return = Result<GpeopleSendOutput<T>, GpeopleSendError>,
-            >,
-    {
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                GpeopleCoroutineState::Complete(Ok(output)) => return Ok(Ok(output.response)),
-                GpeopleCoroutineState::Complete(Err(err)) => return Ok(Err(err)),
-                GpeopleCoroutineState::Yielded(GpeopleYield::WantsRead) => {
-                    arg = Some(self.client.http_read(GPEOPLE_API_BASE)?);
-                }
-                GpeopleCoroutineState::Yielded(GpeopleYield::WantsWrite(bytes)) => {
-                    self.client.http_write(GPEOPLE_API_BASE, &bytes)?;
-                    arg = None;
-                }
-            }
-        }
+        coroutine: impl Future<Output = Result<T, GpeopleSendError>>,
+    ) -> Result<Result<T, GpeopleSendError>, BridgeError> {
+        let coroutine = pin!(coroutine);
+        self.client
+            .http(HttpWay::fixed(GPEOPLE_API_BASE), coroutine)
     }
 }
 
@@ -530,29 +497,27 @@ impl<H: Host> Gpeople<'_, H> {
     fn connections(
         &mut self,
         fields: &[GpeoplePersonField],
-        params: &GpeopleConnectionsListParams,
-    ) -> Result<Result<GpeopleConnectionsListResponse, GpeopleSendError>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GpeopleConnectionsList::new(&auth, fields, params).map_err(|err| err.to_string())?;
+        params: &GpeopleConnectionListParams<'_>,
+    ) -> Result<Result<GpeopleConnectionListResponse, GpeopleSendError>, BridgeError> {
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gpeople_connection_list(IO, &auth, fields, params);
         self.try_run(coroutine)
     }
 
     /// Reads one person, at an etag an update takes.
     fn read_person(&mut self, resource_name: &str) -> Result<GpeoplePerson, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::Bearer(self.token).authorization();
         let coroutine =
-            GpeoplePersonGet::new(&auth, resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                .map_err(|err| err.to_string())?;
+            gpeople_person_get(IO, &auth, resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[]);
         self.run(coroutine)
     }
 
     /// Reads at most [`GOOGLE_BATCH_GET_CHUNK`] persons by resource name,
     /// everything the vCard projection reads.
     fn batch_get(&mut self, names: &[String]) -> Result<Vec<GpeoplePersonResponse>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = GpeoplePersonsBatchGet::new(&auth, names, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-            .map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine =
+            gpeople_person_batch_get(IO, &auth, names, GPEOPLE_PERSON_VCARD_FIELDS, &[]);
         Ok(self.run(coroutine)?.responses)
     }
 }
@@ -696,8 +661,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use io_gpeople::v1::{
-        query::to_field_mask,
-        rest::people::{GpeopleStatus, get_batch_get::GpeoplePersonsBatchGetResponse},
+        rest::people::{GpeopleStatus, get_batch_get::GpeoplePersonBatchGetResponse},
+        send::to_field_mask,
     };
     use serde_json::{Value, json};
 
@@ -736,7 +701,7 @@ mod tests {
             if request_sync_token {
                 assert_eq!(
                     request.param("personFields"),
-                    Some(to_field_mask(&sync_fields()).as_str()),
+                    Some(to_field_mask(&sync_fields()).unwrap().as_str()),
                     "a sync round asks the same mask"
                 );
             }
@@ -761,7 +726,7 @@ mod tests {
             let end = (start + size).min(source.len());
             let last = end == source.len();
 
-            let page = GpeopleConnectionsListResponse {
+            let page = GpeopleConnectionListResponse {
                 connections: source[start..end]
                     .iter()
                     .map(|person| serde_json::from_value(person.clone()).unwrap())
@@ -800,7 +765,7 @@ mod tests {
                     }
                 })
                 .collect();
-            FakeResponse::json(200, &GpeoplePersonsBatchGetResponse { responses })
+            FakeResponse::json(200, &GpeoplePersonBatchGetResponse { responses })
         }
     }
 
@@ -1017,7 +982,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            FakeResponse::json(200, &GpeoplePersonsBatchGetResponse { responses })
+            FakeResponse::json(200, &GpeoplePersonBatchGetResponse { responses })
         }));
 
         let mut gpeople = Gpeople {

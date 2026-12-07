@@ -3,16 +3,16 @@
 //! The [`super`] rules over a scripted server: redirects refused, a CDN
 //! download followed without the token, the cleartext rule on writes.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, pin::pin};
 
-use io_http::rfc7617::basic::HttpAuthBasic;
-use io_jmap::rfc8620::{blob_download::JmapBlobDownload, session_get::JmapSessionGet};
-use io_webdav::{rfc4918::WebdavAuth, rfc5397::current_user_principal::WebdavCurrentUserPrincipal};
+use io_free::io::Io;
+use io_http::coroutine::Http;
+use io_webdav::rfc5397::current_user_principal::webdav_current_user_principal;
 use secrecy::SecretString;
 use url::Url;
 
 use crate::client::trust::*;
-use crate::client::{Auth, Client, Host, USER_AGENT, jmap::Jmap, webdav::Webdav};
+use crate::client::{Auth, Client, Host, USER_AGENT, http::HttpWay, jmap::Jmap, webdav::Webdav};
 
 /// A server answering each request with the next scripted answer.
 struct Scripted {
@@ -90,10 +90,22 @@ fn principal_found() -> String {
 /// The principal PROPFIND of a DAV account, signed in with a password.
 fn principal(client: &mut Client<Scripted>) -> Result<Option<Url>, BridgeError> {
     let start: Url = "https://dav.example.org/".parse().unwrap();
-    let auth = WebdavAuth::Basic(HttpAuthBasic::new("jane", "secret"));
-    client.run_redirect(&start, |url| {
-        WebdavCurrentUserPrincipal::new(url, &auth, USER_AGENT)
-    })
+    let auth = Auth::Basic {
+        login: "jane",
+        password: "secret",
+    }
+    .authorization();
+    let io = Io::<Http>::new();
+    let coroutine = pin!(webdav_current_user_principal(
+        io,
+        &start,
+        Some(&auth),
+        USER_AGENT
+    ));
+    let found = client.http(HttpWay::request(), coroutine)?;
+    found
+        .map(|found| found.body)
+        .map_err(|err| crate::error::coroutine_error(&err))
 }
 
 /// A redirect on the same server keeps the credential.
@@ -143,7 +155,7 @@ fn an_endless_redirect_stops_after_five_hops() {
     let err = principal(&mut client).unwrap_err();
 
     assert!(
-        err.message.contains("Too many redirects"),
+        err.message.contains("unexpected redirect"),
         "{}",
         err.message
     );
@@ -165,16 +177,39 @@ fn a_blob_download_follows_a_cdn_without_the_token() {
         session_url: start.clone(),
         auth: Auth::Bearer("token"),
     }
-    .run_redirect(&start, CrossOrigin::Anonymous, |url| {
-        Ok(JmapBlobDownload::new(&auth, url))
-    })
+    .download(&start, &auth)
     .unwrap();
 
-    assert_eq!(out.data, b"blob");
+    assert_eq!(out, b"blob");
     assert!(client.host.authorized(0));
     assert_eq!(client.host.writes[1].0, "https://cdn.example.net/b1?sig=x");
     assert!(!client.host.authorized(1));
     assert!(!client.host.writes[1].1.contains("token"));
+}
+
+/// A download redirected without end stops after the bound, its hops off
+/// the credential's origin included: the chain is its only bound.
+#[test]
+fn an_endless_download_redirect_stops_after_five_hops() {
+    let looping = moved("https://cdn.example.net/b1");
+    let mut client = Client::new(Scripted::new(&[looping.as_str(); 12]));
+    let start: Url = "https://api.example.org/download/a1/b1".parse().unwrap();
+    let auth = SecretString::from("Bearer token");
+
+    let err = Jmap {
+        client: &mut client,
+        session_url: start.clone(),
+        auth: Auth::Bearer("token"),
+    }
+    .download(&start, &auth)
+    .unwrap_err();
+
+    assert!(
+        err.message.contains("Too many redirects"),
+        "{}",
+        err.message
+    );
+    assert_eq!(client.host.writes.len(), MAX_REDIRECTS + 1);
 }
 
 /// Even without its token, a download is not followed to plain http.
@@ -189,9 +224,7 @@ fn a_blob_download_is_not_followed_to_plain_http() {
         session_url: start.clone(),
         auth: Auth::Bearer("token"),
     }
-    .run_redirect(&start, CrossOrigin::Anonymous, |url| {
-        Ok(JmapBlobDownload::new(&auth, url))
-    })
+    .download(&start, &auth)
     .unwrap_err();
 
     assert!(err.message.contains("unencrypted"), "{}", err.message);
@@ -205,16 +238,13 @@ fn a_jmap_session_redirect_to_another_server_is_refused() {
         "https://evil.example/jmap/session",
     )]));
     let start: Url = "https://api.example.org/jmap/session".parse().unwrap();
-    let auth = SecretString::from("Bearer token");
 
     let err = Jmap {
         client: &mut client,
         session_url: start.clone(),
         auth: Auth::Bearer("token"),
     }
-    .run_redirect(&start, CrossOrigin::Refuse, |url| {
-        Ok(JmapSessionGet::new(&auth, url))
-    })
+    .check_session()
     .unwrap_err();
 
     assert!(err.message.contains("another server"), "{}", err.message);
@@ -419,17 +449,4 @@ fn a_dav_listing_that_is_not_whole_is_refused() {
     assert!(listing(cut).is_err(), "a cut document lists nothing");
     assert!(listing("<html><body>Sign in</body></html>").is_err());
     assert!(listing("").is_err());
-}
-
-/// Stripping the credential leaves the rest of the request whole.
-#[test]
-fn stripping_the_credential_keeps_the_rest() {
-    let request =
-        b"GET /b HTTP/1.1\r\nHost: a\r\nauthorization: Bearer t\r\nAccept: */*\r\n\r\nbody";
-    assert_eq!(
-        &*strip_authorization(request),
-        b"GET /b HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\nbody"
-    );
-    let body = b"Authorization: not a header, a body chunk";
-    assert_eq!(&*strip_authorization(body), body);
 }

@@ -43,7 +43,6 @@ fn the_default_is_the_one_jmap_names() {
 }
 
 mod fake {
-    use io_jmap::coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield};
     use secrecy::SecretString;
     use serde_json::{Map, Value, from_value, json};
 
@@ -656,25 +655,22 @@ mod fake {
             destroy: Some(vec!["ev1".into()]),
             ..Default::default()
         };
-        let mut coroutine =
-            JmapCalendarEventSet::new(&session, &SecretString::from("Bearer jane"), args).unwrap();
-        let body =
-            br#"{"methodResponses":[["error",{"type":"stateMismatch"},"c0"]],"sessionState":"s2"}"#;
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
+        let body = json!({
+            "methodResponses": [["error", { "type": "stateMismatch" }, "c0"]],
+            "sessionState": "s2",
+        });
+        let mut client = Client::new(FakeServer::new(|_| FakeResponse::json(200, &body)));
+        let mut jmap = Jmap {
+            client: &mut client,
+            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
+            auth: Auth::Bearer("jane"),
+        };
+        let auth = SecretString::from("Bearer jane");
+        let coroutine = jmap_calendar_event_set(IO, &session, &auth, args);
 
-        let mut arg: Option<&[u8]> = None;
-        let err = loop {
-            match coroutine.resume(arg.take()) {
-                JmapCoroutineState::Yielded(JmapYield::WantsWrite(_)) => {}
-                JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(&reply),
-                JmapCoroutineState::Complete(Err(err)) => break err,
-                JmapCoroutineState::Complete(Ok(_)) => panic!("a refused set completed"),
-            }
+        let err = match jmap.try_run(&session.api_url, coroutine).unwrap() {
+            Err(err) => err,
+            Ok(_) => panic!("a refused set completed"),
         };
 
         assert_eq!(set_failure(&err).status, Some(412));

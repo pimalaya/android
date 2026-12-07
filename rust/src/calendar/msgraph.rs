@@ -19,31 +19,26 @@
 //! written as its master, then each occurrence held otherwise as its
 //! instance: patched, deleted, or patched back, Graph having no reset.
 
+use core::future::Future;
 use std::collections::BTreeMap;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
-use io_msgraph::{
-    coroutine::*,
-    v1::{
-        rest::users::{
-            calendars::{
-                MsgraphCalendar,
-                list::{
-                    MsgraphCalendarsList, MsgraphCalendarsListParams, MsgraphCalendarsListResponse,
-                },
-            },
-            events::{
-                MsgraphEvent, MsgraphEventType,
-                delete::MsgraphEventDelete,
-                get::MsgraphEventGet,
-                ical::{MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND},
-                instances::MsgraphEventInstances,
-                list::{MsgraphEventsList, MsgraphEventsListParams, MsgraphEventsListResponse},
-                update::MsgraphEventUpdate,
-            },
+use io_msgraph::v1::{
+    rest::users::{
+        calendars::{
+            MsgraphCalendar,
+            list::{MsgraphCalendarListParams, MsgraphCalendarListResponse, msgraph_calendar_list},
         },
-        send::{MsgraphSend, MsgraphSendError, MsgraphSendOutput},
+        events::{
+            MsgraphEvent, MsgraphEventType,
+            delete::msgraph_event_delete,
+            get::msgraph_event_get,
+            ical::{MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND},
+            instances::msgraph_event_instance_list,
+            list::{MsgraphEventListParams, MsgraphEventListResponse, msgraph_event_list},
+            update::msgraph_event_update,
+        },
     },
+    send::{MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send},
 };
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use serde_json::{Map, Value, to_value};
@@ -60,9 +55,9 @@ use crate::{
     },
     client::{
         Host,
-        msgraph::{Msgraph, alone, batched, graph_url, parse_graph_url},
+        msgraph::{IO, Msgraph, alone, batched, graph_url, parse_graph_url},
     },
-    error::{BridgeError, REFUSED, parts_failure},
+    error::{BridgeError, REFUSED, chain, parts_failure},
     offline::default_role,
 };
 
@@ -83,14 +78,13 @@ impl<H: Host> Msgraph<'_, H> {
     /// Lists the user's calendars. Collection URLs are left empty: the
     /// caller composes them, only it knowing the account they belong to.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let params = MsgraphCalendarsListParams {
+        let auth = self.auth();
+        let params = MsgraphCalendarListParams {
             top: Some(100),
             ..Default::default()
         };
 
-        let coroutine =
-            MsgraphCalendarsList::new(&auth, "me", &params).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_calendar_list(IO, &auth, "me", &params);
         let mut page = self.run(coroutine)?;
 
         let mut calendars = Vec::new();
@@ -101,7 +95,10 @@ impl<H: Host> Msgraph<'_, H> {
                 break;
             };
             let url = parse_graph_url(&next)?;
-            page = self.run(MsgraphSend::<MsgraphCalendarsListResponse>::get(&auth, url))?;
+            page = self.run(msgraph_send::<_, MsgraphCalendarListResponse>(
+                IO,
+                MsgraphRequest::get(&auth, url),
+            ))?;
         }
 
         Ok(calendars)
@@ -110,15 +107,14 @@ impl<H: Host> Msgraph<'_, H> {
     /// Enumerates a calendar's lone events and series masters, in full,
     /// each named by its Graph id at its `changeKey`.
     pub fn list_events(&mut self, calendar: &str) -> Result<Vec<EventRef>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let params = MsgraphEventsListParams {
+        let auth = self.auth();
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(LIST_SELECT),
             ..Default::default()
         };
 
-        let coroutine = MsgraphEventsList::new(&auth, "me", Some(calendar), &params)
-            .map_err(|err| err.to_string())?;
+        let coroutine = msgraph_event_list(IO, &auth, "me", Some(calendar), &params, None);
         let events = self.event_pages(coroutine)?;
 
         Ok(unique(events)?
@@ -203,21 +199,20 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// Files an iCalendar object's master as an event ([`Self::create_event`]).
     fn create_master(&mut self, calendar: &str, ical: &str) -> Result<EventRef, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let event =
             MsgraphEvent::create_from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
         let uid = event.stashed_uid();
 
         let url = graph_url(&format!("me/calendars/{calendar}/events"))?;
-        let coroutine =
-            MsgraphSend::<MsgraphEvent>::post_json(&auth, url, &create_body(&event, ical))
-                .map_err(|err| err.to_string())?;
+        let request = MsgraphRequest::post_json(&auth, url, &create_body(&event, ical))
+            .map_err(|err| chain(&err))?;
+        let coroutine = msgraph_send::<_, MsgraphEvent>(IO, request);
         let created = self.run(coroutine)?;
         let stored = self.fetch_event(&created.id)?;
 
         if uid.is_some() && stored.stashed_uid() != uid {
-            let coroutine =
-                MsgraphEventDelete::new(&auth, "me", &created.id).map_err(|err| err.to_string())?;
+            let coroutine = msgraph_event_delete(IO, &auth, "me", &created.id);
             if let Err(err) = self.run(coroutine) {
                 log::warn!(
                     "cannot delete event {} that lost its UID: {err}",
@@ -259,7 +254,7 @@ impl<H: Host> Msgraph<'_, H> {
     /// Deletes an event, the whole series for a master, conditionally on
     /// `if_match`; one read or answered gone (404, 410) is deleted already.
     pub fn delete_event(&mut self, id: &str, if_match: Option<&str>) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let gone = |err: &BridgeError| matches!(err.status, Some(404 | 410));
         if if_match.is_some() {
             let current = match self.fetch_event(id) {
@@ -272,7 +267,7 @@ impl<H: Host> Msgraph<'_, H> {
             check_revision(id, &current, if_match)?;
         }
 
-        let coroutine = MsgraphEventDelete::new(&auth, "me", id).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_event_delete(IO, &auth, "me", id);
         match self.run(coroutine) {
             Err(err) if gone(&err) => Ok(()),
             deleted => deleted.map(|_| ()),
@@ -282,15 +277,10 @@ impl<H: Host> Msgraph<'_, H> {
     /// Reads one event with everything the projection reads, its stash
     /// expanded.
     fn fetch_event(&mut self, id: &str) -> Result<MsgraphEvent, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphEventGet::new(
-            &auth,
-            "me",
-            id,
-            Some(MSGRAPH_EVENT_ICAL_SELECT),
-            Some(MSGRAPH_EVENT_STASH_EXPAND),
-        )
-        .map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let select = Some(MSGRAPH_EVENT_ICAL_SELECT);
+        let expand = Some(MSGRAPH_EVENT_STASH_EXPAND);
+        let coroutine = msgraph_event_get(IO, &auth, "me", id, select, expand);
 
         self.run(coroutine)
     }
@@ -312,9 +302,9 @@ impl<H: Host> Msgraph<'_, H> {
             log::warn!("series {id} has no readable range, its exceptions are skipped");
             return Ok((master, Vec::new()));
         };
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             // NOTE: an exception needs its originalStart for its
             // RECURRENCE-ID, which the default listing leaves out.
@@ -324,8 +314,7 @@ impl<H: Host> Msgraph<'_, H> {
 
         let mut exceptions = Vec::new();
         for (start, end) in windows {
-            let coroutine = MsgraphEventInstances::new(&auth, "me", id, &start, &end, &params)
-                .map_err(|err| err.to_string())?;
+            let coroutine = msgraph_event_instance_list(IO, &auth, "me", id, &start, &end, &params);
             exceptions.extend(
                 self.event_pages(coroutine)?
                     .into_iter()
@@ -337,14 +326,13 @@ impl<H: Host> Msgraph<'_, H> {
     }
 
     /// Every event of a listing, its paging links followed.
-    fn event_pages<C>(&mut self, coroutine: C) -> Result<Vec<MsgraphEvent>, BridgeError>
-    where
-        C: MsgraphCoroutine<
-                Yield = MsgraphYield,
-                Return = Result<MsgraphSendOutput<MsgraphEventsListResponse>, MsgraphSendError>,
-            >,
-    {
-        let auth = HttpAuthBearer::new(self.token);
+    fn event_pages(
+        &mut self,
+        coroutine: impl Future<
+            Output = Result<MsgraphSendOutput<MsgraphEventListResponse>, MsgraphSendError>,
+        >,
+    ) -> Result<Vec<MsgraphEvent>, BridgeError> {
+        let auth = self.auth();
         let mut page = self.run(coroutine)?;
 
         let mut events = Vec::new();
@@ -355,7 +343,8 @@ impl<H: Host> Msgraph<'_, H> {
                 break;
             };
             let url = parse_graph_url(&next)?;
-            page = self.run(MsgraphSend::<MsgraphEventsListResponse>::get(&auth, url))?;
+            let request = MsgraphRequest::get(&auth, url);
+            page = self.run(msgraph_send::<_, MsgraphEventListResponse>(IO, request))?;
         }
 
         Ok(events)
@@ -373,40 +362,41 @@ impl<H: Host> Msgraph<'_, H> {
         start: &str,
         end: &str,
     ) -> Result<Vec<MsgraphEvent>, BridgeError> {
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             // NOTE: an instance is told by its originalStart, which the
             // default listing leaves out.
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             ..Default::default()
         };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphEventInstances::new(&auth, "me", id, start, end, &params)
-            .map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_event_instance_list(IO, &auth, "me", id, start, end, &params);
         self.event_pages(coroutine)
     }
 
     /// Patches one event, answering it as patched.
     fn patch_event(&mut self, id: &str, patch: &MsgraphEvent) -> Result<MsgraphEvent, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphEventUpdate::new(&auth, "me", id, patch).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_event_update(IO, &auth, "me", id, patch);
         self.run(coroutine)
     }
 
     /// Deletes one event.
     fn remove_event(&mut self, id: &str) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphEventDelete::new(&auth, "me", id).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_event_delete(IO, &auth, "me", id);
         self.run(coroutine)?;
         Ok(())
     }
 
     /// Reads one page of an event listing from its absolute URL.
-    fn event_page(&mut self, url: &str) -> Result<MsgraphEventsListResponse, BridgeError> {
+    fn event_page(&mut self, url: &str) -> Result<MsgraphEventListResponse, BridgeError> {
         let url = parse_graph_url(url)?;
-        let auth = HttpAuthBearer::new(self.token);
-        self.run(MsgraphSend::<MsgraphEventsListResponse>::get(&auth, url))
+        let auth = self.auth();
+        self.run(msgraph_send::<_, MsgraphEventListResponse>(
+            IO,
+            MsgraphRequest::get(&auth, url),
+        ))
     }
 }
 
@@ -610,7 +600,7 @@ fn create_body(event: &MsgraphEvent, ical: &str) -> Value {
     body
 }
 
-/// The address one event is read at: the read [`MsgraphEventGet`] sends.
+/// The address one event is read at: the read [`msgraph_event_get`] sends.
 fn event_url(id: &str) -> Result<Url, BridgeError> {
     let mut url = graph_url(&format!("me/events/{id}"))?;
     url.query_pairs_mut()
@@ -620,7 +610,7 @@ fn event_url(id: &str) -> Result<Url, BridgeError> {
 }
 
 /// The address of a series' instances over one window: the first page
-/// [`MsgraphEventInstances`] asks for.
+/// [`msgraph_event_instance_list`] asks for.
 fn instances_url(id: &str, start: &str, end: &str) -> Result<Url, BridgeError> {
     let mut url = graph_url(&format!("me/events/{id}/instances"))?;
     url.query_pairs_mut()
@@ -698,7 +688,7 @@ impl<H: Host> Msgraph<'_, H> {
             let page = match reply {
                 Some(reply) if reply.status == 404 => None,
                 Some(reply) if (200..300).contains(&reply.status) => {
-                    match reply.parse::<MsgraphEventsListResponse>() {
+                    match reply.parse::<MsgraphEventListResponse>() {
                         Ok(page) => Some(page),
                         Err(_) => alone(self.event_page(url.as_str()))?,
                     }

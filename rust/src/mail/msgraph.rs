@@ -20,54 +20,54 @@ use std::{
     time::Duration,
 };
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
 use io_msgraph::v1::{
     field::MsgraphField,
     rest::{
         batch::{
-            MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatch, MsgraphBatchRequest, MsgraphBatchResponse,
+            MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponse, msgraph_batch,
         },
         users::{
             mail_folders::{
                 MsgraphMailFolder,
-                child_folders::MsgraphMailChildFoldersList,
-                get::MsgraphMailFolderGet,
+                child_folders::msgraph_mail_child_folder_list,
+                get::msgraph_mail_folder_get,
                 list::{
-                    MsgraphMailFoldersList, MsgraphMailFoldersListParams,
-                    MsgraphMailFoldersListResponse,
+                    MsgraphMailFolderListParams, MsgraphMailFolderListResponse,
+                    msgraph_mail_folder_list,
                 },
             },
             messages::{
                 MsgraphFlagStatus, MsgraphFollowupFlag, MsgraphMessage, MsgraphRecipient,
-                copy::MsgraphMessageCopy,
+                copy::msgraph_message_copy,
                 delta::{
-                    MsgraphMessageDelta, MsgraphMessagesDelta, MsgraphMessagesDeltaParams,
-                    MsgraphMessagesDeltaResponse,
+                    MsgraphMessageDelta, MsgraphMessageDeltaParams, MsgraphMessageDeltaResponse,
+                    msgraph_message_delta_from_link, msgraph_message_delta_with_params,
                 },
-                get_raw::MsgraphMessageGetRaw,
+                get_raw::msgraph_message_get_raw,
                 list::{
-                    MsgraphMessagesList, MsgraphMessagesListParams, MsgraphMessagesListResponse,
+                    MsgraphMessageListParams, MsgraphMessageListResponse, msgraph_message_list,
                 },
-                r#move::MsgraphMessageMove,
-                update::MsgraphMessageUpdate,
+                r#move::msgraph_message_move,
+                update::msgraph_message_update,
             },
-            send_mail::MsgraphMailSendMime,
+            send_mail::msgraph_mail_send_mime,
         },
     },
-    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphSend, MsgraphSendError},
+    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphRequest, MsgraphSendError, msgraph_send},
 };
 
 use io_pimdir::summary::{
     PimdirAddress, PimdirSummary,
     mail::{PimdirMailSummary, derive_meta, message_id},
 };
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
     client::{
         Host,
-        msgraph::{Msgraph, graph_url, parse_graph_url, relative},
+        msgraph::{IO, Msgraph, graph_url, parse_graph_url, relative},
         throttle::WAIT_BUDGET,
     },
     error::{BridgeError, converged, coroutine_error},
@@ -110,9 +110,8 @@ impl<H: Host> Msgraph<'_, H> {
     /// Reads the inbox's folder, so a session that cannot authenticate
     /// fails when it is opened rather than on the first verb that uses it.
     pub fn check_mail(&mut self) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphMailFolderGet::new(&auth, "me", "inbox").map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_mail_folder_get(IO, &auth, "me", "inbox");
         self.run(coroutine)?;
         Ok(())
     }
@@ -124,27 +123,24 @@ impl<H: Host> Msgraph<'_, H> {
     /// role: each is asked for by its well-known name, recognised by id. Only
     /// the trash, which a delete needs, is required; others missing go unsaid.
     pub fn list_mailboxes(&mut self) -> Result<Vec<(String, Mailbox)>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
 
-        let coroutine =
-            MsgraphMailFolderGet::new(&auth, "me", TRASH).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_mail_folder_get(IO, &auth, "me", TRASH);
         let mut roles = vec![(self.run(coroutine)?.id, "trash")];
         for (known, role) in WELL_KNOWN {
-            let coroutine =
-                MsgraphMailFolderGet::new(&auth, "me", known).map_err(|err| err.to_string())?;
+            let coroutine = msgraph_mail_folder_get(IO, &auth, "me", known);
             match self.run(coroutine) {
                 Ok(folder) => roles.push((folder.id, role)),
                 Err(err) => log::debug!("no well-known folder {known}: {err}"),
             }
         }
 
-        let params = MsgraphMailFoldersListParams {
+        let params = MsgraphMailFolderListParams {
             top: Some(100),
             ..Default::default()
         };
 
-        let coroutine =
-            MsgraphMailFoldersList::new(&auth, "me", &params).map_err(|err| err.to_string())?;
+        let coroutine = msgraph_mail_folder_list(IO, &auth, "me", &params);
         let first = self.run(coroutine)?;
         let mut pending: Vec<(String, MsgraphMailFolder)> = self
             .folder_pages(&auth, first)?
@@ -155,8 +151,8 @@ impl<H: Host> Msgraph<'_, H> {
         let mut mailboxes = Vec::new();
         while let Some((path, folder)) = pending.pop() {
             if folder.child_folder_count.unwrap_or(0) > 0 {
-                let coroutine = MsgraphMailChildFoldersList::new(&auth, "me", &folder.id, &params)
-                    .map_err(|err| err.to_string())?;
+                let coroutine =
+                    msgraph_mail_child_folder_list(IO, &auth, "me", &folder.id, &params);
                 let first = self.run(coroutine)?;
                 for child in self.folder_pages(&auth, first)? {
                     pending.push((
@@ -186,8 +182,8 @@ impl<H: Host> Msgraph<'_, H> {
     /// Every folder of a listing, following its next links.
     fn folder_pages(
         &mut self,
-        auth: &HttpAuthBearer,
-        mut page: MsgraphMailFoldersListResponse,
+        auth: &SecretString,
+        mut page: MsgraphMailFolderListResponse,
     ) -> Result<Vec<MsgraphMailFolder>, BridgeError> {
         let mut folders = Vec::new();
 
@@ -196,8 +192,9 @@ impl<H: Host> Msgraph<'_, H> {
             match page.next_link {
                 Some(next) => {
                     let url = parse_graph_url(&next)?;
-                    page = self.run(MsgraphSend::<MsgraphMailFoldersListResponse>::get(
-                        auth, url,
+                    let request = MsgraphRequest::get(auth, url);
+                    page = self.run(msgraph_send::<_, MsgraphMailFolderListResponse>(
+                        IO, request,
                     ))?;
                 }
                 None => return Ok(folders),
@@ -209,14 +206,14 @@ impl<H: Host> Msgraph<'_, H> {
     /// chunk is full, listed by `sentDateTime` (which Graph filters on
     /// exactly, not always the `Date` header), that alone selected.
     pub fn floor(&mut self, folder_id: &str, floor: &mut Floor) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let filter = floor
             .scope()
             .until
             .as_deref()
             .map(|until| format!("sentDateTime lt {until}"));
         let top = floor.count().min(GRAPH_PAGE as usize) as u32;
-        let params = MsgraphMessagesListParams {
+        let params = MsgraphMessageListParams {
             top: Some(top),
             select: Some("id,sentDateTime"),
             filter: filter.as_deref(),
@@ -224,8 +221,7 @@ impl<H: Host> Msgraph<'_, H> {
             ..Default::default()
         };
 
-        let coroutine = MsgraphMessagesList::new(&auth, "me", Some(folder_id), &params)
-            .map_err(|err| err.to_string())?;
+        let coroutine = msgraph_message_list(IO, &auth, "me", Some(folder_id), &params, None);
         let mut page = self.run(coroutine)?;
         loop {
             for message in &page.value {
@@ -238,7 +234,8 @@ impl<H: Host> Msgraph<'_, H> {
                 return Ok(());
             };
             let url = parse_graph_url(&next)?;
-            page = self.run(MsgraphSend::<MsgraphMessagesListResponse>::get(&auth, url))?;
+            let request = MsgraphRequest::get(&auth, url);
+            page = self.run(msgraph_send::<_, MsgraphMessageListResponse>(IO, request))?;
         }
     }
 
@@ -264,9 +261,8 @@ impl<H: Host> Msgraph<'_, H> {
             other => return Err(format!("No Graph property for the marker `{other}`").into()),
         }
 
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphMessageUpdate::new(&auth, "me", id, &patch).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_message_update(IO, &auth, "me", id, &patch);
         converged(self.run(coroutine))?;
         Ok(())
     }
@@ -275,9 +271,8 @@ impl<H: Host> Msgraph<'_, H> {
     /// id Graph gives the moved message, a move changing it; one gone stays
     /// gone ([`converged`]) and states none.
     pub fn relocate_message(&mut self, id: &str, to: &str) -> Result<Option<String>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphMessageMove::new(&auth, "me", id, to).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_message_move(IO, &auth, "me", id, to);
         let moved = converged(self.run(coroutine))?;
         Ok(moved.map(|message| message.id).filter(|id| !id.is_empty()))
     }
@@ -289,20 +284,20 @@ impl<H: Host> Msgraph<'_, H> {
         if self.holds_copy(id, to)? {
             return Ok(());
         }
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphMessageCopy::new(&auth, "me", id, to).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_message_copy(IO, &auth, "me", id, to);
         self.run(coroutine)?;
         Ok(())
     }
 
     /// Whether the folder `to` holds the `internetMessageId` of message `id`.
     fn holds_copy(&mut self, id: &str, to: &str) -> Result<bool, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let mut url = graph_url(&format!("me/messages/{id}"))?;
         url.query_pairs_mut()
             .append_pair("$select", "internetMessageId");
-        let message = self.run(MsgraphSend::<MsgraphMessage>::get(&auth, url))?;
+        let request = MsgraphRequest::get(&auth, url);
+        let message = self.run(msgraph_send::<_, MsgraphMessage>(IO, request))?;
         let Some(internet) = message.internet_message_id else {
             return Ok(false);
         };
@@ -313,7 +308,8 @@ impl<H: Host> Msgraph<'_, H> {
             .append_pair("$filter", &filter)
             .append_pair("$select", "id")
             .append_pair("$top", "1");
-        let page = self.run(MsgraphSend::<MsgraphMessagesListResponse>::get(&auth, url))?;
+        let request = MsgraphRequest::get(&auth, url);
+        let page = self.run(msgraph_send::<_, MsgraphMessageListResponse>(IO, request))?;
         Ok(!page.value.is_empty())
     }
 
@@ -321,14 +317,10 @@ impl<H: Host> Msgraph<'_, H> {
     /// (`permanentDelete`), which io-msgraph has no coroutine for; one
     /// gone already is deleted ([`converged`]).
     pub fn destroy_message(&mut self, id: &str) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let send = MsgraphSend::<MsgraphNoResponse>::with_method(
-            &auth,
-            "POST",
-            permanent_delete_url(id)?,
-            None,
-            Vec::new(),
-        );
+        let auth = self.auth();
+        let request =
+            MsgraphRequest::with_method(&auth, "POST", permanent_delete_url(id)?, None, Vec::new());
+        let send = msgraph_send::<_, MsgraphNoResponse>(IO, request);
         converged(self.run(send))?;
         Ok(())
     }
@@ -340,19 +332,12 @@ impl<H: Host> Msgraph<'_, H> {
     /// may have sent it ([`SendFailure::taken`]): only a request never
     /// built did not.
     pub fn send_message(&mut self, raw: &[u8]) -> Result<(), SendFailure> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphMailSendMime::new(&auth, "me", raw)
-            .map_err(|err| SendFailure::unsent(err.to_string()))?;
+        let auth = self.auth();
+        let coroutine = msgraph_mail_send_mime(IO, &auth, "me", raw);
         match self.try_run(coroutine) {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(err)) => Err(SendFailure {
-                taken: !matches!(
-                    err,
-                    MsgraphSendError::ParseUrl(_)
-                        | MsgraphSendError::SerializeRequest(_)
-                        | MsgraphSendError::InvalidRequest(_)
-                        | MsgraphSendError::Api(_)
-                ),
+                taken: send_taken(&err),
                 error: coroutine_error(&err),
             }),
             Err(error) => Err(SendFailure {
@@ -361,6 +346,19 @@ impl<H: Host> Msgraph<'_, H> {
             }),
         }
     }
+}
+
+/// Whether a failed send may have gone out: any failure but a request
+/// never built (an argument refused, a URL or a body that would not
+/// build) or a status Graph answered.
+fn send_taken(err: &MsgraphSendError) -> bool {
+    !matches!(
+        err,
+        MsgraphSendError::ParseUrl(_)
+            | MsgraphSendError::SerializeRequest(_)
+            | MsgraphSendError::InvalidRequest(_)
+            | MsgraphSendError::Api(_)
+    )
 }
 
 /// What a delta link is kept under as a checkpoint: a link made with no
@@ -592,17 +590,16 @@ impl<H: Host> Msgraph<'_, H> {
     /// and paged by `$skip`, 1,000 a request: the enumeration a narrowed
     /// round hands on its last page (SYNC §4).
     fn folder_ids(&mut self, folder: &str) -> Result<Vec<String>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let mut ids = Vec::new();
         loop {
-            let params = MsgraphMessagesListParams {
+            let params = MsgraphMessageListParams {
                 top: Some(GRAPH_PAGE),
                 skip: (!ids.is_empty()).then_some(ids.len() as u32),
                 select: Some("id"),
                 ..Default::default()
             };
-            let coroutine = MsgraphMessagesList::new(&auth, "me", Some(folder), &params)
-                .map_err(|err| err.to_string())?;
+            let coroutine = msgraph_message_list(IO, &auth, "me", Some(folder), &params, None);
             let page = self.run(coroutine)?;
             let more = page.next_link.is_some() && !page.value.is_empty();
             ids.extend(page.value.into_iter().map(|message| message.id));
@@ -672,9 +669,9 @@ impl<H: Host> Msgraph<'_, H> {
         band: &Band,
         top: u32,
     ) -> Result<MessagesPage, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let filter = band.filter();
-        let params = MsgraphMessagesListParams {
+        let params = MsgraphMessageListParams {
             top: Some(top),
             select: Some(MESSAGE_SELECT),
             expand: Some(MESSAGE_EXPAND),
@@ -682,8 +679,7 @@ impl<H: Host> Msgraph<'_, H> {
             orderby: Some("sentDateTime desc"),
             ..Default::default()
         };
-        let coroutine = MsgraphMessagesList::new(&auth, "me", Some(folder), &params)
-            .map_err(|err| err.to_string())?;
+        let coroutine = msgraph_message_list(IO, &auth, "me", Some(folder), &params, None);
         let page = self.run(coroutine)?;
         Ok(MessagesPage {
             more: page.next_link.is_some(),
@@ -698,24 +694,27 @@ impl<H: Host> Msgraph<'_, H> {
         &mut self,
         folder: &str,
         link: Option<&str>,
-    ) -> Result<Option<MsgraphMessagesDeltaResponse>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = match link {
-            Some(link) => MsgraphMessagesDelta::from_link(&auth, link)
-                .map_err(|err| err.to_string())?
-                .max_page_size(GRAPH_PAGE),
+    ) -> Result<Option<MsgraphMessageDeltaResponse>, BridgeError> {
+        let auth = self.auth();
+        let page = match link {
+            Some(link) => {
+                let size = Some(GRAPH_PAGE);
+                self.run(msgraph_message_delta_from_link(IO, &auth, link, size))
+            }
             None => {
-                let params = MsgraphMessagesDeltaParams {
+                let params = MsgraphMessageDeltaParams {
                     select: Some(DELTA_SELECT),
                     filter: None,
                     expand: None,
                     max_page_size: Some(GRAPH_PAGE),
                 };
-                MsgraphMessagesDelta::with_params(&auth, "me", Some(folder), &params)
-                    .map_err(|err| err.to_string())?
+                let folder = Some(folder);
+                self.run(msgraph_message_delta_with_params(
+                    IO, &auth, "me", folder, &params,
+                ))
             }
         };
-        match self.run(coroutine) {
+        match page {
             Ok(page) => Ok(Some(page)),
             Err(err) if err.status == Some(410) && link.is_some() => Ok(None),
             Err(err) => Err(err),
@@ -728,7 +727,7 @@ impl<H: Host> Msgraph<'_, H> {
     /// A GET the batch could not serve goes again alone, where the transport
     /// rides out throttling.
     fn read_messages(&mut self, ids: &[String]) -> Result<Vec<MsgraphMessage>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = self.auth();
         let mut read = Vec::with_capacity(ids.len());
         let mut again = Vec::new();
         for chunk in ids.chunks(MSGRAPH_BATCH_MAX_REQUESTS) {
@@ -744,7 +743,7 @@ impl<H: Host> Msgraph<'_, H> {
                     })
                 })
                 .collect::<Result<_, BridgeError>>()?;
-            let coroutine = MsgraphBatch::new(&auth, &requests).map_err(|err| err.to_string())?;
+            let coroutine = msgraph_batch(IO, &auth, &requests);
             let replies = self.run(coroutine)?;
             for reply in replies.responses {
                 let Some(id) = reply
@@ -767,7 +766,8 @@ impl<H: Host> Msgraph<'_, H> {
         }
 
         for id in again {
-            match self.run(MsgraphSend::<MsgraphMessage>::get(&auth, message_url(&id)?)) {
+            let request = MsgraphRequest::get(&auth, message_url(&id)?);
+            match self.run(msgraph_send::<_, MsgraphMessage>(IO, request)) {
                 Ok(message) => read.push(message),
                 Err(err) if err.status == Some(404) => (),
                 Err(err) => return Err(err),
@@ -1094,8 +1094,8 @@ impl<H: Host> Msgraph<'_, H> {
                 ..Default::default()
             })
             .collect();
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphBatch::new(&auth, &requests).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_batch(IO, &auth, &requests);
         Ok(self.run(coroutine)?.responses)
     }
 
@@ -1117,9 +1117,8 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// One message's bytes, by a plain GET.
     fn read_source(&mut self, id: &str) -> Result<Vec<u8>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphMessageGetRaw::new(&auth, "me", id).map_err(|err| err.to_string())?;
+        let auth = self.auth();
+        let coroutine = msgraph_message_get_raw(IO, &auth, "me", id);
         self.run(coroutine)
     }
 

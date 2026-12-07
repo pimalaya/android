@@ -165,6 +165,11 @@ pub struct FakeServer<F> {
     answers: HashMap<String, Vec<u8>>,
     /// The streams whose next read fails, their answer lost.
     lost: HashSet<String>,
+    /// Whether a stream that served a request is kept open for the next,
+    /// which [`Host::begin`] then answers as reused.
+    pub keep_alive: bool,
+    /// The streams open since their last reset.
+    open: HashSet<String>,
 }
 
 impl<F: FnMut(&FakeRequest) -> FakeResponse> FakeServer<F> {
@@ -179,6 +184,8 @@ impl<F: FnMut(&FakeRequest) -> FakeResponse> FakeServer<F> {
             written: HashMap::new(),
             answers: HashMap::new(),
             lost: HashSet::new(),
+            keep_alive: false,
+            open: HashSet::new(),
         }
     }
 
@@ -250,8 +257,9 @@ impl<F: FnMut(&FakeRequest) -> FakeResponse> Host for FakeServer<F> {
         Ok(())
     }
 
-    fn begin(&mut self, _url: &str) -> bool {
-        false
+    fn begin(&mut self, url: &str) -> bool {
+        let opened = self.open.insert(url.to_string());
+        self.keep_alive && !opened
     }
 
     fn settle(&mut self, _url: &str) {}
@@ -259,6 +267,7 @@ impl<F: FnMut(&FakeRequest) -> FakeResponse> Host for FakeServer<F> {
     fn reset(&mut self, url: &str) {
         self.written.remove(url);
         self.answers.remove(url);
+        self.open.remove(url);
     }
 
     fn starttls(&mut self, _url: &str) -> Result<(), BridgeError> {
@@ -363,5 +372,50 @@ fn reason(status: u16) -> &'static str {
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Unknown",
+    }
+}
+
+/// A server answering one request with its reply, keeping what it was
+/// written: a test of one exchange's bytes.
+pub struct FakeOnce {
+    reply: Option<Vec<u8>>,
+    /// Every byte written.
+    pub written: Vec<u8>,
+}
+
+impl FakeOnce {
+    /// A server answering `reply` to the first request.
+    pub fn new(reply: &str) -> Self {
+        Self {
+            reply: Some(reply.as_bytes().to_vec()),
+            written: Vec::new(),
+        }
+    }
+}
+
+impl Host for FakeOnce {
+    fn read(&mut self, _: &str) -> Result<Vec<u8>, BridgeError> {
+        Ok(self.reply.take().unwrap_or_default())
+    }
+
+    fn write(&mut self, _: &str, bytes: &[u8]) -> Result<(), BridgeError> {
+        self.written.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn begin(&mut self, _: &str) -> bool {
+        false
+    }
+
+    fn settle(&mut self, _: &str) {}
+
+    fn reset(&mut self, _: &str) {}
+
+    fn starttls(&mut self, _: &str) -> Result<(), BridgeError> {
+        Err("Unscripted".into())
+    }
+
+    fn serve(&mut self, _: &str) -> Result<String, BridgeError> {
+        Err("Unscripted".into())
     }
 }

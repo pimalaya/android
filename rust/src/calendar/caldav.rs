@@ -11,42 +11,48 @@
 //! `sync-collection` has no component filter, and the expander and the
 //! entry page handle to-dos and journal entries like events.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, pin::pin};
 
-use io_pim_discovery::rfc6764::{service::DiscoveryDavService, well_known::DiscoveryWellKnown};
+use io_free::io::Io;
+use io_pim_discovery::{
+    coroutine::Discovery,
+    rfc6764::{service::DiscoveryDavService, well_known::discovery_dav_well_known_probe},
+};
 use io_webdav::{
     rfc4791::{
         calendar::{
-            CALENDAR, CaldavCalendar as DavCalendar, home_set::CaldavCalendarHomeSet,
-            list::CaldavCalendarList,
+            CALENDAR, CaldavCalendar as DavCalendar, home_set::caldav_calendar_home_set,
+            list::caldav_calendar_list,
         },
         item::{
             CaldavItemEntry,
-            create::{CaldavItemCreate, CaldavItemCreateOk},
-            delete::CaldavItemDelete,
-            r#move::CaldavItemMove,
-            multiget::CaldavItemMultiget,
-            read::CaldavItemRead,
-            update::CaldavItemUpdate,
+            create::{CaldavItemCreateOk, caldav_item_create},
+            delete::caldav_item_delete,
+            r#move::caldav_item_move,
+            multiget::caldav_item_multiget,
+            read::caldav_item_read,
+            update::caldav_item_update,
         },
     },
     rfc4918::{
-        RESOURCETYPE, SUPPORTED_REPORT_SET, WebdavAuth, WebdavMultistatus, collection_path,
-        propfind::WebdavPropfind,
+        RESOURCETYPE, SUPPORTED_REPORT_SET, WebdavMultistatus, collection_path,
+        propfind::webdav_propfind,
     },
     rfc6578::sync_collection::{SYNC_COLLECTION, WebdavSyncCollectionOptions, WebdavSyncDelta},
 };
 use percent_encoding::percent_decode_str;
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
     calendar::{Calendar, Event, EventRef},
     client::{
         Client, Host, USER_AGENT,
+        http::HttpWay,
         trust::trusted_href,
-        webdav::{Webdav, gone_row, is_gone, maybe_lossy, served, unreadable},
+        webdav::{IO, Webdav, gone_row, is_gone, maybe_lossy, served, unreadable},
     },
-    error::BridgeError,
+    error::{BridgeError, coroutine_error},
 };
 
 impl<H: Host> Webdav<'_, H> {
@@ -55,14 +61,16 @@ impl<H: Host> Webdav<'_, H> {
     /// Doubles as the connection check when a CalDAV account is added: any
     /// failure (TLS, auth, discovery walk) surfaces here.
     pub fn list_calendars(&mut self, base_url: &Url) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = self.auth.webdav();
+        let auth = self.auth.authorization();
 
         // NOTE: RFC 6764 5: a bare origin is not necessarily the context
         // root, so probe .well-known/caldav for the real one; no
         // redirect keeps the origin.
         let base_url = match base_url.path() {
             "" | "/" => {
-                let probe = DiscoveryWellKnown::new(base_url.clone(), DiscoveryDavService::Caldav);
+                let io = Io::<Discovery>::new();
+                let probe =
+                    discovery_dav_well_known_probe(io, base_url, DiscoveryDavService::Caldav);
                 match self.client.run_discovery(probe) {
                     Ok(Some(root)) => root,
                     _ => base_url.clone(),
@@ -84,7 +92,8 @@ impl<H: Host> Webdav<'_, H> {
             .calendar_home_set(&principal, &auth)?
             .ok_or_else(|| "No calendar home set found".to_string())?;
 
-        let coroutine = CaldavCalendarList::new(&home_set, &auth, USER_AGENT, home_set.path());
+        let coroutine =
+            caldav_calendar_list(IO, &home_set, Some(&auth), USER_AGENT, home_set.path());
         let calendars: BTreeSet<DavCalendar> = self.client.run(&home_set, coroutine)?;
 
         Ok(calendars
@@ -106,10 +115,11 @@ impl<H: Host> Webdav<'_, H> {
     ) -> Result<Option<WebdavSyncDelta>, BridgeError> {
         let mut opts = WebdavSyncCollectionOptions::default();
         if sync_token.is_none() {
-            let auth = self.auth.webdav();
-            let coroutine = WebdavPropfind::new(
+            let auth = self.auth.authorization();
+            let coroutine = webdav_propfind(
+                IO,
                 url,
-                &auth,
+                Some(&auth),
                 USER_AGENT,
                 url.path(),
                 0,
@@ -151,8 +161,8 @@ impl<H: Host> Webdav<'_, H> {
     /// answered without its data is read alone, and fails the fetch if still
     /// unreadable: an event left out would be retired by a complete round.
     pub fn multiget_events(&mut self, url: &Url, ids: &[&str]) -> Result<Vec<Event>, BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CaldavItemMultiget::new(url, &auth, USER_AGENT, url.path(), ids);
+        let auth = self.auth.authorization();
+        let coroutine = caldav_item_multiget(IO, url, Some(&auth), USER_AGENT, url.path(), ids);
         let fetched = self.client.run(url, coroutine)?;
 
         let mut alone = Vec::new();
@@ -161,7 +171,8 @@ impl<H: Host> Webdav<'_, H> {
             if gone_row(entry.status) {
                 continue;
             }
-            let coroutine = CaldavItemRead::new(url, &auth, USER_AGENT, url.path(), &entry.id);
+            let coroutine =
+                caldav_item_read(IO, url, Some(&auth), USER_AGENT, url.path(), &entry.id);
             match self.client.run(url, coroutine) {
                 Ok(body) => {
                     let (ical, ical_base64) = served(body.data);
@@ -179,7 +190,8 @@ impl<H: Host> Webdav<'_, H> {
 
         let mut events: Vec<Event> = fetched.items.into_iter().map(into_event).collect();
         for event in events.iter_mut().filter(|event| maybe_lossy(&event.ical)) {
-            let coroutine = CaldavItemRead::new(url, &auth, USER_AGENT, url.path(), &event.id);
+            let coroutine =
+                caldav_item_read(IO, url, Some(&auth), USER_AGENT, url.path(), &event.id);
             match self.client.run(url, coroutine) {
                 Ok(body) => {
                     let (ical, ical_base64) = served(body.data);
@@ -213,10 +225,11 @@ impl<H: Host> Webdav<'_, H> {
         ical: &str,
         if_match: Option<&str>,
     ) -> Result<Option<String>, BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CaldavItemUpdate::new(
+        let auth = self.auth.authorization();
+        let coroutine = caldav_item_update(
+            IO,
             url,
-            &auth,
+            Some(&auth),
             USER_AGENT,
             url.path(),
             id,
@@ -238,10 +251,11 @@ impl<H: Host> Webdav<'_, H> {
         id: &str,
         ical: &str,
     ) -> Result<EventRef, BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CaldavItemCreate::new(
+        let auth = self.auth.authorization();
+        let coroutine = caldav_item_create(
+            IO,
             url,
-            &auth,
+            Some(&auth),
             USER_AGENT,
             url.path(),
             id,
@@ -276,10 +290,11 @@ impl<H: Host> Webdav<'_, H> {
             });
         }
 
-        let auth = self.auth.webdav();
-        let coroutine = CaldavItemMove::new(
+        let auth = self.auth.authorization();
+        let coroutine = caldav_item_move(
+            IO,
             url,
-            &auth,
+            Some(&auth),
             USER_AGENT,
             url.path(),
             id,
@@ -302,8 +317,9 @@ impl<H: Host> Webdav<'_, H> {
         id: &str,
         if_match: Option<&str>,
     ) -> Result<(), BridgeError> {
-        let auth = self.auth.webdav();
-        let coroutine = CaldavItemDelete::new(url, &auth, USER_AGENT, url.path(), id, if_match);
+        let auth = self.auth.authorization();
+        let coroutine =
+            caldav_item_delete(IO, url, Some(&auth), USER_AGENT, url.path(), id, if_match);
         self.client.run(url, coroutine)?;
 
         Ok(())
@@ -316,11 +332,19 @@ impl<H: Host> Client<H> {
     fn calendar_home_set(
         &mut self,
         principal: &Url,
-        auth: &WebdavAuth,
+        auth: &SecretString,
     ) -> Result<Option<Url>, BridgeError> {
-        let home = self.run_redirect(principal, |url| {
-            CaldavCalendarHomeSet::new(url, auth, USER_AGENT, url.path())
-        })?;
+        let coroutine = pin!(caldav_calendar_home_set(
+            IO,
+            principal,
+            Some(auth),
+            USER_AGENT,
+            principal.path()
+        ));
+        let home = self
+            .http(HttpWay::request(), coroutine)?
+            .map_err(|err| coroutine_error(&err))?
+            .body;
         home.map(|home| trusted_href(principal, home)).transpose()
     }
 }
@@ -392,14 +416,12 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use io_webdav::coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield};
-
     use crate::{
         account::{Account, Backend},
         calendar::{Calendars, caldav::*},
         client::{
             Auth, Client,
-            fake::{FakeRequest, FakeResponse, FakeServer},
+            fake::{FakeOnce, FakeRequest, FakeResponse, FakeServer},
             webdav::Webdav,
         },
     };
@@ -721,26 +743,17 @@ mod tests {
     /// keeps.
     fn create(name: &str, reply: &str) -> EventRef {
         let base: Url = "https://apidata.googleusercontent.com/".parse().unwrap();
-        let mut coroutine = CaldavItemCreate::new(
+        let coroutine = caldav_item_create(
+            IO,
             &base,
-            &WebdavAuth::None,
+            None,
             USER_AGENT,
             "/caldav/v2/google%40pimalaya.org/events/",
             name,
             b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
         );
-
-        let WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(_)) = coroutine.resume(None)
-        else {
-            panic!("no request");
-        };
-        let WebdavCoroutineState::Yielded(WebdavYield::WantsRead) = coroutine.resume(None) else {
-            panic!("no read");
-        };
-        let WebdavCoroutineState::Complete(Ok(created)) = coroutine.resume(Some(reply.as_bytes()))
-        else {
-            panic!("no event");
-        };
+        let mut client = Client::new(FakeOnce::new(reply));
+        let created = client.run(&base, coroutine).unwrap();
 
         into_created_event(created)
     }
@@ -748,23 +761,17 @@ mod tests {
     /// Runs a create the server refuses, answering the failure Java gets.
     fn refused(reply: &str) -> BridgeError {
         let base: Url = "https://caldav.fastmail.com/".parse().unwrap();
-        let mut coroutine = CaldavItemCreate::new(
+        let coroutine = caldav_item_create(
+            IO,
             &base,
-            &WebdavAuth::None,
+            None,
             USER_AGENT,
             "/dav/calendars/user/jane@fastmail.com/home/",
             "gate.ics",
             b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
         );
-
-        coroutine.resume(None);
-        coroutine.resume(None);
-        let WebdavCoroutineState::Complete(Err(err)) = coroutine.resume(Some(reply.as_bytes()))
-        else {
-            panic!("not refused");
-        };
-
-        crate::error::coroutine_error(&err)
+        let mut client = Client::new(FakeOnce::new(reply));
+        client.run(&base, coroutine).unwrap_err()
     }
 
     /// Fastmail refuses a second resource of one `UID` in a calendar home
@@ -830,24 +837,18 @@ mod tests {
     /// Java gets.
     fn move_refused(reply: &str) -> BridgeError {
         let base: Url = "https://caldav.fastmail.com/".parse().unwrap();
-        let mut coroutine = CaldavItemMove::new(
+        let coroutine = caldav_item_move(
+            IO,
             &base,
-            &WebdavAuth::None,
+            None,
             USER_AGENT,
             "/dav/calendars/user/jane@fastmail.com/work/",
             "gate.ics",
             "/dav/calendars/user/jane@fastmail.com/home/",
             Some("e0"),
         );
-
-        coroutine.resume(None);
-        coroutine.resume(None);
-        let WebdavCoroutineState::Complete(Err(err)) = coroutine.resume(Some(reply.as_bytes()))
-        else {
-            panic!("not refused");
-        };
-
-        crate::error::coroutine_error(&err)
+        let mut client = Client::new(FakeOnce::new(reply));
+        client.run(&base, coroutine).unwrap_err()
     }
 
     /// Java tells a move the server cannot do (Google answers 404, others

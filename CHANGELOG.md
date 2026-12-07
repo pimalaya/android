@@ -50,3 +50,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Added keeping the app's data on uninstall, on Android 10 and later.
 - Added Android 8.0 (API 26) as the minimum version.
 - Added signed APKs, one per ABI and a universal one, and a bundle for Google Play.
+
+### Changed
+
+- Changed the protocol libraries to their io-free versions, the app answering their network requests through its own sockets.
+- Changed the text of a failed request's error to the libraries' chain of causes, one level per message; its status and whether it is refused for good stay as they were.
+- Changed a redirect of a request that is not safe, a JMAP upload, to fail rather than be followed on its own server.
+- Changed a 300, 304 or 305 answer carrying a `Location` to fail with its status rather than as an unexpected redirect.
+- Changed a token holding a tab or a DEL character to be refused before anything is sent.
+- Changed DNS lookups to match each answer to its question.
+- Changed an autoconfig or PACC document fetched from another server to be marked unauthenticated.
+- Changed the debug logs to leave request bodies out.
+- Changed the minimum Rust version to 1.92.

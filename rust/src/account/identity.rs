@@ -2,9 +2,8 @@
 //!
 //! The address a browser grant signed in as, against the account's.
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
 use io_jmap::rfc8621::email_submission::JMAP_SUBMISSION_CAPABILITY;
-use io_msgraph::v1::send::MsgraphSend;
+use io_msgraph::v1::send::{MsgraphRequest, msgraph_send};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -14,7 +13,7 @@ use crate::{
     client::{
         Auth, Client, Host,
         jmap::Jmap,
-        msgraph::{Msgraph, graph_url},
+        msgraph::{IO, Msgraph, graph_url},
     },
     error::BridgeError,
     mail::gmail::Gmail,
@@ -113,11 +112,12 @@ impl Identity {
                 Ok(vec![jmap.session()?.username])
             }
             Self::Graph => {
-                let auth = HttpAuthBearer::new(token);
+                let auth = Auth::Bearer(token).authorization();
                 let mut url = graph_url("me")?;
                 url.query_pairs_mut()
                     .append_pair("$select", "mail,userPrincipalName,proxyAddresses");
-                let me = Msgraph { client, token }.run(MsgraphSend::<GraphMe>::get(&auth, url))?;
+                let request = MsgraphRequest::get(&auth, url);
+                let me: GraphMe = Msgraph { client, token }.run(msgraph_send(IO, request))?;
 
                 let proxies = me.proxy_addresses.into_iter().flatten();
                 let smtp = proxies.filter_map(|proxy| {

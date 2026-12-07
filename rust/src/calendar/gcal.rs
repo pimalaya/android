@@ -23,33 +23,32 @@
 //! attendees ([`organized`]), `none` otherwise. A create announced so is
 //! an insert, an import inviting nobody.
 
-use std::collections::BTreeMap;
+use core::future::Future;
+use std::{collections::BTreeMap, pin::pin};
 
-use io_gcal::{
-    coroutine::*,
-    v3::{
-        rest::{
-            acl::GcalAccessRole,
-            calendar_list::{
-                GcalCalendarListEntry,
-                get::GcalCalendarListEntryGet,
-                list::{GcalCalendarListList, GcalCalendarListListParams},
-            },
-            events::{
-                GcalEvent, GcalEventStatus, GcalEvents, GcalSendUpdates,
-                delete::GcalEventDelete,
-                get::GcalEventGet,
-                import::{GcalEventImport, GcalEventImportParams},
-                insert::{GcalEventInsert, GcalEventInsertParams},
-                instances::{GcalEventInstances, GcalEventInstancesParams},
-                list::{GcalEventsList, GcalEventsListParams},
-                update::{GcalEventUpdate, GcalEventUpdateParams},
-            },
+use io_free::io::Io;
+use io_gcal::v3::{
+    rest::{
+        acl::GcalAccessRole,
+        calendar_list::{
+            GcalCalendarListEntry,
+            get::gcal_calendar_list_entry_get,
+            list::{GcalCalendarListEntryListParams, gcal_calendar_list_entry_list},
         },
-        send::{GCAL_API_BASE, GcalSendError, GcalSendOutput},
+        events::{
+            GcalEvent, GcalEventStatus, GcalEvents, GcalSendUpdates,
+            delete::gcal_event_delete,
+            get::gcal_event_get,
+            import::{GcalEventImportParams, gcal_event_import},
+            insert::{GcalEventInsertParams, gcal_event_insert},
+            instances::{GcalEventInstanceListParams, gcal_event_instance_list},
+            list::{GcalEventListParams, gcal_event_list},
+            update::{GcalEventUpdateParams, gcal_event_update},
+        },
     },
+    send::{GCAL_API_BASE, GcalSendError},
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_http::coroutine::Http;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -61,10 +60,13 @@ use crate::{
         },
         read::organized,
     },
-    client::{Client, Host},
+    client::{Auth, Client, Host, http::HttpWay},
     error::{BridgeError, REFUSED, coroutine_error, parts_failure},
     offline::default_role,
 };
+
+/// The vocabulary token of every Calendar coroutine.
+const IO: Io<Http> = Io::new();
 
 /// The page size asked for when listing events, the API's ceiling.
 const PAGE_SIZE: u32 = 2500;
@@ -79,9 +81,8 @@ impl<H: Host> Gcal<'_, H> {
     /// The primary calendar's id, the address of the account it belongs to,
     /// read off the calendar list, which older grants' list scope covers too.
     pub fn primary_id(&mut self) -> Result<Option<String>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalCalendarListEntryGet::new(&auth, "primary").map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_calendar_list_entry_get(IO, &auth, "primary");
 
         Ok(self.run(coroutine)?.id)
     }
@@ -89,17 +90,16 @@ impl<H: Host> Gcal<'_, H> {
     /// Lists the user's calendars. Collection URLs are left empty: the
     /// caller composes them, only it knowing the account they belong to.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::Bearer(self.token).authorization();
         let mut calendars = Vec::new();
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalCalendarListListParams {
+            let params = GcalCalendarListEntryListParams {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let coroutine =
-                GcalCalendarListList::new(&auth, &params).map_err(|err| err.to_string())?;
+            let coroutine = gcal_calendar_list_entry_list(IO, &auth, &params);
             let page = self.run(coroutine)?;
 
             calendars.extend(page.items.into_iter().filter_map(gcal_calendar));
@@ -247,10 +247,10 @@ impl<H: Host> Gcal<'_, H> {
 
     /// Runs one Google Calendar coroutine to completion over the
     /// transport.
-    fn run<C, T>(&mut self, coroutine: C) -> Result<T, BridgeError>
-    where
-        C: GcalCoroutine<Yield = GcalYield, Return = Result<GcalSendOutput<T>, GcalSendError>>,
-    {
+    fn run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, GcalSendError>>,
+    ) -> Result<T, BridgeError> {
         self.try_run(coroutine)?
             .map_err(|err| coroutine_error(&err))
     }
@@ -258,25 +258,12 @@ impl<H: Host> Gcal<'_, H> {
     /// [`Self::run`] keeping Calendar's own error, so a caller can
     /// tell an expired sync token apart; the outer error is the
     /// transport's.
-    fn try_run<C, T>(&mut self, mut coroutine: C) -> Result<Result<T, GcalSendError>, BridgeError>
-    where
-        C: GcalCoroutine<Yield = GcalYield, Return = Result<GcalSendOutput<T>, GcalSendError>>,
-    {
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                GcalCoroutineState::Complete(Ok(output)) => return Ok(Ok(output.response)),
-                GcalCoroutineState::Complete(Err(err)) => return Ok(Err(err)),
-                GcalCoroutineState::Yielded(GcalYield::WantsRead) => {
-                    arg = Some(self.client.http_read(GCAL_API_BASE)?);
-                }
-                GcalCoroutineState::Yielded(GcalYield::WantsWrite(bytes)) => {
-                    self.client.http_write(GCAL_API_BASE, &bytes)?;
-                    arg = None;
-                }
-            }
-        }
+    fn try_run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, GcalSendError>>,
+    ) -> Result<Result<T, GcalSendError>, BridgeError> {
+        let coroutine = pin!(coroutine);
+        self.client.http(HttpWay::fixed(GCAL_API_BASE), coroutine)
     }
 }
 
@@ -288,19 +275,17 @@ impl<H: Host> Gcal<'_, H> {
     fn events(
         &mut self,
         calendar: &str,
-        params: &GcalEventsListParams,
+        params: &GcalEventListParams,
     ) -> Result<Result<GcalEvents, GcalSendError>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventsList::new(&auth, calendar, params).map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_event_list(IO, &auth, calendar, params);
         self.try_run(coroutine)
     }
 
     /// Reads one event.
     fn event(&mut self, calendar: &str, id: &str) -> Result<GcalEvent, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventGet::new(&auth, calendar, id, None, None).map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_event_get(IO, &auth, calendar, id, None, None);
         self.run(coroutine)
     }
 }
@@ -311,9 +296,8 @@ impl<H: Host> Gcal<'_, H> {
     /// Imports one event, which notifies nobody.
     fn import(&mut self, calendar: &str, event: &GcalEvent) -> Result<GcalEvent, BridgeError> {
         let params = GcalEventImportParams::default();
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventImport::new(&auth, calendar, event, &params).map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_event_import(IO, &auth, calendar, event, &params);
         self.run(coroutine)
     }
 
@@ -328,9 +312,8 @@ impl<H: Host> Gcal<'_, H> {
             send_updates: Some(send_updates),
             ..Default::default()
         };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventInsert::new(&auth, calendar, event, &params).map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_event_insert(IO, &auth, calendar, event, &params);
         self.run(coroutine)
     }
 
@@ -343,15 +326,14 @@ impl<H: Host> Gcal<'_, H> {
         start: &str,
         end: &str,
     ) -> Result<Vec<GcalEvent>, BridgeError> {
-        let params = GcalEventInstancesParams {
+        let params = GcalEventInstanceListParams {
             time_min: Some(start),
             time_max: Some(end),
             max_results: Some(PAGE_SIZE),
             ..Default::default()
         };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventInstances::new(&auth, calendar, id, &params).map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_event_instance_list(IO, &auth, calendar, id, &params);
         Ok(self.run(coroutine)?.items)
     }
 
@@ -368,9 +350,8 @@ impl<H: Host> Gcal<'_, H> {
             send_updates: Some(send_updates),
             ..Default::default()
         };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = GcalEventUpdate::new(&auth, calendar, id, event, &params, if_match)
-            .map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_event_update(IO, &auth, calendar, id, event, &params, if_match);
         self.run(coroutine)
     }
 
@@ -382,9 +363,8 @@ impl<H: Host> Gcal<'_, H> {
         if_match: Option<&str>,
         send_updates: GcalSendUpdates,
     ) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = GcalEventDelete::new(&auth, calendar, id, Some(send_updates), if_match)
-            .map_err(|err| err.to_string())?;
+        let auth = Auth::Bearer(self.token).authorization();
+        let coroutine = gcal_event_delete(IO, &auth, calendar, id, Some(send_updates), if_match);
         self.run(coroutine)?;
         Ok(())
     }
@@ -775,7 +755,7 @@ impl<H: Host> Gcal<'_, H> {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalEventsListParams {
+            let params = GcalEventListParams {
                 ical_uid: uid,
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),

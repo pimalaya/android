@@ -27,7 +27,7 @@ use serde::Serialize;
 ///
 /// Java branches on the status (412 retries unguarded, 404 converges a
 /// removal, 401 refreshes the token), so it is a field, not message prose.
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct BridgeError {
     /// Human-readable failure message.
     #[serde(rename = "error")]
@@ -63,6 +63,10 @@ impl fmt::Display for BridgeError {
     }
 }
 
+/// A failure of the app's transport, carried to a coroutine as the source
+/// of a failed network request.
+impl StdError for BridgeError {}
+
 impl From<String> for BridgeError {
     fn from(message: String) -> Self {
         Self {
@@ -90,10 +94,36 @@ impl From<MsgraphContactVcardError> for BridgeError {
     }
 }
 
-/// A completed coroutine failure as the bridge error, with its HTTP status.
+/// A failure and its sources, one level per message, joined by `: `.
+pub fn chain(err: &(dyn StdError + 'static)) -> String {
+    let mut message = err.to_string();
+    let mut cause = err.source();
+    while let Some(err) = cause {
+        message.push_str(": ");
+        message.push_str(&err.to_string());
+        cause = err.source();
+    }
+    message
+}
+
+/// The failure of the app's transport a coroutine failed on, found in its
+/// source chain: a failed network request carries it whole.
+pub fn host_failure<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a BridgeError> {
+    let mut cause = Some(err);
+    while let Some(err) = cause {
+        if let Some(host) = err.downcast_ref::<BridgeError>() {
+            return Some(host);
+        }
+        cause = err.source();
+    }
+    None
+}
+
+/// A completed coroutine failure as the bridge error, with its HTTP status,
+/// its message the failure's [`chain`].
 pub fn coroutine_error(err: &(impl StdError + 'static)) -> BridgeError {
     BridgeError {
-        message: err.to_string(),
+        message: chain(err),
         status: http_status(err),
         refused: refuses(err),
     }
@@ -144,7 +174,7 @@ pub fn refuses(err: &(dyn StdError + 'static)) -> bool {
         if let Some(JmapSendError::HttpStatus(status) | JmapSendError::Request { status, .. }) =
             err.downcast_ref()
         {
-            return names_the_request(*status) && !throttled(&err.to_string());
+            return names_the_request(*status) && !throttled(&chain(err));
         }
         cause = err.source();
     }
@@ -376,6 +406,42 @@ mod tests {
         }
     }
 
+    /// A coroutine failure crosses with its causes, one level each, as the
+    /// libraries' messages held them before they stopped printing them.
+    #[test]
+    fn a_coroutine_failure_crosses_with_its_causes() {
+        use io_msgraph::v1::send::MsgraphSendError;
+
+        let cause = serde_json::from_slice::<serde_json::Value>(b"").unwrap_err();
+        let failure = coroutine_error(&MsgraphSendError::ParseResponse(cause));
+
+        assert_eq!(
+            failure.message,
+            "Microsoft Graph response parsing failed: EOF while parsing a value at line 1 column 0"
+        );
+    }
+
+    /// A JMAP request refused for a rate limit or a quota waits, though its
+    /// status names the request: the problem type is read in the causes,
+    /// where io-jmap keeps it.
+    #[test]
+    fn a_jmap_rate_limit_is_never_refused_for_good() {
+        for type_name in ["urn:ietf:params:jmap:error:rateLimit", "overQuota"] {
+            let error = JmapRequestError::Other {
+                type_name: type_name.into(),
+                detail: None,
+            };
+            let failure = coroutine_error(&JmapSendError::Request { status: 403, error });
+            assert!(!failure.refused, "{type_name}");
+        }
+
+        let error = JmapRequestError::Other {
+            type_name: "urn:ietf:params:jmap:error:notRequest".into(),
+            detail: None,
+        };
+        assert!(coroutine_error(&JmapSendError::Request { status: 400, error }).refused);
+    }
+
     #[test]
     fn a_status_the_failure_carries_itself_still_crosses() {
         // NOTE: JmapSessionGetError sources nothing, and a JMAP round's
@@ -403,7 +469,8 @@ mod tests {
             assert_eq!(refused.status, Some(status));
         }
 
-        let parsed = coroutine_error(&JmapSessionGetError::NoPrimaryMailAccount);
+        let insecure = "http://jmap.example.org/api/".into();
+        let parsed = coroutine_error(&JmapSessionGetError::InsecureUrl(insecure));
         assert_eq!(parsed.status, None);
     }
 
@@ -433,7 +500,7 @@ mod tests {
                     "errors": [{{"reason": "{reason}", "message": "m"}}]}}}}"#
             );
             let api = GmailApiError::parse(status, body.as_bytes());
-            coroutine_error(&GmailSendError::Api(api)).refused
+            coroutine_error(&GmailSendError::Api(Box::new(api))).refused
         };
         assert!(gmail(400, "invalidArgument"));
         assert!(gmail(403, "insufficientPermissions"));
@@ -482,7 +549,7 @@ mod tests {
         };
         let gcal = |status, reason: &str| {
             let api = GcalApiError::parse(status, body(status, reason).as_bytes());
-            coroutine_error(&GcalSendError::Api(api)).refused
+            coroutine_error(&GcalSendError::Api(Box::new(api))).refused
         };
         assert!(gcal(400, "invalid"));
         assert!(gcal(403, "forbiddenForNonOrganizer"));
@@ -491,13 +558,13 @@ mod tests {
         assert!(!gcal(412, "conditionNotMet"));
         let people = |status, reason: &str| {
             let api = GpeopleApiError::parse(status, body(status, reason).as_bytes());
-            coroutine_error(&GpeopleSendError::Api(api)).refused
+            coroutine_error(&GpeopleSendError::Api(Box::new(api))).refused
         };
         assert!(people(400, "badRequest"));
         assert!(!people(429, "rateLimitExceeded"));
         let tasks = |status, reason: &str| {
             let api = GtasksApiError::parse(status, body(status, reason).as_bytes());
-            coroutine_error(&GtasksSendError::Api(api)).refused
+            coroutine_error(&GtasksSendError::Api(Box::new(api))).refused
         };
         assert!(tasks(400, "invalid"));
         assert!(!tasks(403, "userRateLimitExceeded"));

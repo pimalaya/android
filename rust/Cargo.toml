@@ -3,7 +3,7 @@ name = "pimalaya"
 description = "JNI bridge driving Pimalaya I/O-free coroutines for the Pimalaya Android client"
 version = "0.1.0"
 authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
-rust-version = "1.89"
+rust-version = "1.92"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -25,6 +25,7 @@ tempfile = { version = "3", default-features = false }
 [dependencies]
 chrono = { version = "0.4", default-features = false }
 ical-rs = { version = "0.7.3", default-features = false, features = ["jscalendar", "parser"] }
+io-free = { version = "0.1", default-features = false }
 io-gcal = { version = "0.6.0", default-features = false, features = ["client", "ical"] }
 io-gmail = { version = "0.10", default-features = false, features = ["client"] }
 io-gpeople = { version = "0.9.1", default-features = false, features = ["client", "vcard"] }
@@ -54,3 +55,18 @@ siphasher = { version = "1", default-features = false }
 simd-cpu = { version = "0.1", default-features = false, features = ["std"] }
 url = { version = "2", default-features = false }
 vcard-rs = { version = "0.6.1", default-features = false, features = ["parser", "jscontact"] }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-gcal = { git = "https://github.com/pimalaya/io-gcal", branch = "coroutine-v2" }
+io-gmail = { git = "https://github.com/pimalaya/io-gmail", branch = "coroutine-v2" }
+io-gpeople = { git = "https://github.com/pimalaya/io-gpeople", branch = "coroutine-v2" }
+io-gtasks = { git = "https://github.com/pimalaya/io-gtasks", branch = "coroutine-v2" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
+io-imap = { git = "https://github.com/pimalaya/io-imap", branch = "coroutine-v2" }
+io-jmap = { git = "https://github.com/pimalaya/io-jmap", branch = "coroutine-v2" }
+io-msgraph = { git = "https://github.com/pimalaya/io-msgraph", branch = "coroutine-v2" }
+io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
+io-pim-discovery = { git = "https://github.com/pimalaya/io-pim-discovery", branch = "coroutine-v2" }
+io-smtp = { git = "https://github.com/pimalaya/io-smtp", branch = "coroutine-v2" }
+io-webdav = { git = "https://github.com/pimalaya/io-webdav", branch = "coroutine-v2" }

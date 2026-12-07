@@ -22,7 +22,7 @@ use io_jmap::{
         changes::*,
         error::JmapMethodError,
         session::JmapSession,
-        set::{JmapSet, JmapSetError, JmapSetOptions},
+        set::{JmapSetError, JmapSetOptions, jmap_set},
     },
     rfc9610::{
         JMAP_CONTACTS_CAPABILITY,
@@ -36,7 +36,7 @@ use serde_json::Value;
 use crate::{
     client::{
         Host,
-        jmap::{Jmap, JmapCalls, etag, jmap_collection_path, page_size, paged, sessions},
+        jmap::{IO, Jmap, JmapCalls, etag, jmap_collection_path, page_size, paged, sessions},
     },
     contact::{
         Addressbook, Card, CardDelta,
@@ -61,9 +61,8 @@ impl<H: Host> Jmap<'_, H> {
         let session = self.session()?;
         let api_url = session.api_url.clone();
 
-        let coroutine =
-            JmapAddressBookGet::new(&session, &auth, JmapAddressBookGetOptions::default())
-                .map_err(|err| err.to_string())?;
+        let opts = JmapAddressBookGetOptions::default();
+        let coroutine = jmap_address_book_get(IO, &session, &auth, opts);
         let out = self.run(&api_url, coroutine)?;
 
         Ok(out
@@ -92,8 +91,7 @@ impl<H: Host> Jmap<'_, H> {
             create: Some(create),
             ..Default::default()
         };
-        let coroutine =
-            JmapContactCardSet::new(&session, &auth, args).map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_set(IO, &session, &auth, args);
         let out = self.run(&api_url, coroutine)?;
 
         if let Some(err) = out.not_created.into_values().next() {
@@ -126,8 +124,7 @@ impl<H: Host> Jmap<'_, H> {
             ids: Some(vec![id.to_string()]),
             ..Default::default()
         };
-        let coroutine =
-            JmapContactCardGet::new(&session, &auth, opts).map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_get(IO, &session, &auth, opts);
         let out = self.run(&api_url, coroutine)?;
 
         let card = out
@@ -170,15 +167,16 @@ impl<H: Host> Jmap<'_, H> {
             JMAP_CONTACTS_CAPABILITY.to_string(),
         ];
         let api_url = &session.api_url;
-        let coroutine = JmapSet::<JmapContactCard>::new(
+        let method = "ContactCard/set";
+        let coroutine = jmap_set::<_, JmapContactCard, _, _>(
+            IO,
             account_id,
             auth,
             api_url,
-            "ContactCard/set",
+            method,
             capabilities,
             opts,
-        )
-        .map_err(|err| err.to_string())?;
+        );
 
         let out = match self.try_run(api_url, coroutine)? {
             Ok(out) => out,
@@ -211,7 +209,6 @@ impl<H: Host> Jmap<'_, H> {
             not_created: item_errors(out.not_created),
             not_updated: item_errors(out.not_updated),
             not_destroyed: item_errors(out.not_destroyed),
-            keep_alive: out.keep_alive,
         }))
     }
 
@@ -225,8 +222,7 @@ impl<H: Host> Jmap<'_, H> {
             destroy: Some(vec![id.to_string()]),
             ..Default::default()
         };
-        let coroutine =
-            JmapContactCardSet::new(&session, &auth, args).map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_set(IO, &session, &auth, args);
         let out = self.run(&api_url, coroutine)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
@@ -261,8 +257,7 @@ impl<H: Host> Jmap<'_, H> {
             update: Some(update),
             ..Default::default()
         };
-        let coroutine =
-            JmapContactCardSet::new(&session, &auth, args).map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_set(IO, &session, &auth, args);
         let out = self.run(&api_url, coroutine)?;
 
         if let Some(err) = out.not_updated.into_values().next() {
@@ -456,8 +451,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             ids: Some(Vec::new()),
             ..Default::default()
         };
-        let coroutine = JmapContactCardGet::new(&self.session, &self.auth, opts)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_get(IO, &self.session, &self.auth, opts);
         Ok(self.jmap.run(&self.session.api_url, coroutine)?.new_state)
     }
 
@@ -472,8 +466,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             limit: Some(limit),
             ..Default::default()
         };
-        let coroutine = JmapContactCardQuery::new(&self.session, &self.auth, opts)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_query(IO, &self.session, &self.auth, opts);
         self.jmap.run(&self.session.api_url, coroutine)
     }
 
@@ -483,8 +476,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             ids: Some(ids),
             ..Default::default()
         };
-        let coroutine = JmapContactCardGet::new(&self.session, &self.auth, opts)
-            .map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_get(IO, &self.session, &self.auth, opts);
         Ok(self.jmap.run(&self.session.api_url, coroutine)?.cards)
     }
 
@@ -492,9 +484,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
     /// longer compute changes from it.
     fn card_changes(&mut self, state: &str) -> Result<Option<JmapChangesOutput>, BridgeError> {
         let opts = JmapContactCardChangesOptions::default();
-        let coroutine =
-            JmapContactCardChanges::new(&self.session, &self.auth, state.to_string(), opts)
-                .map_err(|err| err.to_string())?;
+        let coroutine = jmap_contact_card_changes(IO, &self.session, &self.auth, state, opts);
         self.jmap.run_changes(&self.session.api_url, coroutine)
     }
 

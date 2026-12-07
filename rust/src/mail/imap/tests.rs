@@ -1630,6 +1630,28 @@ fn signed<'a>(
     ImapSession::signed(client, state, auth).unwrap()
 }
 
+/// A streamed batch the disk fails mid-answer leaves the rest of its FETCH
+/// on the connection, which opens again before the next command, so the
+/// message read after it is its own.
+#[test]
+fn a_batch_the_disk_fails_opens_the_connection_again() {
+    let mut client = Client::new(Scripted::new(daily(3)));
+    let mut state = state(Vec::new());
+    let ids: Vec<String> = ["1", "2", "3"].iter().map(|id| id.to_string()).collect();
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("missing");
+
+    let failed = signed(&mut client, &mut state).fetch_sources("INBOX", &ids, &missing);
+    assert!(failed.is_err(), "the files cannot be written");
+    let raw = signed(&mut client, &mut state)
+        .fetch_raw("INBOX", "2")
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .map_err(|err| err.message);
+
+    let body = client.host.message(2).unwrap().body();
+    assert_eq!((raw, client.host.resets), (Ok(body), 1));
+}
+
 /// A LIST whose answer could not be read to its end leaves the rest on
 /// the connection, which opens again before the next command, so the
 /// roster after it is read whole and alone.
