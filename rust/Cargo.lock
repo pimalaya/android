@@ -515,6 +515,15 @@ name = "io-free"
 version = "0.1.0"
 
 [[package]]
+name = "io-free-hosts"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "io-free",
+ "log",
+]
+
+[[package]]
 name = "io-gcal"
 version = "0.6.0"
 dependencies = [
@@ -973,6 +982,7 @@ dependencies = [
  "chrono",
  "ical-rs",
  "io-free",
+ "io-free-hosts",
  "io-gcal",
  "io-gmail",
  "io-gpeople",
@@ -1589,10 +1599,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "io-free-hosts"
-version = "0.1.0"
 
 [[patch.unused]]
 name = "io-socks"

@@ -1,9 +1,11 @@
 //! # Catalogue
 //!
 //! The bridge's one catalogue, declared with io-free's `app!`: the Java
-//! transport as its net module ([`net`]), io-imap's tags and the IMAP body
-//! sink ([`body`]). Every coroutine of the bridge runs on an [`App`], with
-//! `app.run` or a library's extension trait.
+//! transport as its net module ([`net`]), io-imap's tags, the IMAP body
+//! sink ([`body`]), and io-free-hosts' random module, which draws the
+//! SCRAM client nonce io-imap and io-smtp ask for from the operating
+//! system's secure source. Every coroutine of the bridge runs on an
+//! [`App`], with `app.run` or a library's extension trait.
 //!
 //! An `App` lives for one run on a native call's [`Client`], built by
 //! [`Client::app`] from the client itself, the only thing its net module
@@ -19,6 +21,7 @@ io_free::app! {
     net: crate::client::net;
     tag: io_imap::tag;
     body: crate::mail::imap::body;
+    random: io_free_hosts::random;
 }
 
 impl<H: Host> Client<H> {

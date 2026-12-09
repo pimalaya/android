@@ -523,4 +523,18 @@ mod tests {
         assert_eq!(failed.message, "Connection reset");
         assert_eq!(failed.status, Some(503));
     }
+
+    /// The catalogue answers the random bytes a SCRAM client nonce asks,
+    /// without the transport.
+    #[test]
+    fn the_catalogue_draws_random_bytes() {
+        let mut client = Client::new(Chunks::default());
+
+        let bytes = client.app(|app| app.run(|io| io.random_bytes(32)));
+        let bytes = bytes.expect("the bytes drawn");
+
+        assert_eq!(bytes.len(), 32);
+        assert!(bytes.iter().any(|byte| *byte != 0));
+        assert!(client.host.written.is_empty());
+    }
 }
