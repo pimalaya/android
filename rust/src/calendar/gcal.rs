@@ -81,7 +81,7 @@ impl<H: Host> Gcal<'_, H> {
     /// The primary calendar's id, the address of the account it belongs to,
     /// read off the calendar list, which older grants' list scope covers too.
     pub fn primary_id(&mut self) -> Result<Option<String>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_calendar_list_entry_get(IO, &auth, "primary");
 
         Ok(self.run(coroutine)?.id)
@@ -90,7 +90,7 @@ impl<H: Host> Gcal<'_, H> {
     /// Lists the user's calendars. Collection URLs are left empty: the
     /// caller composes them, only it knowing the account they belong to.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let mut calendars = Vec::new();
         let mut page_token: Option<String> = None;
 
@@ -277,14 +277,14 @@ impl<H: Host> Gcal<'_, H> {
         calendar: &str,
         params: &GcalEventListParams,
     ) -> Result<Result<GcalEvents, GcalSendError>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_event_list(IO, &auth, calendar, params);
         self.try_run(coroutine)
     }
 
     /// Reads one event.
     fn event(&mut self, calendar: &str, id: &str) -> Result<GcalEvent, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_event_get(IO, &auth, calendar, id, None, None);
         self.run(coroutine)
     }
@@ -296,7 +296,7 @@ impl<H: Host> Gcal<'_, H> {
     /// Imports one event, which notifies nobody.
     fn import(&mut self, calendar: &str, event: &GcalEvent) -> Result<GcalEvent, BridgeError> {
         let params = GcalEventImportParams::default();
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_event_import(IO, &auth, calendar, event, &params);
         self.run(coroutine)
     }
@@ -312,7 +312,7 @@ impl<H: Host> Gcal<'_, H> {
             send_updates: Some(send_updates),
             ..Default::default()
         };
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_event_insert(IO, &auth, calendar, event, &params);
         self.run(coroutine)
     }
@@ -332,7 +332,7 @@ impl<H: Host> Gcal<'_, H> {
             max_results: Some(PAGE_SIZE),
             ..Default::default()
         };
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_event_instance_list(IO, &auth, calendar, id, &params);
         Ok(self.run(coroutine)?.items)
     }
@@ -350,7 +350,7 @@ impl<H: Host> Gcal<'_, H> {
             send_updates: Some(send_updates),
             ..Default::default()
         };
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_event_update(IO, &auth, calendar, id, event, &params, if_match);
         self.run(coroutine)
     }
@@ -363,7 +363,7 @@ impl<H: Host> Gcal<'_, H> {
         if_match: Option<&str>,
         send_updates: GcalSendUpdates,
     ) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gcal_event_delete(IO, &auth, calendar, id, Some(send_updates), if_match);
         self.run(coroutine)?;
         Ok(())

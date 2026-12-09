@@ -16,51 +16,36 @@
 //! SEARCH` once per session (a day of margin past each bound), then each
 //! page's headers by `UID FETCH`. Its cursor is the lowest UID reached,
 //! refused once the UIDVALIDITY moved, for the engine to restart.
+pub mod body;
 
 use core::{
     error::Error,
-    future::Future,
+    mem,
     num::{NonZeroU32, NonZeroU64},
-    pin::{Pin, pin},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
-use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
-    io::Io,
-    net::{Handle, NetError},
-    pump::{Pump, PumpState},
-    vocab,
-};
+use io_free::{buffer::ReadBuffers, net::Handle, run::Run};
 use io_imap::{
-    coroutine::ImapTagNext,
+    client::{ImapBodyRun, ImapRun, ImapSession as ImapCommands, error::ImapClientError},
     rfc3501::{
-        append::{ImapMessageAppendError, ImapMessageAppendOptions, imap_message_append},
-        copy::{ImapCopyUid, ImapMessageCopyError, ImapMessageCopyOptions, imap_message_copy},
-        examine::{
-            ExamineData, ImapMailboxExamineError, ImapMailboxExamineOptions, imap_mailbox_examine,
-        },
-        fetch::{ImapMessageFetchError, ImapMessageFetchOptions, imap_message_fetch},
-        fetch_stream::{ImapMessageBodyChunk, ImapMessageBodyStream},
+        append::ImapMessageAppendOptions,
+        copy::{ImapCopyUid, ImapMessageCopyOptions},
+        examine::{ExamineData, ImapMailboxExamineOptions},
+        fetch::{ImapMessageFetchError, ImapMessageFetchOptions},
         fetch_stream_batch::{
-            ImapMessageBodyEnd, ImapMessageBodyStart, ImapMessageFetchStreamBatchError,
-            ImapMessageFetchStreamBatchOptions, imap_message_fetch_stream_batch,
+            ImapMessageFetchStreamBatchError, ImapMessageFetchStreamBatchOptions,
         },
-        greeting::{ImapGreetingGetError, ImapGreetingGetOptions, imap_greeting_get},
-        list::{ImapMailboxListError, imap_mailbox_list},
-        search::{ImapMessageSearchError, ImapMessageSearchOptions, imap_message_search},
-        select::{ImapMailboxSelectError, ImapMailboxSelectOptions, imap_mailbox_select},
-        store::{ImapMessageStoreError, ImapMessageStoreOptions, imap_message_store_silent},
+        search::ImapMessageSearchOptions,
+        select::ImapMailboxSelectOptions,
+        store::{ImapMessageStoreOptions, imap_message_store_silent},
     },
-    rfc4315::expunge_uid::{ImapMessageExpungeUidError, imap_message_expunge_uid},
-    rfc5161::enable::{ImapExtensionEnableError, imap_extension_enable},
-    rfc5256::sort::{ImapMessageSortError, ImapMessageSortOptions, imap_message_sort},
-    rfc6851::r#move::{ImapMessageMoveError, ImapMessageMoveOptions, imap_message_move},
+    rfc5256::sort::{ImapMessageSortError, ImapMessageSortOptions},
+    rfc6851::r#move::ImapMessageMoveOptions,
     sasl::{
         auth_plain::{ImapAuthPlainError, ImapAuthPlainOptions, imap_auth_plain},
         auth_xoauth2::{ImapAuthXoauth2Error, ImapAuthXoauth2Options, imap_auth_xoauth2},
@@ -69,7 +54,7 @@ use io_imap::{
     types::{
         IntoStatic,
         command::SelectParameter,
-        core::{AString, Atom, Tag, Vec1},
+        core::{AString, Atom, Vec1},
         datetime::NaiveDate,
         extensions::{
             enable::CapabilityEnable,
@@ -78,7 +63,7 @@ use io_imap::{
         fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section},
         flag::{Flag, FlagFetch, FlagNameAttribute, StoreType},
         mailbox::{ListMailbox, Mailbox},
-        response::{Capability, Code},
+        response::{Capability, Code, StatusKind},
         search::SearchKey,
         sequence::SequenceSet,
     },
@@ -91,33 +76,18 @@ use jiff::{SignedDuration, Timestamp};
 use url::Url;
 
 use crate::{
-    client::{Auth, Client, Host, net::put_back, trust::require_tls, url_user},
+    app::App,
+    client::{Auth, Client, Host, trust::require_tls, url_user},
     error::{BridgeError, chain, host_failure},
     mail::{
         self, Mailbox as MailboxEntry,
+        imap::body::BodyFiles,
         listing::{
             Floor, IMAP_PAGE, Listing, MailPage, MailRequest, Named, SENT_MARGIN_DAYS, Scope,
         },
         source_path,
     },
 };
-
-vocab! {
-    BridgeImap, BridgeImapYield, BridgeImapOutput {
-        Net(group io_free::net_group),
-        Tag(ImapTagNext),
-        Start(ImapMessageBodyStart),
-        Chunk(ImapMessageBodyChunk),
-        Stream(ImapMessageBodyStream),
-        End(ImapMessageBodyEnd),
-    }
-}
-
-/// The token every IMAP coroutine of the session runs over.
-const IO: Io<BridgeImap> = Io::new();
-
-/// The session's one stream: the transport's connection on its URL.
-const STREAM: Handle = Handle(0);
 
 /// The size the read buffer starts at, in octets.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
@@ -172,9 +142,11 @@ const HEADER_FIELDS: [&str; 9] = [
 /// read times out. No JNI reference: the JVM invalidates those on return.
 pub struct ImapState {
     /// The octets read past the last answer, the next command's.
-    buffer: ReadBuffer,
+    buffers: ReadBuffers,
     /// How many commands this connection tagged, numbering the next one.
-    tagged: u64,
+    tags: u64,
+    /// The stream the commands run on, lost once one lost it.
+    commands: ImapCommands,
     url: String,
     /// What the server says it can do, read once at authentication.
     ///
@@ -236,8 +208,9 @@ impl ImapState {
     /// The state of a connection nothing has authenticated yet.
     fn new(url: &Url) -> Self {
         Self {
-            buffer: ReadBuffer::new(READ_BUFFER_SIZE, 2 * IMAP_MAX_MESSAGE_LEN),
-            tagged: 0,
+            buffers: ReadBuffers::new(READ_BUFFER_SIZE, 2 * IMAP_MAX_MESSAGE_LEN),
+            tags: 0,
+            commands: ImapCommands::new(Handle(0)),
             url: url.to_string(),
             capabilities: Vec::new(),
             selected: None,
@@ -366,13 +339,16 @@ impl<'a, H: Host> ImapSession<'a, H> {
         connected
     }
 
-    /// Runs a coroutine to completion over the [`Client`]'s stream for this
-    /// URL, its failure read as its chain of messages.
-    fn run<T, E>(&mut self, coroutine: impl Future<Output = Result<T, E>>) -> Result<T, BridgeError>
+    /// Runs a command to completion on the catalogue, over the [`Client`]'s
+    /// stream for this URL, its failure read as its chain of messages.
+    fn run<T, E>(
+        &mut self,
+        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> Result<T, E>,
+    ) -> Result<T, BridgeError>
     where
         E: Error + AnswerFailure + 'static,
     {
-        self.attempt(coroutine)?.map_err(|err| chain(&err).into())
+        self.attempt(command)?.map_err(|err| chain(&err).into())
     }
 
     /// [`Self::run`], the server's answer kept apart from the wire's
@@ -383,7 +359,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// read to its end ([`AnswerFailure::left_unread`]) or the wire fails.
     fn attempt<T, E>(
         &mut self,
-        coroutine: impl Future<Output = Result<T, E>>,
+        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> Result<T, E>,
     ) -> Result<Result<T, E>, BridgeError>
     where
         E: Error + AnswerFailure + 'static,
@@ -392,7 +368,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
             self.reopen()?;
         }
 
-        let output = self.pump(pin!(coroutine), None);
+        let output = self.on_app(None, command);
 
         if let Err(err) = &output {
             if let Some(wire) = host_failure(err) {
@@ -410,65 +386,52 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// ([`refuses_as_it_stands`]) fails it [`BridgeError::refused`].
     fn write<T, E>(
         &mut self,
-        coroutine: impl Future<Output = Result<T, E>>,
+        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> Result<T, E>,
     ) -> Result<T, BridgeError>
     where
         E: Error + WriteFailure + AnswerFailure + 'static,
     {
-        self.attempt(coroutine)?.map_err(|err| BridgeError {
+        self.attempt(command)?.map_err(|err| BridgeError {
             message: chain(&err),
             refused: err.no().is_some_and(refuses_as_it_stands),
             ..Default::default()
         })
     }
 
-    /// Runs a coroutine to its end: tags numbered by the state, the
-    /// network answered over the [`Client`] on the session's URL, bodies
-    /// written through `sink`, which a batch alone hands.
-    fn pump<T, E>(
+    /// Runs `command` on a catalogue over the [`Client`], lent the state
+    /// that outlives the call: the read buffers, the tag count and the
+    /// session's stream, opened on its URL; bodies written into `files`,
+    /// which a batch alone hands.
+    fn on_app<T>(
         &mut self,
-        coroutine: Pin<&mut dyn Future<Output = Result<T, E>>>,
-        mut sink: Option<&mut Sink<'_>>,
-    ) -> Result<T, E> {
+        files: Option<&mut BodyFiles>,
+        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> T,
+    ) -> T {
         let ImapState {
-            buffer,
-            tagged,
+            buffers,
+            tags,
+            commands,
             url,
             ..
         } = &mut *self.state;
-        let client = &mut *self.client;
-        let mut pump = Pump::<BridgeImap, _, _>::new(coroutine, buffer);
 
-        loop {
-            let (request, mut answer) = match pump.resume() {
-                PumpState::Yielded { request, answer } => (request, answer),
-                PumpState::Complete(output) => return output,
-            };
-
-            match request {
-                BridgeImapYield::Net(ask) => client.answer(url, ask, answer),
-                BridgeImapYield::Tag(()) => answer.reply(BridgeImapOutput::Tag(next_tag(tagged))),
-                BridgeImapYield::Start(uid) => {
-                    let started = sink_of(&mut sink).and_then(|sink| sink.start(uid));
-                    answer.reply(BridgeImapOutput::Start(started.map_err(NetError::failed)));
-                }
-                BridgeImapYield::Chunk(bytes) => {
-                    let appended = sink_of(&mut sink).and_then(|sink| sink.append(&bytes));
-                    answer.reply(BridgeImapOutput::Chunk(appended.map_err(NetError::failed)));
-                }
-                BridgeImapYield::Stream((handle, len)) => {
-                    let streamed = match sink_of(&mut sink) {
-                        Ok(sink) => sink.stream(client, url, answer.buffers(), handle, len),
-                        Err(err) => Err(NetError::failed(err)),
-                    };
-                    answer.reply(BridgeImapOutput::Stream(streamed));
-                }
-                BridgeImapYield::End(()) => {
-                    let ended = sink_of(&mut sink).and_then(|sink| sink.end());
-                    answer.reply(BridgeImapOutput::End(ended.map_err(NetError::failed)));
-                }
+        self.client.app(|app| {
+            app.buffers = mem::replace(buffers, ReadBuffers::new(0, 0));
+            app.modules.tag.count = *tags;
+            if let Some(files) = &files {
+                app.modules.body.sink.dir = files.dir.clone();
             }
-        }
+            commands.handle = app.modules.net.open(url, false);
+
+            let output = command(app, commands);
+
+            *buffers = mem::replace(&mut app.buffers, ReadBuffers::new(0, 0));
+            *tags = app.modules.tag.count;
+            if let Some(files) = files {
+                *files = mem::take(&mut app.modules.body.sink);
+            }
+            output
+        })
     }
 
     /// Consumes the greeting, then authenticates.
@@ -481,10 +444,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
         // could only ever sign in in clear.
         require_tls(&self.state.url)?;
 
-        let options = ImapGreetingGetOptions {
-            ensure_capabilities: true,
-        };
-        self.run(imap_greeting_get(IO, STREAM, options))?;
+        self.run(|app, imap| app.imap_greeting_get(imap))?;
 
         self.state.capabilities = match *auth {
             Auth::Bearer(token) => {
@@ -497,12 +457,15 @@ impl<'a, H: Host> ImapSession<'a, H> {
                     ensure_capabilities: true,
                     auto_id: None,
                 };
-                self.run(imap_auth_xoauth2(IO, STREAM, &user, token, options))
-                    .map_err(|err| BridgeError {
-                        message: err.message,
-                        status: Some(401),
-                        ..Default::default()
-                    })?
+                self.run(|app, imap| {
+                    let at = imap.handle;
+                    app.run(|io| imap_auth_xoauth2(io, at, &user, token, options))
+                })
+                .map_err(|err| BridgeError {
+                    message: err.message,
+                    status: Some(401),
+                    ..Default::default()
+                })?
             }
             Auth::Basic { login, password } => {
                 // NOTE: past the greeting, a failed login is the server
@@ -513,12 +476,15 @@ impl<'a, H: Host> ImapSession<'a, H> {
                     ensure_capabilities: true,
                     auto_id: None,
                 };
-                self.run(imap_auth_plain(IO, STREAM, None, login, password, options))
-                    .map_err(|err| BridgeError {
-                        message: err.message,
-                        status: Some(401),
-                        ..Default::default()
-                    })?
+                self.run(|app, imap| {
+                    let at = imap.handle;
+                    app.run(|io| imap_auth_plain(io, at, None, login, password, options))
+                })
+                .map_err(|err| BridgeError {
+                    message: err.message,
+                    status: Some(401),
+                    ..Default::default()
+                })?
             }
         };
 
@@ -537,7 +503,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
             // NOTE: a refused ENABLE costs only the incremental round, so
             // the capability is forgotten rather than the connection failed,
             // and every listing after takes the full round directly.
-            let enabled = match self.run(imap_extension_enable(IO, STREAM, enabled)) {
+            let enabled = match self.run(|app, imap| app.imap_extension_enable(imap, enabled)) {
                 Ok(enabled) => names_qresync(&enabled.unwrap_or_default()),
                 Err(err) => {
                     log::warn!("QRESYNC not enabled, enumerating whole: {err}");
@@ -569,7 +535,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
         let pattern: ListMailbox = "*".try_into().expect("`*` LIST pattern is valid");
 
         let listed = whole(
-            self.run(imap_mailbox_list(IO, STREAM, reference, pattern))?,
+            self.run(|app, imap| app.imap_mailbox_list(imap, reference, pattern))?,
             "LIST",
         )?;
 
@@ -887,16 +853,17 @@ impl<'a, H: Host> ImapSession<'a, H> {
         }])
         .expect("one sort criterion");
 
-        let sorted = self.run(imap_message_sort(
-            IO,
-            STREAM,
-            order,
-            criteria,
-            ImapMessageSortOptions {
-                uid: true,
-                fallback: false,
-            },
-        ))?;
+        let sorted = self.run(|app, imap| {
+            app.imap_message_sort(
+                imap,
+                order,
+                criteria,
+                ImapMessageSortOptions {
+                    uid: true,
+                    fallback: false,
+                },
+            )
+        })?;
         let uids: Vec<u32> = whole(sorted, "UID SORT")?
             .into_iter()
             .map(NonZeroU32::get)
@@ -945,12 +912,9 @@ impl<'a, H: Host> ImapSession<'a, H> {
         }
         let criteria = Vec1::try_from(criteria).expect("one criterion at least");
 
-        let searched = self.run(imap_message_search(
-            IO,
-            STREAM,
-            criteria,
-            ImapMessageSearchOptions { uid: true },
-        ))?;
+        let searched = self.run(|app, imap| {
+            app.imap_message_search(imap, criteria, ImapMessageSearchOptions { uid: true })
+        })?;
         let mut uids: Vec<u32> = whole(searched, "UID SEARCH")?
             .into_iter()
             .map(NonZeroU32::get)
@@ -1050,31 +1014,31 @@ impl<'a, H: Host> ImapSession<'a, H> {
             },
         ]);
 
-        let fetched = match self.attempt(imap_message_fetch(
-            IO,
-            STREAM,
-            sequence_set(uids)?,
-            items,
-            ImapMessageFetchOptions {
-                uid: true,
-                ..Default::default()
-            },
-        ))? {
+        let set = sequence_set(uids)?;
+        let options = ImapMessageFetchOptions {
+            uid: true,
+            ..Default::default()
+        };
+        let fetched =
+            self.attempt(|app, imap| app.imap_message_fetch(imap, set, items, options))?;
+        let fetched = match fetched {
             Ok(fetched) => fetched,
-            // NOTE: Gmail answers NO when a message of the set went
-            // meanwhile, naming none: the set is halved until it does.
-            Err(ImapMessageFetchError::No(text)) if uids.len() > 1 => {
-                log::debug!("{mailbox}: {} headers refused: {text}", uids.len());
-                let (newer, older) = uids.split_at(uids.len() / 2);
-                let mut headers = self.fetch_header_fields(mailbox, newer)?;
-                headers.extend(self.fetch_header_fields(mailbox, older)?);
-                return Ok(headers);
-            }
-            Err(ImapMessageFetchError::No(text)) => {
-                log::debug!("{mailbox}: header of {uids:?} refused: {text}");
-                return Ok(Vec::new());
-            }
-            Err(err) => return Err(chain(&err).into()),
+            Err(err) => match err.no() {
+                // NOTE: Gmail answers NO when a message of the set went
+                // meanwhile, naming none: the set is halved until it does.
+                Some(text) if uids.len() > 1 => {
+                    log::debug!("{mailbox}: {} headers refused: {text}", uids.len());
+                    let (newer, older) = uids.split_at(uids.len() / 2);
+                    let mut headers = self.fetch_header_fields(mailbox, newer)?;
+                    headers.extend(self.fetch_header_fields(mailbox, older)?);
+                    return Ok(headers);
+                }
+                Some(text) => {
+                    log::debug!("{mailbox}: header of {uids:?} refused: {text}");
+                    return Ok(Vec::new());
+                }
+                None => return Err(chain(&err).into()),
+            },
         };
 
         let (fetched, skipped) = taken_fetch(fetched);
@@ -1108,19 +1072,20 @@ impl<'a, H: Host> ImapSession<'a, H> {
             .map_err(|_| format!("Invalid mailbox name `{mailbox}`"))?;
 
         self.state.selected = None;
-        let selected = self.run(imap_mailbox_select(
-            IO,
-            STREAM,
-            name,
-            ImapMailboxSelectOptions {
-                parameters: vec![SelectParameter::QResync {
-                    uid_validity: validity,
-                    mod_sequence_value,
-                    known_uids: None,
-                    seq_match_data: None,
-                }],
-            },
-        ));
+        let selected = self.run(|app, imap| {
+            app.imap_mailbox_select(
+                imap,
+                name,
+                ImapMailboxSelectOptions {
+                    parameters: vec![SelectParameter::QResync {
+                        uid_validity: validity,
+                        mod_sequence_value,
+                        known_uids: None,
+                        seq_match_data: None,
+                    }],
+                },
+            )
+        });
 
         // NOTE: a server advertising QRESYNC then refusing it owes a full
         // round, not a failed pass; logged, as the capability and the
@@ -1199,16 +1164,17 @@ impl<H: Host> ImapSession<'_, H> {
                 peek: true,
             }]);
 
-        let fetched = self.run(imap_message_fetch(
-            IO,
-            STREAM,
-            sequence_set,
-            items,
-            ImapMessageFetchOptions {
-                uid: true,
-                ..Default::default()
-            },
-        ))?;
+        let fetched = self.run(|app, imap| {
+            app.imap_message_fetch(
+                imap,
+                sequence_set,
+                items,
+                ImapMessageFetchOptions {
+                    uid: true,
+                    ..Default::default()
+                },
+            )
+        })?;
 
         taken_fetch(fetched)
             .0
@@ -1309,16 +1275,12 @@ impl<H: Host> ImapSession<'_, H> {
             MessageDataItemName::Uid,
             MessageDataItemName::Rfc822Size,
         ]);
-        let fetched = self.run(imap_message_fetch(
-            IO,
-            STREAM,
-            sequence_set(uids)?,
-            items,
-            ImapMessageFetchOptions {
-                uid: true,
-                ..Default::default()
-            },
-        ))?;
+        let set = sequence_set(uids)?;
+        let options = ImapMessageFetchOptions {
+            uid: true,
+            ..Default::default()
+        };
+        let fetched = self.run(|app, imap| app.imap_message_fetch(imap, set, items, options))?;
 
         let (fetched, skipped) = taken_fetch(fetched);
         let mut sizes = HashMap::new();
@@ -1365,27 +1327,29 @@ impl<H: Host> ImapSession<'_, H> {
                 .filter_map(|uid| Some((*uid, literal_bound(*sizes.get(uid)?))))
                 .collect::<BTreeMap<_, _>>(),
         };
-        let batch = imap_message_fetch_stream_batch(IO, STREAM, sequence_set(uids)?, opts);
-        let mut sink = Sink {
-            dir,
-            current: None,
-            written,
-        };
+        let set = sequence_set(uids)?;
+        let mut files = BodyFiles::new(dir.to_path_buf());
+        let batched = self.on_app(Some(&mut files), |app, imap| {
+            app.imap_message_fetch_stream_batch(imap, set, opts)
+        });
+        written.append(&mut files.written);
 
-        let Err(err) = self.pump(pin!(batch), Some(&mut sink)) else {
+        let Err(err) = batched else {
             return Ok(());
         };
         if let Some(failed) = host_failure(&err) {
             self.state.out_of_step = true;
             return Err(Refusal::Failed(failed.clone()));
         }
-        sink.discard();
+        files.discard();
 
         Err(match err {
-            ImapMessageFetchStreamBatchError::No(_) | ImapMessageFetchStreamBatchError::Bad(_) => {
-                Refusal::Refused(chain(&err).into())
-            }
-            ImapMessageFetchStreamBatchError::UidMissing => {
+            ImapClientError::MessageFetchStreamBatch(
+                ImapMessageFetchStreamBatchError::No(_) | ImapMessageFetchStreamBatchError::Bad(_),
+            ) => Refusal::Refused(chain(&err).into()),
+            ImapClientError::MessageFetchStreamBatch(
+                ImapMessageFetchStreamBatchError::UidMissing,
+            ) => {
                 self.state.alone = true;
                 Refusal::OutOfStep(chain(&err).into())
             }
@@ -1474,96 +1438,6 @@ fn batches(uids: &[u32], sizes: &HashMap<u32, u64>) -> Vec<Vec<u32>> {
     batches
 }
 
-/// Where a streamed batch writes its bodies, one file per message in
-/// `dir`, as the coroutine announces them.
-struct Sink<'a> {
-    dir: &'a Path,
-    /// The message streaming: its UID, its file and its octets so far.
-    current: Option<(u32, File, u64)>,
-    written: &'a mut Vec<ImapSource>,
-}
-
-impl Sink<'_> {
-    /// Opens the file of the body of `uid`.
-    fn start(&mut self, uid: u32) -> Result<(), BridgeError> {
-        let path = source_path(self.dir, &uid.to_string());
-        let file = File::create(&path).map_err(|err| format!("Could not write `{uid}`: {err}"))?;
-        self.current = Some((uid, file, 0));
-        Ok(())
-    }
-
-    /// Appends a stretch of body to the message streaming.
-    fn append(&mut self, bytes: &[u8]) -> Result<(), BridgeError> {
-        let Some((uid, file, size)) = self.current.as_mut() else {
-            return Err("Body octets outside a message".into());
-        };
-        file.write_all(bytes)
-            .map_err(|err| format!("Could not write `{uid}`: {err}"))?;
-        *size += bytes.len() as u64;
-        Ok(())
-    }
-
-    /// Moves the next `len` octets of the stream on `url` to the message
-    /// streaming, those read past them put back for the coroutine.
-    ///
-    /// The stream ending first fails with [`NetError::Eof`].
-    fn stream<H: Host, B: HostBuffers>(
-        &mut self,
-        client: &mut Client<H>,
-        url: &str,
-        buffers: &mut B,
-        handle: Handle,
-        len: u32,
-    ) -> Result<(), NetError> {
-        let mut left = len as usize;
-        while left > 0 {
-            let chunk = client.read(url).map_err(NetError::failed)?;
-            if chunk.is_empty() {
-                return Err(NetError::Eof);
-            }
-            let take = left.min(chunk.len());
-            self.append(&chunk[..take]).map_err(NetError::failed)?;
-            put_back(buffers, handle, &chunk[take..])?;
-            left -= take;
-        }
-        Ok(())
-    }
-
-    /// Syncs the file of the message streaming, which is then written.
-    fn end(&mut self) -> Result<(), BridgeError> {
-        if let Some((uid, file, size)) = self.current.take() {
-            file.sync_all()
-                .map_err(|err| format!("Could not write `{uid}`: {err}"))?;
-            self.written.push(ImapSource {
-                id: uid.to_string(),
-                path: source_path(self.dir, &uid.to_string()),
-                size,
-            });
-        }
-        Ok(())
-    }
-
-    /// Removes the file of a message left half written.
-    fn discard(&mut self) {
-        if let Some((uid, _, _)) = self.current.take() {
-            let _ = fs::remove_file(source_path(self.dir, &uid.to_string()));
-        }
-    }
-}
-
-/// The sink a body request writes to, none outside a batch.
-fn sink_of<'s, 'a>(sink: &'s mut Option<&mut Sink<'a>>) -> Result<&'s mut Sink<'a>, BridgeError> {
-    sink.as_deref_mut()
-        .ok_or_else(|| BridgeError::from("Body octets outside a batch"))
-}
-
-/// The tag of the next command, unique on the connection (RFC 3501
-/// section 2.2.1).
-fn next_tag(tagged: &mut u64) -> Tag<'static> {
-    *tagged += 1;
-    Tag::try_from(format!("P{tagged}")).expect("`P` and digits are a valid tag")
-}
-
 /// Writes one message read alone to its file in `dir`.
 fn write_source(dir: &Path, uid: u32, bytes: &[u8]) -> Result<ImapSource, BridgeError> {
     let path = source_path(dir, &uid.to_string());
@@ -1597,18 +1471,20 @@ impl<H: Host> ImapSession<'_, H> {
             .map(|flag| flag.into_static())
             .map_err(|_| format!("Invalid message marker `{flag}`"))?;
 
-        self.write(imap_message_store_silent(
-            IO,
-            STREAM,
-            uids(uid)?,
-            if add {
-                StoreType::Add
-            } else {
-                StoreType::Remove
-            },
-            vec![flag],
-            ImapMessageStoreOptions { uid: true },
-        ))
+        let set = uids(uid)?;
+        let kind = match add {
+            true => StoreType::Add,
+            false => StoreType::Remove,
+        };
+        let options = ImapMessageStoreOptions { uid: true };
+
+        self.write(|app, imap| {
+            app.run(move |io| {
+                let store =
+                    imap_message_store_silent(io, imap.handle, set, kind, vec![flag], options);
+                imap.run(store)
+            })
+        })
     }
 
     /// Relocates one message into `target` (pimdir SYNC §4), answering the
@@ -1628,25 +1504,19 @@ impl<H: Host> ImapSession<'_, H> {
         self.select(mailbox)?;
 
         let copied = match relocation(&self.state.capabilities) {
-            Relocation::Move => self.write(imap_message_move(
-                IO,
-                STREAM,
-                uids(uid)?,
-                mailbox_name(target)?,
-                ImapMessageMoveOptions { uid: true },
-            ))?,
+            Relocation::Move => {
+                let (set, into) = (uids(uid)?, mailbox_name(target)?);
+                let options = ImapMessageMoveOptions { uid: true };
+                self.write(|app, imap| app.imap_message_move(imap, set, into, options))?
+            }
             Relocation::CopyThenDispose => {
                 let copied = match self.copied(mailbox, uid, target)? {
                     true => None,
                     false => {
                         self.select(mailbox)?;
-                        self.write(imap_message_copy(
-                            IO,
-                            STREAM,
-                            uids(uid)?,
-                            mailbox_name(target)?,
-                            ImapMessageCopyOptions { uid: true },
-                        ))?
+                        let (set, into) = (uids(uid)?, mailbox_name(target)?);
+                        let options = ImapMessageCopyOptions { uid: true };
+                        self.write(|app, imap| app.imap_message_copy(imap, set, into, options))?
                     }
                 };
                 self.select(mailbox)?;
@@ -1688,12 +1558,9 @@ impl<H: Host> ImapSession<'_, H> {
         let criteria =
             Vec1::try_from(vec![SearchKey::Header(field, value)]).expect("one criterion");
 
-        let found = self.run(imap_message_search(
-            IO,
-            STREAM,
-            criteria,
-            ImapMessageSearchOptions { uid: true },
-        ))?;
+        let found = self.run(|app, imap| {
+            app.imap_message_search(imap, criteria, ImapMessageSearchOptions { uid: true })
+        })?;
         Ok(!whole(found, "UID SEARCH")?.is_empty())
     }
 
@@ -1703,13 +1570,9 @@ impl<H: Host> ImapSession<'_, H> {
             return Ok(());
         }
         self.select(mailbox)?;
-        self.write(imap_message_copy(
-            IO,
-            STREAM,
-            uids(uid)?,
-            mailbox_name(target)?,
-            ImapMessageCopyOptions { uid: true },
-        ))?;
+        let (set, into) = (uids(uid)?, mailbox_name(target)?);
+        let options = ImapMessageCopyOptions { uid: true };
+        self.write(|app, imap| app.imap_message_copy(imap, set, into, options))?;
 
         Ok(())
     }
@@ -1727,17 +1590,21 @@ impl<H: Host> ImapSession<'_, H> {
     /// Marks one message of the selected mailbox `\Deleted`, then expunges
     /// it where [`disposal`] says the server can do so for that one alone.
     fn dispose(&mut self, uid: &str) -> Result<(), BridgeError> {
-        self.write(imap_message_store_silent(
-            IO,
-            STREAM,
-            uids(uid)?,
-            StoreType::Add,
-            vec![Flag::Deleted],
-            ImapMessageStoreOptions { uid: true },
-        ))?;
+        let set = uids(uid)?;
+        let options = ImapMessageStoreOptions { uid: true };
+        let deleted = vec![Flag::Deleted];
+
+        self.write(|app, imap| {
+            app.run(move |io| {
+                let kind = StoreType::Add;
+                let store = imap_message_store_silent(io, imap.handle, set, kind, deleted, options);
+                imap.run(store)
+            })
+        })?;
 
         if disposal(&self.state.capabilities) == Disposal::Expunge {
-            self.write(imap_message_expunge_uid(IO, STREAM, uids(uid)?))?;
+            let set = uids(uid)?;
+            self.write(|app, imap| app.imap_message_expunge_uid(imap, set))?;
         }
 
         Ok(())
@@ -1774,16 +1641,12 @@ impl<H: Host> ImapSession<'_, H> {
             owned.push(parsed);
         }
 
-        self.write(imap_message_append(
-            IO,
-            STREAM,
-            mailbox_name(mailbox)?,
-            &message,
-            ImapMessageAppendOptions {
-                flags: owned,
-                ..Default::default()
-            },
-        ))?;
+        let into = mailbox_name(mailbox)?;
+        let options = ImapMessageAppendOptions {
+            flags: owned,
+            ..Default::default()
+        };
+        self.write(|app, imap| app.imap_message_append(imap, into, &message, options))?;
 
         Ok(())
     }
@@ -1807,15 +1670,12 @@ impl<H: Host> ImapSession<'_, H> {
             .map_err(|_| format!("Invalid mailbox name `{mailbox}`"))?;
 
         self.state.selected = None;
-        let examined = self.attempt(imap_mailbox_examine(
-            IO,
-            STREAM,
-            name,
-            ImapMailboxExamineOptions::default(),
-        ))?;
+        let examined = self.attempt(|app, imap| {
+            app.imap_mailbox_examine(imap, name, ImapMailboxExamineOptions::default())
+        })?;
         let (data, skipped) = match examined {
             Ok(examined) => taken(examined),
-            Err(err @ ImapMailboxExamineError::No(_)) => return Err(refused(&err)),
+            Err(err) if err.no().is_some() => return Err(refused(&err)),
             Err(err) => return Err(chain(&err).into()),
         };
         // NOTE: no EXISTS reads as an empty mailbox, so its line must be read.
@@ -1847,14 +1707,11 @@ impl<H: Host> ImapSession<'_, H> {
         // NOTE: a write moves what a read cached, and no EXAMINE says so
         // before the next read.
         self.state.cache = None;
-        match self.attempt(imap_mailbox_select(
-            IO,
-            STREAM,
-            name,
-            ImapMailboxSelectOptions::default(),
-        ))? {
+        match self.attempt(|app, imap| {
+            app.imap_mailbox_select(imap, name, ImapMailboxSelectOptions::default())
+        })? {
             Ok(_) => {}
-            Err(err @ ImapMailboxSelectError::No(_)) => return Err(refused(&err)),
+            Err(err) if err.no().is_some() => return Err(refused(&err)),
             Err(err) => return Err(chain(&err).into()),
         }
         self.state.selected = Some((mailbox.into(), Access::Write));
@@ -1937,84 +1794,47 @@ trait AnswerFailure {
     fn left_unread(&self) -> bool;
 }
 
-macro_rules! answer_failure {
-    ($($error:ty),*) => {
-        $(impl AnswerFailure for $error {
-            fn left_unread(&self) -> bool {
-                !matches!(self, Self::No(_) | Self::Bad(_))
-            }
-        })*
-    };
-}
-
-answer_failure!(
-    ImapAuthPlainError,
-    ImapExtensionEnableError,
-    ImapMailboxExamineError,
-    ImapMailboxListError,
-    ImapMailboxSelectError,
-    ImapMessageAppendError,
-    ImapMessageCopyError,
-    ImapMessageExpungeUidError,
-    ImapMessageMoveError,
-    ImapMessageSearchError,
-    ImapMessageStoreError
-);
-
-impl AnswerFailure for ImapAuthXoauth2Error {
-    fn left_unread(&self) -> bool {
-        !matches!(self, Self::No(_) | Self::NoWithError { .. } | Self::Bad(_))
-    }
-}
-
-impl AnswerFailure for ImapGreetingGetError {
-    fn left_unread(&self) -> bool {
-        true
-    }
-}
-
-impl AnswerFailure for ImapMessageFetchError {
-    fn left_unread(&self) -> bool {
-        !matches!(self, Self::No(_) | Self::Bad(_) | Self::MissingData)
-    }
-}
-
-impl AnswerFailure for ImapMessageSortError {
+/// A command run through the session: a `NO` or a `BAD` read it whole, and
+/// so did a FETCH or a SORT whose answer missed data or a sequence set.
+impl AnswerFailure for ImapClientError {
     fn left_unread(&self) -> bool {
         match self {
-            Self::No(_) | Self::Bad(_) | Self::MissingData | Self::InvalidSequenceSet => false,
-            Self::Search(err) => err.left_unread(),
-            Self::Fetch(err) => err.left_unread(),
-            _ => true,
+            Self::Greeting(_) => true,
+            Self::MessageFetch(ImapMessageFetchError::MissingData) => false,
+            Self::MessageSort(
+                ImapMessageSortError::MissingData
+                | ImapMessageSortError::InvalidSequenceSet
+                | ImapMessageSortError::Fetch(ImapMessageFetchError::MissingData),
+            ) => false,
+            err => err.status().is_none(),
         }
     }
 }
 
+impl AnswerFailure for ImapAuthPlainError {
+    fn left_unread(&self) -> bool {
+        !matches!(self, Self::Command(err) if err.status().is_some())
+    }
+}
+
+impl AnswerFailure for ImapAuthXoauth2Error {
+    fn left_unread(&self) -> bool {
+        !matches!(self, Self::NoWithError { .. })
+            && !matches!(self, Self::Command(err) if err.status().is_some())
+    }
+}
+
+/// The failure of a write's command, read for the `NO` it answered.
 trait WriteFailure {
     /// The `NO` completion the server answered, none for another failure.
     fn no(&self) -> Option<&ImapStatusError>;
 }
 
-macro_rules! write_failure {
-    ($($error:ty),*) => {
-        $(impl WriteFailure for $error {
-            fn no(&self) -> Option<&ImapStatusError> {
-                match self {
-                    Self::No(status) => Some(status),
-                    _ => None,
-                }
-            }
-        })*
-    };
+impl WriteFailure for ImapClientError {
+    fn no(&self) -> Option<&ImapStatusError> {
+        self.status().filter(|status| status.kind == StatusKind::No)
+    }
 }
-
-write_failure!(
-    ImapMessageAppendError,
-    ImapMessageCopyError,
-    ImapMessageExpungeUidError,
-    ImapMessageMoveError,
-    ImapMessageStoreError
-);
 
 /// One message's UID as the sequence set a UID command takes.
 fn uids(uid: &str) -> Result<SequenceSet, BridgeError> {

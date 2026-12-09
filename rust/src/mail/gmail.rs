@@ -460,7 +460,7 @@ pub struct Gmail<'c, H> {
 impl<H: Host> Gmail<'_, H> {
     /// The mailbox's current history id, also proving the token still good.
     pub fn history_id(&mut self) -> Result<String, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_profile_get(IO, &auth, "me");
         let profile = self.run(quota::GET_PROFILE, coroutine)?;
 
@@ -471,7 +471,7 @@ impl<H: Host> Gmail<'_, H> {
 
     /// The address of the mailbox the token signs in to.
     pub fn address(&mut self) -> Result<String, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_profile_get(IO, &auth, "me");
 
         Ok(self.run(quota::GET_PROFILE, coroutine)?.email_address)
@@ -479,7 +479,7 @@ impl<H: Host> Gmail<'_, H> {
 
     /// The verified addresses the mailbox sends as, its own included.
     pub fn send_as(&mut self) -> Result<Vec<String>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_send_as_list(IO, &auth, "me");
         let aliases = self.run(quota::SEND_AS_LIST, coroutine)?.send_as;
 
@@ -499,7 +499,7 @@ impl<H: Host> Gmail<'_, H> {
     ///
     /// A user label's name is already its path, nested by `/`.
     pub fn list_mailboxes(&mut self) -> Result<Vec<(String, Mailbox)>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_label_list(IO, &auth, "me");
         let labels = self.run(quota::LABELS_LIST, coroutine)?.labels;
 
@@ -540,7 +540,7 @@ impl<H: Host> Gmail<'_, H> {
         since: Option<i64>,
         page_token: Option<&str>,
     ) -> Result<GmailIds, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let label_ids: Vec<String> = label.map(String::from).into_iter().collect();
         let query = since.map(|since| format!("after:{since}"));
         let params = GmailMessageListParams {
@@ -585,7 +585,7 @@ impl<H: Host> Gmail<'_, H> {
     /// 500 records a page; [`None`] when Gmail no longer holds history
     /// that old, which a full round recovers from.
     pub fn history(&mut self, start: &str) -> Result<Option<GmailHistoryDelta>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let mut records = Vec::new();
         let mut next = start.to_string();
         let mut page_token: Option<String> = None;
@@ -625,7 +625,7 @@ impl<H: Host> Gmail<'_, H> {
 
     /// One message read alone as `read`; [`None`] when it is gone.
     pub fn message(&mut self, id: &str, read: Read) -> Result<Option<GmailMessage>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_message_get(IO, &auth, "me", id, read.format(), read.headers());
         match self.run_at(GMAIL_API_BASE, quota::MESSAGES_GET, coroutine)? {
             Ok(message) => Ok(Some(message)),
@@ -794,7 +794,7 @@ impl<H: Host> Gmail<'_, H> {
             .map(|id| GmailBatchRequest::message_get(id, "me", id, read.format(), read.headers()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| err.to_string())?;
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_batch::<_, GmailMessage>(IO, &auth, &requests);
 
         // NOTE: every inner call is billed its own units, so the batch is
@@ -829,7 +829,7 @@ impl<H: Host> Gmail<'_, H> {
             false => (&[], &label),
         };
 
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_message_modify(IO, &auth, "me", id, add, remove);
         let modified = converged(self.run(quota::MESSAGES_MODIFY, coroutine))?;
         Ok(modified
@@ -841,7 +841,7 @@ impl<H: Host> Gmail<'_, H> {
     ///
     /// A message gone stays gone ([`converged`]).
     pub fn relocate_message(&mut self, id: &str, from: &str, to: &str) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         match relocation(from, to) {
             GmailRelocation::Trash => {
                 let coroutine = gmail_message_trash(IO, &auth, "me", id);
@@ -881,13 +881,13 @@ impl<H: Host> Gmail<'_, H> {
     /// A message gone stays gone ([`converged`]).
     pub fn detach_message(&mut self, id: &str, from: &str) -> Result<(), BridgeError> {
         if FIXED_LABELS.contains(&from) {
-            let auth = Auth::Bearer(self.token).authorization();
+            let auth = Auth::bearer(self.token);
             let coroutine = gmail_message_trash(IO, &auth, "me", id);
             converged(self.run(quota::MESSAGES_TRASH, coroutine))?;
             return Ok(());
         }
         if from == TRASH {
-            let auth = Auth::Bearer(self.token).authorization();
+            let auth = Auth::bearer(self.token);
             let coroutine = gmail_message_untrash(IO, &auth, "me", id);
             converged(self.run(quota::MESSAGES_UNTRASH, coroutine))?;
             return Ok(());
@@ -898,7 +898,7 @@ impl<H: Host> Gmail<'_, H> {
 
     /// Deletes one message for good, bypassing the trash ([`converged`]).
     pub fn destroy_message(&mut self, id: &str) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_message_delete(IO, &auth, "me", id);
         converged(self.run(quota::MESSAGES_DELETE, coroutine))?;
         Ok(())
@@ -911,7 +911,7 @@ impl<H: Host> Gmail<'_, H> {
         add: &[String],
         remove: &[String],
     ) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gmail_message_modify(IO, &auth, "me", id, add, remove);
         self.run(quota::MESSAGES_MODIFY, coroutine)?;
         Ok(())
@@ -923,7 +923,7 @@ impl<H: Host> Gmail<'_, H> {
     /// written whole with no status read back may have sent it
     /// ([`SendFailure::taken`]): only a request never built did not.
     pub fn send_message(&mut self, raw: &[u8]) -> Result<String, SendFailure> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let message = GmailMessage {
             raw: Some(encode_raw(raw)),
             ..Default::default()

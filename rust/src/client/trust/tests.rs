@@ -94,7 +94,7 @@ fn principal(client: &mut Client<Scripted>) -> Result<Option<Url>, BridgeError> 
         login: "jane",
         password: "secret",
     }
-    .authorization();
+    .authorization()?;
     let io = Io::<Http>::new();
     let coroutine = pin!(webdav_current_user_principal(
         io,

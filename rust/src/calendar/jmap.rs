@@ -44,7 +44,7 @@ impl<H: Host> Jmap<'_, H> {
     /// URLs are account-scoped paths, the caller prefixing the base URL it
     /// alone knows.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
 

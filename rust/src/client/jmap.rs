@@ -79,7 +79,7 @@ impl<H: Host> Jmap<'_, H> {
 
     /// The session resource (RFC 8620 §2), cached ([`SessionCache`]).
     pub fn session(&mut self) -> Result<JmapSession, BridgeError> {
-        let key = session_key(&self.session_url, &self.auth.authorization());
+        let key = session_key(&self.session_url, &self.auth.authorization()?);
         let cached = sessions().get(&key, Instant::now());
         match cached {
             Some(session) => Ok(session),
@@ -92,7 +92,7 @@ impl<H: Host> Jmap<'_, H> {
     ///
     /// A bare origin triggers /.well-known/jmap discovery.
     fn fetch_session(&mut self) -> Result<JmapSession, BridgeError> {
-        let http_auth = self.auth.authorization();
+        let http_auth = self.auth.authorization()?;
         let session_url = self.session_url.clone();
         let coroutine = pin!(jmap_session_get(IO, &http_auth, &session_url));
         let session = self
@@ -248,7 +248,7 @@ pub struct JmapCalls<'j, 'c, H> {
 impl<'c, H: Host> Jmap<'c, H> {
     /// The verb's calls over the session, cached or fetched, read once.
     pub fn calls(&mut self) -> Result<JmapCalls<'_, 'c, H>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         Ok(JmapCalls {
             jmap: self,

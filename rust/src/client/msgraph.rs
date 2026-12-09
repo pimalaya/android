@@ -58,7 +58,7 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// The `Authorization` value of the account's token.
     pub fn auth(&self) -> SecretString {
-        Auth::Bearer(self.token).authorization()
+        Auth::bearer(self.token)
     }
 }
 

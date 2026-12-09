@@ -57,7 +57,7 @@ impl<H: Host> Jmap<'_, H> {
     /// URLs carry the account-scoped path only, the caller adding the base
     /// it alone knows. Doubles as the onboarding connection check.
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
 
@@ -76,7 +76,7 @@ impl<H: Host> Jmap<'_, H> {
     /// under the id the server assigns.
     pub fn create_card(&mut self, book_id: &str, vcard: &str) -> Result<Card, BridgeError> {
         let card = JmapContactCard::from_vcard(vcard).map_err(|err| err.to_string())?;
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
 
@@ -116,7 +116,7 @@ impl<H: Host> Jmap<'_, H> {
 
     /// Reads the ContactCard `id`, converted to a vCard document.
     pub fn read_card(&mut self, id: &str) -> Result<Card, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
 
@@ -214,7 +214,7 @@ impl<H: Host> Jmap<'_, H> {
 
     /// Destroys the ContactCard `id`.
     pub fn delete_card(&mut self, id: &str) -> Result<(), BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
 
@@ -240,7 +240,7 @@ impl<H: Host> Jmap<'_, H> {
         add: &[String],
         remove: &[String],
     ) -> Result<(), BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
 
@@ -288,7 +288,7 @@ impl<H: Host> Jmap<'_, H> {
         book_id: &str,
         changes: &[PushChange],
     ) -> Result<Vec<PushOutcome>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
 
         let mut outcomes = Vec::with_capacity(changes.len());

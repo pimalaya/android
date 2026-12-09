@@ -23,10 +23,11 @@
 //! [`mail::session::Mail`]) dispatching an operation on the account's
 //! backend, and one file per backend named after the io- crate it drives.
 //!
-//! Four modules cut across them. [`account`] tells backends apart and
+//! Five modules cut across them. [`account`] tells backends apart and
 //! holds onboarding (discovery, OAuth); [`client`] the transport policy
 //! (throttling, trust) and the protocol plumbing several domains share;
-//! [`offline`] the io-pimdir engine; [`ffi`] the JNI surface.
+//! [`app`] the catalogue every coroutine runs on; [`offline`] the
+//! io-pimdir engine; [`ffi`] the JNI surface.
 //!
 //! ## Backends
 //!
@@ -48,15 +49,15 @@
 //!
 //! ## Coroutines
 //!
-//! Every protocol crate is an io-free one: its coroutines yield requests
-//! and the bridge answers them over the [`client::Host`], so the crate is
-//! a host whose network is Java's. Four pumps do it: the net answers of
-//! `client::net` (reads, writes, a TLS upgrade, a close), the HTTP pump
-//! of `client::http` (io-http's exchange over those answers, every byte
-//! through the throttling of `client::throttle`, a redirect decided by
-//! `client::trust`), the discovery pump, and the IMAP and SMTP sessions'.
-//! No std client of a family crate is used, and a failure crosses as its
-//! chain of causes ([`error::chain`]).
+//! Every protocol crate is an io-free one, run on the bridge's catalogue
+//! ([`app`]): a net module over the [`client::Host`], whose network is
+//! Java's (`client::net`), io-imap's tags and an IMAP body sink. IMAP and
+//! SMTP run through their crates' extension traits; a coroutine over
+//! io-http's exchange runs inside a layer of the bridge's own
+//! (`client::http`, the discovery's in `account`), io-http giving that
+//! exchange no slot: every byte through the throttling of
+//! `client::throttle`, a redirect decided by `client::trust`. A failure
+//! crosses as its chain of causes ([`error::chain`]).
 //!
 //! ## Offline engine
 //!
@@ -86,6 +87,7 @@
 #![allow(rustdoc::private_intra_doc_links)]
 
 mod account;
+mod app;
 mod calendar;
 mod client;
 mod contact;

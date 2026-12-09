@@ -8,11 +8,18 @@ use core::{error::Error as StdError, future::Future};
 use std::pin::pin;
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::ReadBuffers,
+    forward::Forward,
     io::Io,
-    net::{Handle, NetConnect, NetEndpoint, NetError, NetYield},
+    net::{
+        NetClose, NetRead, NetWrite, NetYield,
+        connect::{NetConnect, NetOpen},
+        datagram::{NetBind, NetSendTo},
+        tls::{NetTlsAccept, NetTlsUpgrade},
+        wait::NetWait,
+    },
     pump::{Pump, PumpState},
-    vocab::Yields,
+    run::Run,
 };
 use io_pim_discovery::{
     autoconfig::{
@@ -44,9 +51,10 @@ use secrecy::SecretString;
 use url::Url;
 
 use crate::{
+    app::AppVocab,
     client::{
         Client, Host, USER_AGENT,
-        http::{HttpKey, HttpRedirectRule, HttpRedirectState, HttpWay, settle},
+        http::{HttpKey, HttpRedirectRule, HttpRedirectState, HttpWay, http_send, settle},
         trust::trusted_href,
         webdav::IO,
     },
@@ -426,9 +434,8 @@ impl<H: Host> Client<H> {
         }
     }
 
-    /// Runs a discovery coroutine over [`Discovery`]: its exchanges on
-    /// each request's URL unthrottled, its redirects as it proposes, and
-    /// a DNS resolver's `tcp://` stream through the net answers.
+    /// Runs a discovery coroutine over [`Discovery`] in
+    /// [`discovery_layer`], on the catalogue.
     fn discover<T, E>(
         &mut self,
         coroutine: impl Future<Output = Result<T, E>>,
@@ -436,70 +443,65 @@ impl<H: Host> Client<H> {
     where
         E: StdError + 'static,
     {
-        let coroutine = pin!(coroutine);
-        let mut buffer = ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
-        let mut pump = Pump::<Discovery, _, _>::new(coroutine, &mut buffer);
         let mut redirects = HttpRedirectState::default();
-        let mut streams: Vec<String> = Vec::new();
 
-        let output = loop {
-            let (request, answer) = match pump.resume() {
-                PumpState::Yielded { request, answer } => (request, answer),
-                PumpState::Complete(output) => break output,
-            };
-
-            match request {
-                DiscoveryYield::Send(params) => {
-                    let sent = self.http_send(DISCOVERY_WAY, params);
-                    answer.reply(DiscoveryOutput::Send(sent));
-                }
-                DiscoveryYield::RedirectDecide(params) => {
-                    let decision =
-                        self.http_decide(DISCOVERY_WAY.redirect, &mut redirects, &params);
-                    answer.reply(DiscoveryOutput::RedirectDecide(decision));
-                }
-                DiscoveryYield::Net(NetYield::Connect(to)) => match to.endpoint {
-                    NetEndpoint::Tcp { host, port } => {
-                        streams.push(tcp_url(&host, port));
-                        let handle = Handle(streams.len() as u32 - 1);
-                        answer.reply(<Discovery as Yields<NetConnect>>::reply(Ok(handle)));
-                    }
-                    _ => {
-                        let err = BridgeError::from("Discovery opens TCP streams alone");
-                        answer.fail::<NetConnect>(NetError::failed(err));
-                    }
-                },
-                DiscoveryYield::Net(request) => {
-                    let url = streams
-                        .get(handle(&request).0 as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.answer(&url, request, answer);
-                }
-            }
-        };
+        let output = self.app(|app| {
+            app.buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+            app.run(|io| discovery_layer(io, coroutine, &mut redirects))
+        });
 
         settle(output, redirects)
     }
 }
 
-/// The URL the transport opens a resolver's TCP stream by, an IPv6 host
-/// between brackets.
-fn tcp_url(host: &str, port: u16) -> String {
-    match host.contains(':') && !host.starts_with('[') {
-        true => format!("tcp://[{host}]:{port}"),
-        false => format!("tcp://{host}:{port}"),
-    }
-}
+/// Runs `coroutine`, over [`Discovery`], on the catalogue: its exchanges
+/// on each request's URL unthrottled ([`http_send`]), its redirects as it
+/// proposes, and its network requests, a DNS resolver's `tcp://` stream,
+/// forwarded to the net module.
+///
+/// io-http gives the exchange no slot of the catalogue, hence the layer.
+/// The DNS bytes move up into a read buffer of the layer's own.
+async fn discovery_layer<T>(
+    io: Io<AppVocab>,
+    coroutine: impl Future<Output = T>,
+    redirects: &mut HttpRedirectState,
+) -> T {
+    let coroutine = pin!(coroutine);
+    let mut buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+    let mut pump = Pump::<Discovery, _, _>::new(coroutine, &mut buffers);
 
-/// The stream a network request names.
-fn handle(request: &NetYield) -> Handle {
-    match request {
-        NetYield::Connect(_) => Handle(u32::MAX),
-        NetYield::TlsUpgrade((handle, ..))
-        | NetYield::Read((handle, _))
-        | NetYield::Write((handle, _))
-        | NetYield::Close(handle) => *handle,
+    loop {
+        let (request, answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(output) => break output,
+        };
+
+        match request {
+            DiscoveryYield::Send(params) => {
+                let sent = http_send(io, DISCOVERY_WAY, params).await;
+                answer.reply(DiscoveryOutput::Send(sent));
+            }
+            DiscoveryYield::RedirectDecide(params) => {
+                let decision = redirects.decide(DISCOVERY_WAY.redirect, &params);
+                answer.reply(DiscoveryOutput::RedirectDecide(decision));
+            }
+            DiscoveryYield::Net(NetYield::Connect(to)) => NetConnect::forward(io, to, answer).await,
+            DiscoveryYield::Net(NetYield::Open(to)) => NetOpen::forward(io, to, answer).await,
+            DiscoveryYield::Net(NetYield::Read(ask)) => NetRead::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::Write(ask)) => NetWrite::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::TlsUpgrade(ask)) => {
+                NetTlsUpgrade::forward(io, ask, answer).await
+            }
+            DiscoveryYield::Net(NetYield::TlsAccept(ask)) => {
+                NetTlsAccept::forward(io, ask, answer).await
+            }
+            DiscoveryYield::Net(NetYield::Close(handle)) => {
+                NetClose::forward(io, handle, answer).await
+            }
+            DiscoveryYield::Net(NetYield::Bind(ask)) => NetBind::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::SendTo(ask)) => NetSendTo::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::Wait(ask)) => NetWait::forward(io, ask, answer).await,
+        }
     }
 }
 

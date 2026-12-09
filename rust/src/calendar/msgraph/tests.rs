@@ -565,7 +565,7 @@ mod batch {
 
     #[test]
     fn a_batched_read_asks_what_the_single_reads_ask() {
-        let auth = Auth::Bearer("token").authorization();
+        let auth = Auth::bearer("token");
 
         let single = requested(msgraph_event_get(
             IO,

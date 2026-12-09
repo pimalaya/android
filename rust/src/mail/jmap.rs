@@ -83,7 +83,7 @@ const SUMMARY_PROPERTIES: [JmapEmailProperty; 7] = [
 impl<H: Host> Jmap<'_, H> {
     /// The account's mailboxes, each named by its path ([`mailbox_path`]).
     pub fn list_mailbox_roster(&mut self) -> Result<Vec<(String, Mailbox)>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
 
@@ -117,7 +117,7 @@ impl<H: Host> Jmap<'_, H> {
         mailbox_id: &str,
         request: &MailRequest,
     ) -> Result<MailPage, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
         let scope = &request.scope;
@@ -244,7 +244,7 @@ impl<H: Host> Jmap<'_, H> {
     /// `Email/query` by `receivedAt`, narrowed two days above the ceiling,
     /// each email's `sentAt` (the `Date` header) taken a page at a time.
     pub fn floor(&mut self, mailbox_id: &str, floor: &mut Floor) -> Result<(), BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         let api_url = session.api_url.clone();
         let limit = (floor.count() as u64)

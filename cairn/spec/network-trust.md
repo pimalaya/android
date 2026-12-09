@@ -16,6 +16,14 @@ The app SHALL send a password or token only over TLS: `https`, `imaps`, `smtps`,
 - WHEN it signs in
 - THEN nothing carrying the credential is written, and the failure names the server without the credential
 
+### Requirement: A Basic login holding a colon is refused
+The bridge SHALL refuse to build an HTTP Basic credential whose login holds a colon, before any request: RFC 7617 section 2 ends the user-id at the first colon, so the server would read another user.
+
+#### Scenario: A login with a colon
+- GIVEN a CardDAV account whose login is `jane:work`
+- WHEN it signs in
+- THEN nothing is sent, and the failure says the username holds a colon
+
 ### Requirement: Redirects are bounded and keep the credential home
 An HTTP request carrying a credential SHALL follow at most five redirects, SHALL NOT follow one from https to anything else, and SHALL NOT carry its credential to another origin: a WebDAV request or a JMAP session or upload request SHALL fail there, and a JMAP blob download SHALL follow it without its `Authorization` header.
 

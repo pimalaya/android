@@ -58,6 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed a redirect of a request that is not safe, a JMAP upload, to fail rather than be followed on its own server.
 - Changed a 300, 304 or 305 answer carrying a `Location` to fail with its status rather than as an unexpected redirect.
 - Changed a token holding a tab or a DEL character to be refused before anything is sent.
+- Changed a password login holding a colon to be refused before anything is sent: HTTP Basic cannot carry it (RFC 7617).
 - Changed DNS lookups to match each answer to its question.
 - Changed an autoconfig or PACC document fetched from another server to be marked unauthenticated.
 - Changed the debug logs to leave request bodies out.

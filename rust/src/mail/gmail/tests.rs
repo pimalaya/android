@@ -225,7 +225,7 @@ fn batch_of(
         .map(|id| GmailBatchRequest::message_get(id, "me", id, read.format(), read.headers()))
         .collect::<Result<_, _>>()
         .unwrap();
-    let auth = Auth::Bearer("token").authorization();
+    let auth = Auth::bearer("token");
     drive(gmail_batch(IO, &auth, &requests), answer)
 }
 
@@ -233,7 +233,7 @@ fn batch_of(
 fn a_batched_read_equals_a_single_read() {
     let json = metadata_json("18b0a1");
 
-    let auth = Auth::Bearer("token").authorization();
+    let auth = Auth::bearer("token");
     let get = gmail_message_get(
         IO,
         &auth,
@@ -731,7 +731,7 @@ fn write_answered<T>(
 
 #[test]
 fn a_write_on_a_message_gone_converges() {
-    let auth = Auth::Bearer("token").authorization();
+    let auth = Auth::bearer("token");
     let gone = http(
         "404 Not Found",
         "application/json",
@@ -758,7 +758,7 @@ fn a_write_on_a_message_gone_converges() {
 
 #[test]
 fn a_write_failing_otherwise_still_fails() {
-    let auth = Auth::Bearer("token").authorization();
+    let auth = Auth::bearer("token");
     let label = ["STARRED".to_string()];
 
     let modify = gmail_message_modify(IO, &auth, "me", "m1", &label, &[]);

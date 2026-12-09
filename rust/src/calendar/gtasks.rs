@@ -87,7 +87,7 @@ impl<H: Host> Gtasks<'_, H> {
     /// Lists the user's task lists, as collections taking tasks alone.
     /// Collection URLs are left empty: the caller composes them.
     pub fn list_task_lists(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let mut lists = Vec::new();
         let mut page_token: Option<String> = None;
 
@@ -135,7 +135,7 @@ impl<H: Host> Gtasks<'_, H> {
             }
         };
 
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let mut changed = Vec::new();
         let mut bodies = Vec::new();
         let mut vanished = Vec::new();
@@ -196,7 +196,7 @@ impl<H: Host> Gtasks<'_, H> {
 
     /// The iCalendar objects of the named tasks; a task gone is left out.
     pub fn read_tasks(&mut self, list: &str, ids: &[&str]) -> Result<Vec<Event>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let mut events = Vec::with_capacity(ids.len());
         for id in ids {
             let coroutine = gtasks_task_get(IO, &auth, list, id);
@@ -222,7 +222,7 @@ impl<H: Host> Gtasks<'_, H> {
     /// parent it does not know (a task the phone has not synced yet) files
     /// it at the top.
     pub fn create_task(&mut self, list: &str, ical: &str) -> Result<EventRef, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let task = GtasksTask::from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
         let parent = task.parent.clone();
 
@@ -252,7 +252,7 @@ impl<H: Host> Gtasks<'_, H> {
         ical: &str,
         if_match: Option<&str>,
     ) -> Result<Option<String>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let task = GtasksTask::from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
         let coroutine = gtasks_task_patch(IO, &auth, list, id, &task, if_match);
         let updated = self.run(coroutine)?;
@@ -268,7 +268,7 @@ impl<H: Host> Gtasks<'_, H> {
         id: &str,
         if_match: Option<&str>,
     ) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gtasks_task_delete(IO, &auth, list, id, if_match);
         self.run(coroutine)?;
         Ok(())

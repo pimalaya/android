@@ -112,7 +112,7 @@ impl Identity {
                 Ok(vec![jmap.session()?.username])
             }
             Self::Graph => {
-                let auth = Auth::Bearer(token).authorization();
+                let auth = Auth::bearer(token);
                 let mut url = graph_url("me")?;
                 url.query_pairs_mut()
                     .append_pair("$select", "mail,userPrincipalName,proxyAddresses");

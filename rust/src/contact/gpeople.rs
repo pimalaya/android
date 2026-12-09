@@ -85,7 +85,7 @@ impl<H: Host> Gpeople<'_, H> {
     /// Doubles as the onboarding connection check. URLs are left empty
     /// for the caller to compose.
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
 
         let mut books = Vec::new();
         let mut page_token: Option<String> = None;
@@ -228,7 +228,7 @@ impl<H: Host> Gpeople<'_, H> {
     /// Creates the vCard as a contact, under the id the server assigns.
     pub fn create_card(&mut self, vcard: &str) -> Result<Card, BridgeError> {
         let person = written_person(vcard)?;
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
 
         let coroutine =
             gpeople_contact_create(IO, &auth, &person, GPEOPLE_PERSON_VCARD_FIELDS, &[]);
@@ -304,7 +304,7 @@ impl<H: Host> Gpeople<'_, H> {
             person.merge_unprojected(&read, &fields);
             person.etag = etag.clone().unwrap_or_default();
 
-            let auth = Auth::Bearer(self.token).authorization();
+            let auth = Auth::bearer(self.token);
             let coroutine = gpeople_contact_update(
                 IO,
                 &auth,
@@ -326,7 +326,7 @@ impl<H: Host> Gpeople<'_, H> {
 
     /// Deletes the People contact `id`.
     pub fn delete_card(&mut self, id: &str) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let resource_name = format!("people/{id}");
         let coroutine = gpeople_contact_delete(IO, &auth, &resource_name);
         self.run(coroutine)?;
@@ -340,7 +340,7 @@ impl<H: Host> Gpeople<'_, H> {
     /// A create carries no correlation key: request order is the
     /// response's contract.
     pub fn create_cards(&mut self, vcards: &[String]) -> Result<Vec<Card>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
 
         let persons = vcards
             .iter()
@@ -376,7 +376,7 @@ impl<H: Host> Gpeople<'_, H> {
 
     /// Deletes the contacts `ids`, [`GOOGLE_DELETE_CHUNK`] a call.
     pub fn delete_cards(&mut self, ids: &[String]) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
 
         let names: Vec<String> = ids.iter().map(|id| format!("people/{id}")).collect();
         for chunk in names.chunks(GOOGLE_DELETE_CHUNK) {
@@ -398,7 +398,7 @@ impl<H: Host> Gpeople<'_, H> {
         add: &[String],
         remove: &[String],
     ) -> Result<(), BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let person = vec![format!("people/{id}")];
 
         for group in add {
@@ -499,14 +499,14 @@ impl<H: Host> Gpeople<'_, H> {
         fields: &[GpeoplePersonField],
         params: &GpeopleConnectionListParams<'_>,
     ) -> Result<Result<GpeopleConnectionListResponse, GpeopleSendError>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine = gpeople_connection_list(IO, &auth, fields, params);
         self.try_run(coroutine)
     }
 
     /// Reads one person, at an etag an update takes.
     fn read_person(&mut self, resource_name: &str) -> Result<GpeoplePerson, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine =
             gpeople_person_get(IO, &auth, resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[]);
         self.run(coroutine)
@@ -515,7 +515,7 @@ impl<H: Host> Gpeople<'_, H> {
     /// Reads at most [`GOOGLE_BATCH_GET_CHUNK`] persons by resource name,
     /// everything the vCard projection reads.
     fn batch_get(&mut self, names: &[String]) -> Result<Vec<GpeoplePersonResponse>, BridgeError> {
-        let auth = Auth::Bearer(self.token).authorization();
+        let auth = Auth::bearer(self.token);
         let coroutine =
             gpeople_person_batch_get(IO, &auth, names, GPEOPLE_PERSON_VCARD_FIELDS, &[]);
         Ok(self.run(coroutine)?.responses)

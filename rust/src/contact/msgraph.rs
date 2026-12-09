@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn a_batched_read_asks_what_the_single_read_asks() {
-        let auth = Auth::Bearer("token").authorization();
+        let auth = Auth::bearer("token");
         let ids = ["AAMk-1=", "AAMkAGI2_x-y=="];
 
         let mut asked = BTreeSet::new();

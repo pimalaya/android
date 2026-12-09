@@ -5,8 +5,8 @@
 //!
 //! A native call builds a client, runs one operation and drops it, the
 //! Java transport owning the sockets (one per origin, TLS included) and
-//! the bridge naming the URL each yield wants. [`net`] answers io-free's
-//! network requests over it, [`http`] answers io-http's exchanges,
+//! the bridge naming the URL each yield wants. [`net`] is the catalogue's
+//! net module over it ([`Client::app`]), [`http`] runs io-http's exchanges,
 //! [`throttle`] paces and retries HTTP, [`trust`] guards credentials and
 //! redirects.
 //!
@@ -41,6 +41,9 @@ use crate::{
 /// The `User-Agent` of every WebDAV request and of the discovery walk.
 pub const USER_AGENT: &str = concat!("pimalaya-android/", env!("CARGO_PKG_VERSION"));
 
+/// How many of the last octets written a client keeps ([`Client::written`]).
+pub const WRITTEN_TAIL: usize = 5;
+
 /// How a request proves who sends it.
 #[derive(Clone, Copy)]
 pub enum Auth<'a> {
@@ -70,14 +73,24 @@ impl<'a> Auth<'a> {
 
     /// The whole `Authorization` value: Basic (RFC 7617) for a login and
     /// its password, Bearer (RFC 6750) for a token.
-    pub fn authorization(&self) -> SecretString {
+    ///
+    /// A login holding a colon is refused: RFC 7617 section 2 ends the
+    /// user-id at the first one.
+    pub fn authorization(&self) -> Result<SecretString, BridgeError> {
         let value = match *self {
             Self::Basic { login, password } => {
-                HttpAuthBasic::new(login, password).to_authorization()
+                let password = SecretString::from(password);
+                let basic = HttpAuthBasic::new(login, password);
+                basic.map_err(|err| err.to_string())?.to_authorization()
             }
-            Self::Bearer(token) => HttpAuthBearer::new(token).to_authorization(),
+            Self::Bearer(token) => return Ok(Self::bearer(token)),
         };
-        SecretString::from(value)
+        Ok(SecretString::from(value))
+    }
+
+    /// The Bearer (RFC 6750) `Authorization` value of `token`.
+    pub fn bearer(token: &str) -> SecretString {
+        SecretString::from(HttpAuthBearer::new(token).to_authorization())
     }
 }
 
@@ -135,6 +148,9 @@ pub struct Client<H> {
     pub urgent: bool,
     /// The URLs STARTTLS upgraded ([`Self::starttls`]), open to credentials.
     upgraded: Vec<String>,
+    /// The last octets asked written, at most [`WRITTEN_TAIL`], whatever the
+    /// stream: a final line split over two writes seen whole.
+    written: Vec<u8>,
 }
 
 /// Parses an absolute URL off the JNI wire.
@@ -152,6 +168,7 @@ impl<H: Host> Client<H> {
             gmail_pace: None,
             urgent: false,
             upgraded: Vec::new(),
+            written: Vec::new(),
         }
     }
 }
@@ -178,11 +195,22 @@ impl<H: Host> Client<H> {
         let upgraded = self.upgraded.iter().any(|done| done == url);
         refuse_cleartext_credential(url, bytes, upgraded)?;
 
+        self.written
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(WRITTEN_TAIL)..]);
+        let excess = self.written.len().saturating_sub(WRITTEN_TAIL);
+        self.written.drain(..excess);
+
         let written = self.host.write(url, bytes);
         if written.is_err() {
             self.reset(url);
         }
         written
+    }
+
+    /// The last octets asked written, at most [`WRITTEN_TAIL`]: what a
+    /// failed run handed over last.
+    pub fn written(&self) -> &[u8] {
+        &self.written
     }
 
     /// Drops `url`'s connection, the next use opening another.

@@ -45,7 +45,7 @@ impl<H: Host> Webdav<'_, H> {
     /// Doubles as the connection check during onboarding: any failure
     /// (TLS, auth, discovery walk) surfaces here.
     pub fn list_addressbooks(&mut self, base_url: &Url) -> Result<Vec<Addressbook>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
 
         // NOTE: RFC 6764 §5: a bare origin is not necessarily the
         // context root, so probe .well-known/carddav for the real one
@@ -88,7 +88,7 @@ impl<H: Host> Webdav<'_, H> {
 
     /// Lists the cards of the addressbook collection at `url`.
     pub fn list_cards(&mut self, url: &Url) -> Result<Vec<Card>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let opts = CarddavCardListOptions::default();
         let coroutine = carddav_card_list(IO, url, Some(&auth), USER_AGENT, url.path(), &opts);
         let list = self.client.run(url, coroutine)?;
@@ -113,7 +113,7 @@ impl<H: Host> Webdav<'_, H> {
     /// Creates the card named `id` in the collection at `url`, returned
     /// under the name the server filed it by ([`into_created_card`]).
     pub fn create_card(&mut self, url: &Url, id: &str, vcard: &str) -> Result<Card, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = carddav_card_create(
             IO,
             url,
@@ -129,7 +129,7 @@ impl<H: Host> Webdav<'_, H> {
 
     /// Reads the card at resource name `uri` in the collection at `url`.
     pub fn read_card(&mut self, url: &Url, uri: &str) -> Result<Card, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = carddav_card_read(IO, url, Some(&auth), USER_AGENT, url.path(), uri);
         let body = self.client.run(url, coroutine)?;
         let (vcard, vcard_base64) = served(body.data);
@@ -153,7 +153,7 @@ impl<H: Host> Webdav<'_, H> {
         vcard: &str,
         if_match: Option<&str>,
     ) -> Result<Option<String>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = carddav_card_update(
             IO,
             url,
@@ -176,7 +176,7 @@ impl<H: Host> Webdav<'_, H> {
         uri: &str,
         if_match: Option<&str>,
     ) -> Result<(), BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine =
             carddav_card_delete(IO, url, Some(&auth), USER_AGENT, url.path(), uri, if_match);
         self.client.run(url, coroutine)?;
@@ -204,7 +204,7 @@ impl<H: Host> Webdav<'_, H> {
     /// answered without its data is read alone, and fails the fetch if still
     /// unreadable: a card left out would be retired by a complete round.
     pub fn multiget_cards(&mut self, url: &Url, uris: &[&str]) -> Result<Vec<Card>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = carddav_card_multiget(IO, url, Some(&auth), USER_AGENT, url.path(), uris);
         let fetched = self.client.run(url, coroutine)?;
 

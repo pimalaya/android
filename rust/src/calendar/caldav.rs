@@ -61,7 +61,7 @@ impl<H: Host> Webdav<'_, H> {
     /// Doubles as the connection check when a CalDAV account is added: any
     /// failure (TLS, auth, discovery walk) surfaces here.
     pub fn list_calendars(&mut self, base_url: &Url) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
 
         // NOTE: RFC 6764 5: a bare origin is not necessarily the context
         // root, so probe .well-known/caldav for the real one; no
@@ -115,7 +115,7 @@ impl<H: Host> Webdav<'_, H> {
     ) -> Result<Option<WebdavSyncDelta>, BridgeError> {
         let mut opts = WebdavSyncCollectionOptions::default();
         if sync_token.is_none() {
-            let auth = self.auth.authorization();
+            let auth = self.auth.authorization()?;
             let coroutine = webdav_propfind(
                 IO,
                 url,
@@ -161,7 +161,7 @@ impl<H: Host> Webdav<'_, H> {
     /// answered without its data is read alone, and fails the fetch if still
     /// unreadable: an event left out would be retired by a complete round.
     pub fn multiget_events(&mut self, url: &Url, ids: &[&str]) -> Result<Vec<Event>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = caldav_item_multiget(IO, url, Some(&auth), USER_AGENT, url.path(), ids);
         let fetched = self.client.run(url, coroutine)?;
 
@@ -225,7 +225,7 @@ impl<H: Host> Webdav<'_, H> {
         ical: &str,
         if_match: Option<&str>,
     ) -> Result<Option<String>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = caldav_item_update(
             IO,
             url,
@@ -251,7 +251,7 @@ impl<H: Host> Webdav<'_, H> {
         id: &str,
         ical: &str,
     ) -> Result<EventRef, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = caldav_item_create(
             IO,
             url,
@@ -290,7 +290,7 @@ impl<H: Host> Webdav<'_, H> {
             });
         }
 
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine = caldav_item_move(
             IO,
             url,
@@ -317,7 +317,7 @@ impl<H: Host> Webdav<'_, H> {
         id: &str,
         if_match: Option<&str>,
     ) -> Result<(), BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let coroutine =
             caldav_item_delete(IO, url, Some(&auth), USER_AGENT, url.path(), id, if_match);
         self.client.run(url, coroutine)?;

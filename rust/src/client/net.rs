@@ -1,24 +1,36 @@
-//! # Network answers
+//! # Network module
 //!
-//! io-free's network requests answered over the app's [`Host`]: a stream
-//! is the transport's connection on a URL, which the pump names for each
-//! handle, so the library opens no socket of its own.
+//! The catalogue's net module, [`NetStreams`]: io-free's network requests
+//! answered over the native call's [`Wire`], each stream the transport's
+//! connection on a URL, so the bridge opens no socket of its own.
 //!
-//! A read takes the chunk the transport hands, however large, spread over
-//! as many fills of the read buffer as it needs; its deadline is the
-//! transport's, so a read asking one of its own, a zero one included, is
-//! refused rather than blocking past it. A TLS upgrade offers no
-//! application protocol, so one asking any is refused. A failure of the
-//! transport reaches the coroutine as a failed request whose source is the
-//! [`BridgeError`] itself.
+//! A stream opens by URL ([`NetUrlOpen`], or [`NetStreams::open`]), one per
+//! origin as the transport keeps one connection per origin, the
+//! transport connecting on its first byte; a `NetConnect` opens a plain TCP
+//! stream alone, a DNS resolver's. A read takes the chunk the transport
+//! hands, however large, spread over as many fills of the read buffer as it
+//! needs; its deadline is the transport's, so a read asking one of its own,
+//! a zero one included, is refused rather than blocking past it. A TLS
+//! upgrade offers no application protocol, so one asking any is refused. A
+//! failure of the transport reaches the coroutine as a failed request whose
+//! source is the [`BridgeError`] itself.
+
+use core::cell::RefCell;
 
 use io_free::{
-    buffer::{HostBuffers, ReadBufferFull},
+    app::{self, Serve},
+    buffer::HostBuffers,
     net::{
-        Handle, NetClose, NetConnect, NetError, NetIo, NetRead, NetTlsUpgrade, NetWrite, NetYield,
+        Handle, NetClose, NetError, NetFallible, NetIo, NetOpenIo, NetRead, NetWrite, NetYield,
+        connect::{NetConnect, NetConnectTo, NetEndpoint, NetOpen},
+        datagram::{DatagramIo, NetBind, NetSendTo},
+        tls::{NetTlsAccept, NetTlsUpgrade, NetTlsUpgradeParams},
+        wait::NetWait,
     },
     pump::Answer,
-    vocab::Yields,
+    slot::{self, Route},
+    vocab,
+    vocab::{Request, Yields},
 };
 use url::Url;
 
@@ -27,67 +39,284 @@ use crate::{
     error::BridgeError,
 };
 
-impl<H: Host> Client<H> {
-    /// Answers one network request on the stream open on `url`.
-    ///
-    /// A connection is refused, the transport opening a stream on its
-    /// URL's first use. A TLS upgrade verifies the URL's host and offers
-    /// no ALPN, so one asking another name or a protocol is refused, and so
-    /// is a read asking a timeout. A close drops the connection.
-    pub fn answer<V: NetIo, B: HostBuffers>(
-        &mut self,
-        url: &str,
-        ask: NetYield,
-        mut answer: Answer<'_, V, B>,
-    ) {
-        match ask {
-            NetYield::Connect(_) => {
-                let err = BridgeError::from("The transport opens its streams by URL");
-                answer.fail::<NetConnect>(NetError::failed(err));
-            }
-            NetYield::TlsUpgrade((_, name, alpn)) => match self.upgrade(url, &name, &alpn) {
-                Ok(()) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
-                Err(err) => answer.fail::<NetTlsUpgrade>(NetError::failed(err)),
-            },
-            NetYield::Read((_, Some(_))) => {
-                let err = BridgeError::from("The transport reads under its own deadline only");
-                answer.fail::<NetRead>(NetError::failed(err));
-            }
-            NetYield::Read((handle, None)) => match self.read(url) {
-                Ok(bytes) => fill(answer, handle, &bytes),
-                Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
-            },
-            NetYield::Write((_, bytes)) => {
-                let written = self.write(url, &bytes).map_err(NetError::failed);
-                answer.reply(<V as Yields<NetWrite>>::reply(written));
-            }
-            NetYield::Close(handle) => {
-                self.reset(url);
-                answer.buffers().remove(handle);
-                answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
-            }
+/// Opens the transport's stream on a URL, whose scheme says whether it is
+/// encrypted: the stream a coroutine reads and writes by its handle.
+///
+/// The same URL gives the same handle, its unread bytes dropped.
+pub enum NetUrlOpen {}
+
+/// The stream [`NetUrlOpen`] opens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetUrlOpenParams {
+    /// The URL the transport keys the connection by.
+    pub url: String,
+    /// Whether its bytes pass the throttling of HTTP
+    /// ([`Client::http_write`], [`Client::http_read`]).
+    pub throttled: bool,
+}
+
+impl Request for NetUrlOpen {
+    type Params = NetUrlOpenParams;
+    type Output<'a> = Result<Handle, NetError>;
+}
+
+impl NetFallible for NetUrlOpen {
+    fn fail<'a>(err: NetError) -> Self::Output<'a> {
+        Err(err)
+    }
+}
+
+impl Route for NetUrlOpen {
+    type Slot = slot::Net;
+}
+
+vocab! {
+    BridgeNet, BridgeNetYield, BridgeNetOutput {
+        Net(group io_free::net_group),
+        UrlOpen(NetUrlOpen),
+    }
+}
+
+/// The native call's transport, as the net module reaches it.
+pub trait Transport {
+    /// Reads the next chunk from `stream`, empty at its end.
+    fn stream_read(&mut self, stream: &NetStream) -> Result<Vec<u8>, BridgeError>;
+
+    /// Writes and flushes `bytes` to `stream`.
+    fn stream_write(&mut self, stream: &NetStream, bytes: &[u8]) -> Result<(), BridgeError>;
+
+    /// Drops the connection on `url`, the next use opening another.
+    fn stream_close(&mut self, url: &str);
+
+    /// Upgrades the plain stream on `url` to TLS in place (RFC 3207).
+    fn stream_upgrade(&mut self, url: &str) -> Result<(), BridgeError>;
+}
+
+/// Every byte through the client's transport policy: throttled streams by
+/// HTTP's exchange, the others as they are.
+impl<H: Host> Transport for Client<H> {
+    fn stream_read(&mut self, stream: &NetStream) -> Result<Vec<u8>, BridgeError> {
+        match stream.throttled {
+            true => self.http_read(&stream.url),
+            false => self.read(&stream.url),
         }
     }
 
-    /// Upgrades `url`'s stream to TLS for `name`, which must be its host,
-    /// offering no application protocol.
-    fn upgrade(&mut self, url: &str, name: &str, alpn: &[String]) -> Result<(), BridgeError> {
-        let host = Url::parse(url)
-            .ok()
-            .and_then(|url| url.host_str().map(String::from));
-        if host.as_deref() != Some(name) {
-            return Err(format!("TLS asked for `{name}`, the stream verifies {url}").into());
+    fn stream_write(&mut self, stream: &NetStream, bytes: &[u8]) -> Result<(), BridgeError> {
+        match stream.throttled {
+            true => self.http_write(&stream.url, bytes),
+            false => self.write(&stream.url, bytes),
         }
-        if !alpn.is_empty() {
-            return Err("The transport offers no application protocol over TLS".into());
-        }
+    }
+
+    fn stream_close(&mut self, url: &str) {
+        self.reset(url)
+    }
+
+    fn stream_upgrade(&mut self, url: &str) -> Result<(), BridgeError> {
         self.starttls(url)
     }
 }
 
+/// The view the net module is built from: the native call's transport,
+/// lent for the catalogue's life.
+pub struct Wire<'a> {
+    transport: RefCell<&'a mut (dyn Transport + 'a)>,
+}
+
+impl<'a> Wire<'a> {
+    /// Lends `transport` to a catalogue.
+    pub fn new(transport: &'a mut (dyn Transport + 'a)) -> Self {
+        Self {
+            transport: RefCell::new(transport),
+        }
+    }
+}
+
+impl<'a> AsRef<Wire<'a>> for Wire<'a> {
+    fn as_ref(&self) -> &Wire<'a> {
+        self
+    }
+}
+
+/// One stream of the transport: its URL, and how its bytes go.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetStream {
+    /// The URL the transport keys the connection by.
+    pub url: String,
+    /// Whether its bytes pass the throttling of HTTP.
+    pub throttled: bool,
+}
+
+/// The net module: the streams open on the native call's transport, one
+/// handle per origin.
+pub struct NetStreams<'a> {
+    wire: &'a Wire<'a>,
+    streams: Vec<(String, NetStream)>,
+}
+
+impl NetStreams<'_> {
+    /// The handle of the stream on `url`'s origin, opened on its first use,
+    /// its bytes then going by `url` and `throttled`.
+    ///
+    /// One handle per origin, as the transport keeps one connection per
+    /// origin: a run walking many URLs of a server touches one stream.
+    pub fn open(&mut self, url: &str, throttled: bool) -> Handle {
+        let origin = origin(url);
+        let at = self.streams.iter().position(|(o, _)| *o == origin);
+        let stream = NetStream {
+            url: url.into(),
+            throttled,
+        };
+
+        let at = match at {
+            Some(at) => {
+                self.streams[at].1 = stream;
+                at
+            }
+            None => {
+                self.streams.push((origin, stream));
+                self.streams.len() - 1
+            }
+        };
+
+        Handle(at as u32)
+    }
+
+    /// The stream behind `handle`.
+    fn stream(&self, handle: Handle) -> Result<&NetStream, NetError> {
+        let stream = self
+            .streams
+            .get(handle.0 as usize)
+            .map(|(_, stream)| stream);
+        stream.ok_or_else(|| failed(format!("No stream open as {}", handle.0)))
+    }
+
+    /// Reads the next chunk of `handle`'s stream, refusing a deadline.
+    fn read(&self, handle: Handle, timeout: bool) -> Result<Vec<u8>, NetError> {
+        if timeout {
+            return Err(failed("The transport reads under its own deadline only"));
+        }
+
+        let stream = self.stream(handle)?;
+        let read = self.wire.transport.borrow_mut().stream_read(stream);
+        read.map_err(NetError::failed)
+    }
+
+    /// Writes `bytes` to `handle`'s stream.
+    fn write(&self, handle: Handle, bytes: &[u8]) -> Result<(), NetError> {
+        let stream = self.stream(handle)?;
+        let written = self.wire.transport.borrow_mut().stream_write(stream, bytes);
+        written.map_err(NetError::failed)
+    }
+
+    /// Upgrades a stream to TLS for its URL's host, which `params` must
+    /// name, offering no application protocol.
+    fn upgrade(&self, params: &NetTlsUpgradeParams) -> Result<(), NetError> {
+        let url = &self.stream(params.handle)?.url;
+        let host = Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(String::from));
+
+        if host.as_deref() != Some(params.host.as_str()) {
+            let name = &params.host;
+            return Err(failed(format!(
+                "TLS asked for `{name}`, the stream verifies {url}"
+            )));
+        }
+
+        if !params.alpn.is_empty() {
+            return Err(failed(
+                "The transport offers no application protocol over TLS",
+            ));
+        }
+
+        let upgraded = self.wire.transport.borrow_mut().stream_upgrade(url);
+        upgraded.map_err(NetError::failed)
+    }
+
+    /// Drops `handle`'s connection.
+    fn close(&self, handle: Handle) -> Result<(), NetError> {
+        let url = &self.stream(handle)?.url;
+        self.wire.transport.borrow_mut().stream_close(url);
+        Ok(())
+    }
+}
+
+impl<'a> app::Module<'a> for NetStreams<'a> {
+    type Vocab = BridgeNet;
+    type View = &'a Wire<'a>;
+
+    fn new(wire: &'a Wire<'a>) -> Self {
+        Self {
+            wire,
+            streams: Vec::new(),
+        }
+    }
+}
+
+/// Serves the network over the transport: a stream by URL, a TCP connect
+/// as a `tcp://` URL; the datagram, accept and wait requests refused.
+impl<V> Serve<BridgeNet, V> for NetStreams<'_>
+where
+    V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<NetUrlOpen>,
+{
+    fn serve<B: HostBuffers>(&mut self, ask: BridgeNetYield, mut answer: Answer<'_, V, B>) {
+        match ask {
+            BridgeNetYield::UrlOpen(params) => {
+                let handle = self.open(&params.url, params.throttled);
+                answer.buffers().remove(handle);
+                answer.reply(<V as Yields<NetUrlOpen>>::reply(Ok(handle)));
+            }
+            BridgeNetYield::Net(NetYield::Connect(NetConnectTo { endpoint, .. })) => match endpoint
+            {
+                NetEndpoint::Tcp { host, port } => {
+                    let handle = self.open(&tcp_url(&host, port), false);
+                    answer.buffers().remove(handle);
+                    answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle)));
+                }
+                _ => {
+                    let err = failed("The transport opens its streams by URL");
+                    answer.fail::<NetConnect>(err);
+                }
+            },
+            BridgeNetYield::Net(NetYield::Read(params)) => {
+                match self.read(params.handle, params.timeout.is_some()) {
+                    Ok(bytes) => fill(answer, params.handle, &bytes),
+                    Err(err) => answer.fail::<NetRead>(err),
+                }
+            }
+            BridgeNetYield::Net(NetYield::Write(params)) => {
+                let written = self.write(params.handle, &params.bytes);
+                answer.reply(<V as Yields<NetWrite>>::reply(written));
+            }
+            BridgeNetYield::Net(NetYield::TlsUpgrade(params)) => match self.upgrade(&params) {
+                Ok(()) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
+                Err(err) => answer.fail::<NetTlsUpgrade>(err),
+            },
+            BridgeNetYield::Net(NetYield::Close(handle)) => {
+                let closed = self.close(handle);
+                answer.buffers().remove(handle);
+                answer.reply(<V as Yields<NetClose>>::reply(closed));
+            }
+            BridgeNetYield::Net(NetYield::Open(_)) => answer.fail::<NetOpen>(unserved()),
+            BridgeNetYield::Net(NetYield::TlsAccept(_)) => answer.fail::<NetTlsAccept>(unserved()),
+            BridgeNetYield::Net(NetYield::Bind(_)) => answer.fail::<NetBind>(unserved()),
+            BridgeNetYield::Net(NetYield::SendTo(_)) => answer.fail::<NetSendTo>(unserved()),
+            BridgeNetYield::Net(NetYield::Wait(_)) => answer.fail::<NetWait>(unserved()),
+        }
+    }
+}
+
+/// The module `app!` reads.
+pub type Module<'a> = NetStreams<'a>;
+
+/// Its slot: the network, which [`NetUrlOpen`] joins.
+pub type Slot = slot::Net;
+
 /// Answers `handle`'s read with `bytes`, an empty chunk being the end of
 /// the stream.
-pub fn fill<V: Yields<NetRead>, B: HostBuffers>(
+fn fill<V: Yields<NetRead>, B: HostBuffers>(
     mut answer: Answer<'_, V, B>,
     handle: Handle,
     mut bytes: &[u8],
@@ -108,32 +337,50 @@ pub fn fill<V: Yields<NetRead>, B: HostBuffers>(
     }
 }
 
-/// Puts `bytes` read past a request's need back into `handle`'s buffer,
-/// for the coroutine's next read.
-pub fn put_back<B: HostBuffers>(
-    buffers: &mut B,
-    handle: Handle,
-    mut bytes: &[u8],
-) -> Result<(), ReadBufferFull> {
-    while !bytes.is_empty() {
-        let spare = buffers.spare(handle)?;
-        let n = spare.len().min(bytes.len());
-        spare[..n].copy_from_slice(&bytes[..n]);
-        bytes = &bytes[n..];
-        buffers.filled(handle, n);
+/// The origin the transport keys `url`'s connection by: its scheme, host
+/// and port, any userinfo, path or query left out; `url` itself when it
+/// does not parse.
+fn origin(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return url.into();
+    };
+
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or_default();
+
+    match parsed.port_or_known_default() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
     }
-    Ok(())
+}
+
+/// The URL the transport opens a resolver's TCP stream by, an IPv6 host
+/// between brackets.
+fn tcp_url(host: &str, port: u16) -> String {
+    match host.contains(':') && !host.starts_with('[') {
+        true => format!("tcp://[{host}]:{port}"),
+        false => format!("tcp://{host}:{port}"),
+    }
+}
+
+/// A failure of the bridge's own, as a coroutine reads it.
+fn failed(message: impl Into<String>) -> NetError {
+    NetError::failed(BridgeError::from(message.into()))
+}
+
+/// The failure of a request the transport has no way to serve.
+fn unserved() -> NetError {
+    failed("The transport serves streams by URL alone")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, pin::pin, time::Duration};
+    use std::{collections::VecDeque, time::Duration};
 
     use io_free::{
-        buffer::ReadBuffer,
-        io::Io,
-        net::{Handle, Net, NetError},
-        pump::{Pump, PumpState},
+        buffer::ReadBuffers,
+        net::{NetError, tls::NetTlsUpgradeParams},
+        run::Run,
     };
 
     use crate::{
@@ -179,27 +426,24 @@ mod tests {
         }
     }
 
-    /// Reads `handle` until `len` octets came, through a buffer of `size`.
+    /// Reads the stream on [`URL`] until `len` octets came, through a
+    /// buffer of `size`.
     fn read_all(client: &mut Client<Chunks>, size: usize, len: usize) -> Result<Vec<u8>, NetError> {
-        let io = Io::<Net>::new();
-        let read = io.read_until(Handle(0), |mut view| {
-            let data = view.data();
-            (data.len() >= len).then(|| {
-                let data = data[..len].to_vec();
-                view.consume(len);
-                data
-            })
-        });
-        let mut buffer = ReadBuffer::new(size, 1024);
-        let read = pin!(read);
-        let mut pump = Pump::<Net, _, _>::new(read, &mut buffer);
+        client.app(|app| {
+            app.buffers = ReadBuffers::new(size, 1024);
+            let handle = app.modules.net.open(URL, false);
 
-        loop {
-            match pump.resume() {
-                PumpState::Yielded { request, answer } => client.answer(URL, request, answer),
-                PumpState::Complete(output) => return output,
-            }
-        }
+            app.run(|io| {
+                io.read_until(handle, |mut view| {
+                    let data = view.data();
+                    (data.len() >= len).then(|| {
+                        let data = data[..len].to_vec();
+                        view.consume(len);
+                        data
+                    })
+                })
+            })
+        })
     }
 
     /// A read asking a deadline of its own, a zero one included, fails at
@@ -210,16 +454,11 @@ mod tests {
         host.reads.push_back(Ok(b"abc".to_vec()));
         let mut client = Client::new(host);
 
-        let io = Io::<Net>::new();
-        let read = pin!(io.read_timeout(Handle(0), Duration::ZERO, |_| ()));
-        let mut buffer = ReadBuffer::new(16, 64);
-        let mut pump = Pump::<Net, _, _>::new(read, &mut buffer);
-        let err = loop {
-            match pump.resume() {
-                PumpState::Yielded { request, answer } => client.answer(URL, request, answer),
-                PumpState::Complete(output) => break output.unwrap_err(),
-            }
-        };
+        let err = client.app(|app| {
+            let handle = app.modules.net.open(URL, false);
+            app.run(|io| io.read_timeout(handle, Duration::ZERO, |_| ()))
+                .unwrap_err()
+        });
 
         assert!(host_failure(&err).is_some(), "{err:?}");
         assert_eq!(client.host.reads.len(), 1, "the transport was not read");
@@ -230,16 +469,16 @@ mod tests {
     fn an_upgrade_asking_alpn_is_refused() {
         let mut client = Client::new(Chunks::default());
 
-        let io = Io::<Net>::new();
-        let alpn = vec![String::from("http/1.1")];
-        let upgrade = pin!(io.tls_upgrade(Handle(0), "example.org".into(), alpn));
-        let mut pump = Pump::<Net, _, _>::new(upgrade, ReadBuffer::new(16, 64));
-        let err = loop {
-            match pump.resume() {
-                PumpState::Yielded { request, answer } => client.answer(URL, request, answer),
-                PumpState::Complete(output) => break output.unwrap_err(),
-            }
-        };
+        let err = client.app(|app| {
+            let handle = app.modules.net.open(URL, false);
+            let params = NetTlsUpgradeParams {
+                handle,
+                host: "example.org".into(),
+                alpn: vec![String::from("http/1.1")],
+            };
+            app.run(|io| io.tls_upgrade(params.handle, params.host, params.alpn))
+                .unwrap_err()
+        });
 
         assert!(host_failure(&err).is_some(), "{err:?}");
         assert_eq!(client.host.upgrades, 0);

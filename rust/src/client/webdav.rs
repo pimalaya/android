@@ -114,7 +114,7 @@ impl<H: Host> Webdav<'_, H> {
         sync_token: Option<&str>,
         mut opts: WebdavSyncCollectionOptions,
     ) -> Result<Option<WebdavSyncDelta>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let mut token = sync_token.map(str::to_string);
         let mut delta = WebdavSyncDelta::default();
         let mut rounds = 0;
