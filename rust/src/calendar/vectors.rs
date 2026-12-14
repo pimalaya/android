@@ -10,9 +10,9 @@
 //! one, or from the directory `PIMALAYA_PIMDIR_VECTORS` names; without
 //! either the run says so and passes over them.
 
-use std::{fs, path::PathBuf};
+use std::{env::var_os, fs, path::PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{Value, from_str, json};
 
 use crate::calendar::{
     edit::{EventDraft, create, write},
@@ -32,7 +32,7 @@ enum Outcome {
 
 /// The directory holding writers.json.
 fn directory() -> PathBuf {
-    match std::env::var_os("PIMALAYA_PIMDIR_VECTORS") {
+    match var_os("PIMALAYA_PIMDIR_VECTORS") {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../pimdir/conventions/gtd"),
     }
@@ -110,7 +110,7 @@ fn the_app_writes_as_pimdir_writer_vectors_say() {
         );
         return;
     };
-    let vectors: Value = serde_json::from_str(&text).unwrap();
+    let vectors: Value = from_str(&text).unwrap();
     let now = vectors["now"].as_str().unwrap();
     let read = |path: &Value| fs::read_to_string(dir.join(path.as_str().unwrap())).unwrap();
 

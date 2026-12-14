@@ -175,9 +175,19 @@ fn find(parent: &mut [usize], mut index: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, to_value};
+    use serde_json::{json, to_string, to_value};
 
-    use crate::{contact::dedup::*, ffi::tests::assert_key_order};
+    use crate::contact::dedup::*;
+
+    /// Asserts the value serializes its keys in alphabetical order.
+    ///
+    /// The order a `json!` reply had: serde_json is built without
+    /// `preserve_order`.
+    fn assert_key_order(value: &impl Serialize) {
+        let typed = to_string(value).unwrap();
+        let sorted = to_string(&to_value(value).unwrap()).unwrap();
+        assert_eq!(typed, sorted);
+    }
 
     #[test]
     fn find_duplicates_groups_matches_and_skips_uid_linked() {

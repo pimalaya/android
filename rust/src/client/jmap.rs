@@ -9,22 +9,24 @@
 
 use core::{
     error::Error as StdError,
+    future::Future,
     hash::{Hash, Hasher},
 };
 
 use std::{
     collections::BTreeMap,
+    pin::pin,
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
-use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
+use io_free::io::Io;
+use io_http::{coroutine::Http, rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN};
 use io_jmap::{
     calendars::JMAP_CALENDARS_CAPABILITY,
-    coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
     rfc8620::{
-        changes::*, coroutine::JmapRedirectYield, error::JmapMethodError, session::JmapSession,
-        session_get::*,
+        blob_download::jmap_blob_download, changes::*, error::JmapMethodError,
+        session::JmapSession, session_get::jmap_session_get,
     },
     rfc8621::{JMAP_MAIL_CAPABILITY, email_submission::JMAP_SUBMISSION_CAPABILITY},
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::changes::*},
@@ -39,11 +41,15 @@ use url::Url;
 use crate::{
     client::{
         Auth, Client, Host,
-        trust::{CrossOrigin, Redirects},
+        http::{HttpKey, HttpRedirectRule, HttpWay},
+        trust::CrossOrigin,
     },
     error::{BridgeError, coroutine_error},
     mail::listing::JMAP_PAGE,
 };
+
+/// The vocabulary token of every JMAP coroutine.
+pub const IO: Io<Http> = Io::new();
 
 /// A JMAP account reached through its session resource.
 pub struct Jmap<'c, H> {
@@ -73,7 +79,7 @@ impl<H: Host> Jmap<'_, H> {
 
     /// The session resource (RFC 8620 §2), cached ([`SessionCache`]).
     pub fn session(&mut self) -> Result<JmapSession, BridgeError> {
-        let key = session_key(&self.session_url, &self.auth.authorization());
+        let key = session_key(&self.session_url, &self.auth.authorization()?);
         let cached = sessions().get(&key, Instant::now());
         match cached {
             Some(session) => Ok(session),
@@ -81,71 +87,34 @@ impl<H: Host> Jmap<'_, H> {
         }
     }
 
-    /// Fetches and caches the session resource, following redirects.
+    /// Fetches and caches the session resource, following redirects on
+    /// its origin ([`Redirects`](crate::client::trust::Redirects)).
     ///
     /// A bare origin triggers /.well-known/jmap discovery.
     fn fetch_session(&mut self) -> Result<JmapSession, BridgeError> {
-        let http_auth = self.auth.authorization();
+        let http_auth = self.auth.authorization()?;
         let session_url = self.session_url.clone();
-        let out = self.run_redirect(&session_url, CrossOrigin::Refuse, |target| {
-            Ok(JmapSessionGet::new(&http_auth, target))
-        })?;
+        let coroutine = pin!(jmap_session_get(IO, &http_auth, &session_url));
+        let session = self
+            .client
+            .http(HttpWay::request(), coroutine)?
+            .map_err(|err| coroutine_error(&err))?;
+
         let key = session_key(&session_url, &http_auth);
-        sessions().put(key, Instant::now(), out.session.clone());
-        Ok(out.session)
-    }
-
-    /// Runs a coroutine that may answer 3xx, within [`Redirects`].
-    ///
-    /// `make` builds it for each target, failing as the coroutine does.
-    pub fn run_redirect<C, T, E>(
-        &mut self,
-        start: &Url,
-        cross_origin: CrossOrigin,
-        make: impl Fn(&Url) -> Result<C, E>,
-    ) -> Result<T, BridgeError>
-    where
-        C: JmapCoroutine<Yield = JmapRedirectYield, Return = Result<T, E>>,
-        E: StdError + 'static,
-    {
-        let mut redirects = Redirects::new(start, cross_origin);
-        let mut target = start.clone();
-
-        loop {
-            let mut coroutine = make(&target).map_err(|err| coroutine_error(&err))?;
-            let mut arg: Option<Vec<u8>> = None;
-
-            loop {
-                match coroutine.resume(arg.as_deref()) {
-                    JmapCoroutineState::Complete(Ok(out)) => return Ok(out),
-                    JmapCoroutineState::Complete(Err(err)) => return Err(coroutine_error(&err)),
-                    JmapCoroutineState::Yielded(JmapRedirectYield::WantsWrite(bytes)) => {
-                        self.client
-                            .http_write(target.as_str(), &redirects.request(&bytes))?;
-                        arg = None;
-                    }
-                    JmapCoroutineState::Yielded(JmapRedirectYield::WantsRead) => {
-                        arg = Some(self.client.http_read(target.as_str())?);
-                    }
-                    JmapCoroutineState::Yielded(JmapRedirectYield::WantsRedirect {
-                        url, ..
-                    }) => {
-                        redirects.follow(&target, &url)?;
-                        target = url;
-                        break;
-                    }
-                }
-            }
-        }
+        sessions().put(key, Instant::now(), session.clone());
+        Ok(session)
     }
 
     /// Runs a JMAP method coroutine against the session's API URL.
     ///
     /// A failure drops the sessions cached for that API, so the next verb
     /// reads the session again rather than trusting a stale one.
-    pub fn run<C, T, E>(&mut self, api_url: &Url, coroutine: C) -> Result<T, BridgeError>
+    pub fn run<T, E>(
+        &mut self,
+        api_url: &Url,
+        coroutine: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, BridgeError>
     where
-        C: JmapCoroutine<Yield = JmapYield, Return = Result<T, E>>,
         E: StdError + 'static,
     {
         self.try_run(api_url, coroutine)?.map_err(|err| {
@@ -160,46 +129,49 @@ impl<H: Host> Jmap<'_, H> {
     pub fn run_changes(
         &mut self,
         api_url: &Url,
-        coroutine: JmapContactCardChanges,
+        coroutine: impl Future<Output = Result<JmapChangesOutput, JmapContactCardChangesError>>,
     ) -> Result<Option<JmapChangesOutput>, BridgeError> {
-        match self.try_run(api_url, coroutine)? {
-            Ok(out) => Ok(Some(out)),
-            Err(JmapContactCardChangesError::Changes(JmapChangesError::Method(
-                JmapMethodError::CannotCalculateChanges { .. },
-            ))) => Ok(None),
-            Err(err) => {
-                sessions().forget(api_url);
-                Err(coroutine_error(&err))
-            }
+        let changes = changes_outcome(self.try_run(api_url, coroutine)?);
+        if changes.is_err() {
+            sessions().forget(api_url);
         }
+        changes
     }
 
-    /// Runs a JMAP method coroutine, keeping its own result inside.
+    /// Runs a JMAP coroutine, keeping its own result inside.
     ///
     /// The outer error is the transport's, for the runners above to read
     /// the coroutine's as it completed.
-    pub fn try_run<C, T, E>(
+    pub fn try_run<T, E>(
         &mut self,
         api_url: &Url,
-        mut coroutine: C,
+        coroutine: impl Future<Output = Result<T, E>>,
     ) -> Result<Result<T, E>, BridgeError>
     where
-        C: JmapCoroutine<Yield = JmapYield, Return = Result<T, E>>,
+        E: StdError + 'static,
     {
-        let mut arg: Option<Vec<u8>> = None;
+        let coroutine = pin!(coroutine);
+        self.client
+            .http(HttpWay::fixed(api_url.as_str()), coroutine)
+    }
 
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                JmapCoroutineState::Complete(result) => return Ok(result),
-                JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-                    arg = Some(self.client.http_read(api_url.as_str())?);
-                }
-                JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                    self.client.http_write(api_url.as_str(), &bytes)?;
-                    arg = None;
-                }
-            }
-        }
+    /// A blob from `url`, its redirects decided by [`Redirects`]: to
+    /// another origin (a CDN) without the credential, never off https.
+    ///
+    /// io-jmap asks the bridge about each redirect, so every hop is a
+    /// request of the coroutine on its own URL's stream.
+    ///
+    /// [`Redirects`]: crate::client::trust::Redirects
+    pub fn download(&mut self, url: &Url, auth: &SecretString) -> Result<Vec<u8>, BridgeError> {
+        let way = HttpWay {
+            key: HttpKey::Request,
+            throttled: true,
+            redirect: HttpRedirectRule::Trust(CrossOrigin::Anonymous),
+        };
+        let download = pin!(jmap_blob_download(IO, auth, url, HTTP_DEFAULT_MAX_BODY_LEN));
+        self.client
+            .http(way, download)?
+            .map_err(|err| coroutine_error(&err))
     }
 }
 
@@ -271,7 +243,7 @@ pub struct JmapCalls<'j, 'c, H> {
 impl<'c, H: Host> Jmap<'c, H> {
     /// The verb's calls over the session, cached or fetched, read once.
     pub fn calls(&mut self) -> Result<JmapCalls<'_, 'c, H>, BridgeError> {
-        let auth = self.auth.authorization();
+        let auth = self.auth.authorization()?;
         let session = self.session()?;
         Ok(JmapCalls {
             jmap: self,
@@ -332,20 +304,6 @@ fn served_capabilities(session: &JmapSession) -> Vec<&'static str> {
     .collect()
 }
 
-impl Auth<'_> {
-    /// The `Authorization` header value: Bearer for a token, else Basic.
-    pub fn authorization(&self) -> SecretString {
-        let value = match *self {
-            Self::Basic { login, password } => {
-                HttpAuthBasic::new(login, password).to_authorization()
-            }
-            Self::Bearer(token) => HttpAuthBearer::new(token).to_authorization(),
-        };
-
-        SecretString::from(value)
-    }
-}
-
 /// The server's `maxObjectsInGet` (RFC 8620 §2), else [`JMAP_PAGE`].
 pub fn max_objects_in_get(session: &JmapSession) -> u64 {
     session
@@ -385,13 +343,149 @@ pub fn jmap_collection_path(session: &JmapSession, capability: &str, id: &str) -
     }
 }
 
+/// What a `ContactCard/changes` answered: its page of changes; [`None`]
+/// when the server can no longer compute changes from the state asked
+/// (`cannotCalculateChanges`), so the caller lists in full; any other
+/// failure as it crosses.
+pub fn changes_outcome(
+    out: Result<JmapChangesOutput, JmapContactCardChangesError>,
+) -> Result<Option<JmapChangesOutput>, BridgeError> {
+    match out {
+        Ok(out) => Ok(Some(out)),
+        Err(JmapContactCardChangesError::Changes(JmapChangesError::Method(
+            JmapMethodError::CannotCalculateChanges { .. },
+        ))) => Ok(None),
+        Err(err) => Err(coroutine_error(&err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use serde_json::json;
+    use serde_json::{Value, from_value, json};
 
-    use crate::client::{fake::jmap_session, jmap::*};
+    use crate::client::jmap::*;
+
+    /// A state the server can no longer compute changes from answers no
+    /// changes, so the round starts over in full; any other method error
+    /// fails with its status.
+    #[test]
+    fn a_state_the_server_cannot_compute_from_is_no_changes() {
+        let method = |error: JmapMethodError| {
+            JmapContactCardChangesError::Changes(JmapChangesError::Method(error))
+        };
+
+        let expired = method(JmapMethodError::CannotCalculateChanges { description: None });
+        assert!(changes_outcome(Err(expired)).unwrap().is_none());
+
+        let out = JmapChangesOutput {
+            new_state: "s2".into(),
+            has_more_changes: false,
+            created: vec!["k1".into()],
+            updated: Vec::new(),
+            destroyed: Vec::new(),
+        };
+        let read = changes_outcome(Ok(out)).unwrap().unwrap();
+        assert_eq!(read.created, ["k1"]);
+
+        let refused = method(JmapMethodError::Forbidden { description: None });
+        assert!(changes_outcome(Err(refused)).is_err());
+    }
+
+    /// A session whose `capabilities` and `primaryAccounts` are as given.
+    fn jmap_session(capabilities: Value, primary: Value) -> JmapSession {
+        from_value(json!({
+            "username": "jane@example.com",
+            "accounts": {},
+            "primaryAccounts": primary,
+            "capabilities": capabilities,
+            "apiUrl": "https://api.example.com/jmap/",
+            "downloadUrl": "",
+            "uploadUrl": "",
+            "eventSourceUrl": "",
+            "state": "s1",
+        }))
+        .unwrap()
+    }
+
+    /// Pages of `size` objects out of `held`, the total stated or not, the
+    /// position served as asked or stuck at `stuck`: what the listing
+    /// answers and the positions asked, in order.
+    fn pages(
+        held: u64,
+        size: u64,
+        stated: bool,
+        stuck: Option<u64>,
+    ) -> ((Vec<u64>, bool), Vec<u64>) {
+        let mut asked = Vec::new();
+        let read = paged(|position| {
+            asked.push(position);
+            let at = stuck.unwrap_or(position);
+            let objects = (at..held.min(at + size)).collect();
+            Ok((objects, stated.then_some(held), at))
+        });
+        (read.unwrap(), asked)
+    }
+
+    /// A listing larger than a page is read a page at a time, by position,
+    /// up to the stated total, and is whole.
+    #[test]
+    fn a_listing_larger_than_a_page_is_read_page_by_page() {
+        let (read, asked) = pages(5, 2, true, None);
+
+        assert_eq!(read, ((0..5).collect(), true));
+        assert_eq!(asked, [0, 2, 4]);
+    }
+
+    /// An empty page short of the stated total ends the listing
+    /// incomplete, so nothing left out reads as removed.
+    #[test]
+    fn a_listing_cut_short_of_its_total_is_never_complete() {
+        let mut asked = Vec::new();
+        let read = paged(|position| {
+            asked.push(position);
+            let objects = match position {
+                0 => vec![1, 2],
+                _ => Vec::new(),
+            };
+            Ok((objects, Some(5), position))
+        });
+
+        assert_eq!(read.unwrap(), (vec![1, 2], false));
+        assert_eq!(asked, [0, 2]);
+    }
+
+    /// With no total stated, pages are read until an empty one, which
+    /// ends the listing whole.
+    #[test]
+    fn a_server_stating_no_total_is_read_until_an_empty_page() {
+        let (read, asked) = pages(5, 2, false, None);
+
+        assert_eq!(read, ((0..5).collect(), true));
+        assert_eq!(asked, [0, 2, 4, 5]);
+    }
+
+    /// A page that does not advance the position ends the listing
+    /// incomplete rather than asking it again forever.
+    #[test]
+    fn a_server_ignoring_the_position_ends_the_listing_incomplete() {
+        let (read, asked) = pages(5, 2, true, Some(0));
+
+        assert_eq!(read, (vec![0, 1, 0, 1], false));
+        assert_eq!(asked, [0, 2]);
+    }
+
+    /// A page failing fails the listing with its error.
+    #[test]
+    fn a_page_failing_fails_the_listing() {
+        let read = paged::<u64>(|position| match position {
+            0 => Ok((vec![1, 2], Some(5), 0)),
+            _ => Err(BridgeError::from("Gone")),
+        });
+
+        assert_eq!(read.unwrap_err().message, "Gone");
+    }
 
     /// The revisions stored before the hash was pinned stay the same.
     #[test]

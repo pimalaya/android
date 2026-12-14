@@ -471,17 +471,17 @@ mod tests {
 
     #[test]
     fn a_reply_names_its_parent_and_its_thread() {
-        let mut draft = draft();
-        draft.in_reply_to = "<parent@example.com>".into();
-        draft.references = "<root@example.com> <parent@example.com>".into();
+        let mut reply = draft();
+        reply.in_reply_to = "<parent@example.com>".into();
+        reply.references = "<root@example.com> <parent@example.com>".into();
 
-        let message = text(&draft);
+        let message = text(&reply);
         assert!(message.contains("In-Reply-To: <parent@example.com>\r\n"));
         assert_eq!(
             header_of(&message, "References"),
             "<root@example.com> <parent@example.com>"
         );
-        assert!(!text(&self::draft()).contains("In-Reply-To"));
+        assert!(!text(&draft()).contains("In-Reply-To"));
     }
 
     #[test]

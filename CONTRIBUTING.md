@@ -16,7 +16,7 @@ Everything below documents only what differs from the Pimalaya standards.
 
 The development environment is managed by [Nix flakes](https://nixos.wiki/wiki/Flakes). Running `nix develop` spawns a shell with everything pinned: a stable Rust toolchain carrying the four Android ABI targets, `cargo-ndk`, the Android SDK and NDK, JDK 17, Gradle and `jdt-language-server`.
 
-If you do not want to use Nix, provide these yourself: the Android SDK (platform 35, build-tools 36.1.0) and NDK 29, JDK 17, Gradle, plus a Rust toolchain (>= `v1.88`) with the `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` and `i686-linux-android` targets and `cargo-ndk`.
+If you do not want to use Nix, provide these yourself: the Android SDK (platform 35, build-tools 36.1.0) and NDK 29, JDK 17, Gradle, plus a Rust toolchain (>= `v1.92`) with the `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` and `i686-linux-android` targets and `cargo-ndk`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ Three layers, each knowing only the one below:
 
 - `:app` (Java, framework Views): the screens and the app's policy (sync passes, steps, filters, the phone mirrors). Talks only to the five domain clients of `:client` (account, contact, calendar, mail, offline); never sees sockets or JNI.
 - `:client` (Android library, Java): the public API exposed to the app. Owns the JNI boundary, the sockets and TLS (the platform trust store, at no APK cost), and the parsing of the bridge's replies into typed records.
-- `libpimalaya.so` (Rust): the Pimalaya I/O-free libraries exposed over JNI: io-http, io-imap, io-smtp, io-jmap, io-webdav, io-gmail, io-gpeople, io-gcal, io-msgraph, io-oauth, io-pim-discovery, vcard-rs and ical-rs, and io-pimdir, the offline store and sync engine. Socket I/O is delegated back to Java on each read and write.
+- `libpimalaya.so` (Rust): the Pimalaya I/O-free libraries exposed over JNI: io-http, io-imap, io-smtp, io-jmap, io-webdav, io-gmail, io-gpeople, io-gcal, io-gtasks, io-msgraph, io-oauth, io-pim-discovery, vcard-rs and ical-rs, and io-pimdir, the offline store and sync engine. The protocol crates are io-free ones: their coroutines yield requests, and the bridge is their host, answering each read and write through Java's socket (four pumps: the net answers, the HTTP exchange through the throttling of client/throttle.rs, discovery, and the IMAP and SMTP sessions). No std client of a family crate is linked.
 
 TLS and TCP live in Java on purpose: the `.so` stays a small set of state machines that cross-compiles trivially, and certificate validation is handled by Android. The app is plain Java and XML framework Views, no Kotlin and no Jetpack beyond two AndroidX widgets (the drawer and the pull to refresh), to keep the toolchain small and the APK minimal. The store is the platform's SQLite (`android.database.sqlite`, 3.18 on Android 8.0), its statements written for the oldest one the app runs on.
 

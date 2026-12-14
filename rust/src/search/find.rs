@@ -6,6 +6,8 @@
 //! handle, and its hits described with their placements and a snippet cut
 //! from the body in Rust, never from FTS4's `snippet()`.
 
+use core::{iter::repeat_n, mem};
+
 use std::path::Path;
 
 use io_pimdir::{
@@ -209,7 +211,7 @@ fn run(
     let mut batch = Batch::default();
     batch.add("CREATE_TERM_MATCH", &[])?;
     batch.add("CLEAR_TERM_MATCH", &[])?;
-    for matches in std::mem::take(&mut compiled.matches) {
+    for matches in mem::take(&mut compiled.matches) {
         batch.add_numbered(matches.sql, matches.params, false);
     }
     let rows = batch.add_numbered(select, compiled.params.clone(), true);
@@ -482,7 +484,7 @@ fn fold_chars(text: &str) -> (String, Vec<usize>) {
     for (at, c) in text.chars().enumerate() {
         let mut buf = [0; 4];
         let one = fold::text(c.encode_utf8(&mut buf));
-        origin.extend(std::iter::repeat_n(at, one.len()));
+        origin.extend(repeat_n(at, one.len()));
         folded.push_str(&one);
     }
     (folded, origin)

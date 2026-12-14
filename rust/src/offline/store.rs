@@ -339,18 +339,78 @@ pub fn submit_payload(source: &str, from: &str, message: &[u8]) -> Result<String
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
-    use crate::offline::store::{MetaFacts, StoreFacts, action, check, ordered, submit_payload};
+    use io_pimdir::{client::PimdirStore, hash};
+    use rusqlite::Connection;
+    use serde_json::{Value, from_str, json};
+    use tempfile::tempdir;
+
+    use crate::offline::store::{
+        DERIVATION, MetaFacts, StoreFacts, action, check, ordered, submit_payload,
+    };
+
+    /// The pimdir spec io-pimdir vendors (spec/), so its vectors run against
+    /// the bridge: `PIMALAYA_IO_PIMDIR_SPEC`, else the source cargo fetched
+    /// of the io-pimdir rust/Cargo.lock locks, a git checkout or a registry
+    /// package.
+    fn io_pimdir_spec_dir() -> PathBuf {
+        if let Ok(dir) = env::var("PIMALAYA_IO_PIMDIR_SPEC") {
+            return PathBuf::from(dir);
+        }
+
+        let lock = include_str!("../../Cargo.lock");
+        let package = lock
+            .split("[[package]]")
+            .find(|package| package.contains("\nname = \"io-pimdir\"\n"))
+            .expect("io-pimdir in Cargo.lock");
+        let field = |name: &str| {
+            package
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(|value| value.trim_matches('"'))
+                .unwrap_or_default()
+        };
+        let version = field("version = ");
+        let source = field("source = ");
+
+        let home = env::var("CARGO_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env::var("HOME").unwrap()).join(".cargo"));
+        let (root, name) = match source.split_once('#') {
+            Some((_, commit)) => (home.join("git/checkouts"), commit[..7].to_string()),
+            None => (home.join("registry/src"), format!("io-pimdir-{version}")),
+        };
+        let found = fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join(&name).join("spec"))
+            .find(|spec| spec.join("vectors").is_dir());
+
+        found.unwrap_or_else(|| {
+            panic!(
+                "no io-pimdir {version} spec with its vectors under {}: the \
+                 published crate leaves them out, point \
+                 PIMALAYA_IO_PIMDIR_SPEC at a checkout's spec/ (the devshell \
+                 sets it from flake.nix's ioPimdirVersion)",
+                root.display()
+            )
+        })
+    }
+
+    /// A file of the pimdir spec io-pimdir vendors ([`io_pimdir_spec_dir`]).
+    fn io_pimdir_spec(file: &str) -> PathBuf {
+        io_pimdir_spec_dir().join(file)
+    }
 
     /// io-pimdir's payload vectors (spec/vectors/payloads.json): every valid
     /// payload reads, every malformed one is refused, every unknown one is
     /// skipped.
     #[test]
     fn the_payload_vectors_read_as_io_pimdir_reads_them() {
-        let path = crate::offline::tests::io_pimdir_spec("vectors/payloads.json");
-        let vectors: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let path = io_pimdir_spec("vectors/payloads.json");
+        let vectors: Value = from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(vectors["v"], 2, "payloads.json at another version");
         let cases = vectors["cases"].as_array().unwrap();
         assert!(cases.len() >= 30, "{}", path.display());
@@ -457,10 +517,10 @@ mod tests {
             Hi\r\n";
 
         let payload = submit_payload("server", "jane@example.com", message).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let json: Value = from_str(&payload).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({
+            json!({
                 "v": 1,
                 "source": "server",
                 "from": "jane@example.com",
@@ -473,7 +533,7 @@ mod tests {
                 "subject": "R\u{e9}union",
             })
         );
-        let hash = io_pimdir::hash::hash(message);
+        let hash = hash::hash(message);
         assert!(action("submit", &payload, Some(hash.as_str())).is_ok());
 
         let untitled = b"From: jane@example.com\r\nTo: bob@example.org\r\n\r\nHi\r\n";
@@ -511,9 +571,9 @@ mod tests {
     /// crate's own, so the store it writes is the witness.
     #[test]
     fn the_derivation_is_io_pimdirs() {
-        let dir = tempfile::tempdir().unwrap();
-        drop(io_pimdir::client::PimdirStore::open(dir.path()).unwrap());
-        let db = rusqlite::Connection::open(dir.path().join("pimdir.db")).unwrap();
+        let dir = tempdir().unwrap();
+        drop(PimdirStore::open(dir.path()).unwrap());
+        let db = Connection::open(dir.path().join("pimdir.db")).unwrap();
         let derivation: i64 = db
             .query_row(
                 "SELECT derivation FROM store_meta WHERE id = 1",
@@ -521,7 +581,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(derivation, crate::offline::store::DERIVATION);
+        assert_eq!(derivation, DERIVATION);
     }
 
     #[test]
@@ -628,9 +688,8 @@ mod tests {
     /// spec/vectors/versions.json pins it for every pair.
     #[test]
     fn the_version_vectors_order_as_the_refusal_says() {
-        let path = crate::offline::tests::io_pimdir_spec("vectors/versions.json");
-        let vectors: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let path = io_pimdir_spec("vectors/versions.json");
+        let vectors: Value = from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(vectors["v"], 1, "versions.json at another version");
         let cases = vectors["cases"].as_array().unwrap();
         assert!(cases.len() >= 24, "{}", path.display());

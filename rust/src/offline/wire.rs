@@ -3,6 +3,8 @@
 //! The serde mirrors of io-pimdir's engine types on the JSON wire between
 //! [`Driver`](crate::offline::Driver) and the Java `OfflineDriver`.
 
+use core::str::from_utf8;
+
 use std::collections::BTreeMap;
 
 use io_pimdir::{
@@ -24,6 +26,7 @@ use io_pimdir::{
     sync::{PimdirSyncEvent, PimdirSyncReport},
     upgrade::PimdirUpgradeReport,
 };
+use log::warn;
 use serde::{Deserialize, Serialize, Serializer, ser::Error as _};
 use serde_json::to_value;
 
@@ -588,7 +591,7 @@ impl From<&PimdirWriteOp> for WriteOpJson {
                         persisted: true,
                     };
                 };
-                let (body, body_base64) = match core::str::from_utf8(bytes) {
+                let (body, body_base64) = match from_utf8(bytes) {
                     Ok(text) => (Some(text.to_owned()), None),
                     Err(_) => (None, Some(base64(bytes))),
                 };
@@ -1249,7 +1252,7 @@ impl From<RemoteItemJson> for PimdirRemoteItem {
         let bytes = match (wire.body, wire.body_base64) {
             (Some(body), _) => Some(body.into_bytes()),
             (None, Some(encoded)) => unbase64(&encoded)
-                .inspect_err(|err| log::warn!("unreadable body of {}: {err}", wire.handle))
+                .inspect_err(|err| warn!("unreadable body of {}: {err}", wire.handle))
                 .ok(),
             (None, None) => None,
         };
@@ -1625,15 +1628,15 @@ impl From<String> for MutateFailureJson {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use io_pimdir::{
         change::PimdirWriteOp,
         collection::{PimdirCheckpoint, PimdirCollectionId, PimdirCursor, PimdirScope},
         mutate::PimdirMutation,
         placement::PimdirHandle,
-        remote::PimdirEnumerated,
+        remote::{PimdirEnumerated, PimdirFetchedBody},
     };
-    use serde_json::from_str;
+    use serde_json::{from_str, to_value};
 
     use crate::offline::wire::{
         FlagColumnsJson, MutationJson, RoundJson, SnapshotJson, WriteOpJson, flag_columns,
@@ -1668,13 +1671,6 @@ pub mod tests {
         );
         assert!(flag_columns(vec!["two words".into()]).is_err());
         assert!(flag_columns(vec![String::new()]).is_err());
-    }
-
-    /// A connector's JSON page as the engine reads it.
-    pub fn enumerated(reply: &str) -> PimdirEnumerated {
-        serde_json::from_str::<SnapshotJson>(reply)
-            .expect("a page the engine reads")
-            .into()
     }
 
     fn mutation(json: &str) -> PimdirMutation {
@@ -1768,9 +1764,7 @@ pub mod tests {
         ) else {
             panic!("a page");
         };
-        let Some(io_pimdir::remote::PimdirFetchedBody::Inline { hash, bytes }) =
-            &snapshot.items[0].meta.body
-        else {
+        let Some(PimdirFetchedBody::Inline { hash, bytes }) = &snapshot.items[0].meta.body else {
             panic!("no body: {:?}", snapshot.items[0].meta.body);
         };
         assert_eq!(hash.0, "h");
@@ -1785,7 +1779,7 @@ pub mod tests {
             scope: PimdirScope::since("2026-04-01T00:00:00Z"),
             band: true,
         });
-        let op = serde_json::to_value(op).unwrap();
+        let op = to_value(op).unwrap();
         assert_eq!(op["op"], "openRound");
         assert_eq!(op["band"], true);
 

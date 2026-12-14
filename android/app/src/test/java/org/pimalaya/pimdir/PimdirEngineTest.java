@@ -6,14 +6,25 @@ import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
 
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.pimalaya.account.PimDomain;
+import org.pimalaya.calendar.CalendarEngine;
+import org.pimalaya.calendar.EventStore;
+import org.pimalaya.calendar.RemoteAccount;
+import org.pimalaya.client.Account;
+import org.pimalaya.client.AccountClient;
+import org.pimalaya.client.Calendar;
+import org.pimalaya.client.CalendarClient;
 import org.pimalaya.client.Clients;
+import org.pimalaya.client.ContactClient;
+import org.pimalaya.client.Event;
+import org.pimalaya.client.EventDelta;
+import org.pimalaya.client.EventRef;
+import org.pimalaya.client.MailClient;
+import org.pimalaya.client.OfflineClient;
+import org.pimalaya.client.Transport;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 
@@ -21,9 +32,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * The half of a driver every domain shares, over a fixture remote.
+ * The half of a driver every domain shares, run by the calendar's real
+ * engine over a fake bridge client.
  *
  * <p>It pins the pass, not the protocol: a sync finding the remote content
  * changed drops the body and leaves the placement below full; the hydrate must
@@ -31,88 +44,56 @@ import java.util.Map;
  */
 @RunWith(RobolectricTestRunner.class)
 public class PimdirEngineTest {
-    private static final String COLLECTION = "acct/Work";
+    private static final String EMAIL = "jane@example.com";
+    private static final String URL = "msgraph://example/work";
 
-    private static final String BODY = "BEGIN:VCALENDAR\r\nUID:ev-1\r\nEND:VCALENDAR\r\n";
-    private static final String EDITED = BODY.replace("ev-1", "ev-1-moved");
+    private static final String BODY = ical("ev-1", "Standup");
+    private static final String EDITED = ical("ev-1", "Moved");
 
     private PimdirDb pimdir;
-    private PimdirItems items;
-    private Remote engine;
+    private EventStore events;
+    private Remote remote;
+    private CalendarEngine engine;
+    private String collection;
 
-    /** A driver whose remote is a map of handle to (revision, body). */
-    private static final class Remote extends PimdirEngine {
+    private static String ical(String uid, String summary) {
+        return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:" + uid + "\r\n"
+                + "DTSTART:20261008T090000Z\r\nSUMMARY:" + summary + "\r\nEND:VEVENT\r\n"
+                + "END:VCALENDAR\r\n";
+    }
+
+    /**
+     * A calendar whose remote is a map of event id to (revision, body), each
+     * listing whole.
+     */
+    private static final class Remote extends CalendarClient {
         final Map<String, String[]> members = new LinkedHashMap<>();
 
-        /** Every handle the merge asked to read, in order, across rounds. */
+        /** Every event the pass asked to read, in order, across rounds. */
         final List<String> fetched = new ArrayList<>();
 
-        Remote(PimdirDb pimdir, Clients clients) {
-            super(pimdir, clients);
-        }
-
-        void sync(String collection) {
-            clients.offline().sync(this, collection, false);
-            hydrate(collection);
-        }
-
         @Override
-        protected PimDomain domain() {
-            return PimDomain.CALENDAR;
-        }
-
-        @Override
-        protected JSONObject enumerate(JSONObject yielded) throws JSONException {
-            JSONArray listed = new JSONArray();
+        public EventDelta syncEvents(
+                Transport transport, Account account, String calendarUrl, String cursor) {
+            List<EventRef> changed = new ArrayList<>();
             for (Map.Entry<String, String[]> member : members.entrySet()) {
-                listed.put(
-                        new JSONObject()
-                                .put("handle", member.getKey())
-                                .put("revision", member.getValue()[0]));
+                changed.add(new EventRef(member.getKey(), member.getValue()[0]));
             }
-
-            JSONObject reply = new JSONObject();
-            reply.put("items", listed);
-            reply.put("vanished", new JSONArray());
-            reply.put("complete", true);
-            return reply;
+            return new EventDelta(changed, List.of(), List.of(), null, true);
         }
 
         @Override
-        protected JSONObject fetch(JSONObject yielded) throws JSONException {
-            JSONArray read = new JSONArray();
-            for (String handle : stringsOf(yielded.getJSONArray("handles"))) {
-                fetched.add(handle);
-                String[] member = members.get(handle);
-                if (member == null) {
-                    continue;
+        public List<Event> multigetEvents(
+                Transport transport, Account account, String calendarUrl, List<String> ids) {
+            List<Event> read = new ArrayList<>();
+            for (String id : ids) {
+                fetched.add(id);
+                String[] member = members.get(id);
+                if (member != null) {
+                    read.add(new Event(id, member[0], member[1]));
                 }
-                read.put(
-                        new JSONObject()
-                                .put("handle", handle)
-                                .put("linkId", handle)
-                                .put("hash", PimdirHash.of(member[1]))
-                                .put("body", member[1])
-                                .put("sortKey", "")
-                                .put("revision", member[0]));
             }
-
-            JSONObject reply = new JSONObject();
-            reply.put("items", read);
-            return reply;
-        }
-
-        @Override
-        protected JSONObject push(JSONObject yielded) throws JSONException {
-            JSONArray results = new JSONArray();
-            JSONArray changes = yielded.getJSONArray("changes");
-            for (int index = 0; index < changes.length(); index++) {
-                results.put(result(changes.getJSONObject(index).getString("handle"), true, null, null));
-            }
-
-            JSONObject reply = new JSONObject();
-            reply.put("results", results);
-            return reply;
+            return read;
         }
     }
 
@@ -120,30 +101,32 @@ public class PimdirEngineTest {
     public void setUp() {
         Context context = RuntimeEnvironment.getApplication();
         pimdir = new PimdirDb(context);
-        items = new PimdirItems(pimdir);
-        pimdir.getWritableDatabase()
-                .execSQL(
-                        "INSERT INTO collections(id, account, kind, name)"
-                                + " VALUES('acct/Work', 'acct', 'text/calendar', 'Work')");
+        events = new EventStore(context, pimdir);
+        events.replaceCalendars(
+                EMAIL, List.of(new Calendar("work", "work", URL, null, null, "", true)));
+        collection = events.loadCalendars().get(0).id;
 
-        engine = new Remote(pimdir, Clients.real());
-        engine.members.put("ev-1.ics", new String[] {"etag-1", BODY});
-        engine.sync(COLLECTION);
+        remote = new Remote();
+        engine =
+                new CalendarEngine(
+                        pimdir,
+                        new Clients(
+                                new AccountClient(), new ContactClient(), remote, new MailClient(),
+                                new OfflineClient()),
+                        new RemoteAccount(
+                                new Transport(),
+                                new Account("msgraph://example", EMAIL, "token"),
+                                new PimdirAccount(context).idOf(EMAIL)));
+        remote.members.put("ev-1", new String[] {"etag-1", BODY});
+        engine.sync(collection);
     }
 
-    /** The bodies the store holds, by handle. */
+    /** The bodies the store holds, by event id. */
     private Map<String, String> stored() {
         Map<String, String> bodies = new LinkedHashMap<>();
-        try (android.database.Cursor cursor =
-                items.readable()
-                        .rawQuery(
-                                "SELECT link_id, (SELECT o.hash FROM objects o WHERE o.id = items.object)"
-                                        + " FROM items"
-                                        + " WHERE collection = ? AND deleted = 0"
-                                        + " AND retained_at IS NULL AND object IS NOT NULL",
-                                new String[] {COLLECTION})) {
-            while (cursor.moveToNext()) {
-                bodies.put(cursor.getString(0), items.body(cursor.getString(1)));
+        for (EventStore.StoredEvent event : events.loadEvents()) {
+            if (event.collectionId.equals(collection)) {
+                bodies.put(event.id, event.ical());
             }
         }
         return bodies;
@@ -151,82 +134,86 @@ public class PimdirEngineTest {
 
     @Test
     public void aFirstPassReadsWhatItEnumerated() {
-        assertEquals(Map.of("ev-1.ics", BODY), stored());
+        assertEquals(Map.of("ev-1", BODY), stored());
     }
 
     @Test
     public void aMemberTheRemoteChangedIsReadAgainRatherThanLost() {
-        engine.fetched.clear();
-        engine.members.put("ev-1.ics", new String[] {"etag-2", EDITED});
-        engine.sync(COLLECTION);
+        remote.fetched.clear();
+        remote.members.put("ev-1", new String[] {"etag-2", EDITED});
+        engine.sync(collection);
 
         // NOTE: the merge drops the body when the revision moves, on purpose;
         // the hydrate beside it is the only thing that puts one back.
-        assertEquals(Map.of("ev-1.ics", EDITED), stored());
-        assertEquals(List.of("ev-1.ics"), engine.fetched);
+        assertEquals(Map.of("ev-1", EDITED), stored());
+        assertEquals(List.of("ev-1"), remote.fetched);
     }
 
     @Test
     public void aQuietPassReadsNothing() {
-        engine.fetched.clear();
-        engine.sync(COLLECTION);
+        remote.fetched.clear();
+        engine.sync(collection);
 
         // NOTE: nothing moved, so nothing is read: the whole point of asking
         // what changed rather than asking for everything.
-        assertTrue(engine.fetched.isEmpty());
-        assertEquals(Map.of("ev-1.ics", BODY), stored());
+        assertTrue(remote.fetched.isEmpty());
+        assertEquals(Map.of("ev-1", BODY), stored());
     }
 
     @Test
     public void aMemberTheRemoteNoLongerHoldsLeaves() {
         // NOTE: another member listed: a listing naming none parks the round
         // rather than finding every member absent (pimdir SYNC §5, §8).
-        engine.members.clear();
-        engine.members.put("ev-2.ics", new String[] {"etag-1", BODY.replace("ev-1", "ev-2")});
-        engine.sync(COLLECTION);
+        remote.members.clear();
+        remote.members.put("ev-2", new String[] {"etag-1", ical("ev-2", "Standup")});
+        engine.sync(collection);
 
-        assertEquals(java.util.Set.of("ev-2.ics"), stored().keySet());
+        assertEquals(Set.of("ev-2"), stored().keySet());
     }
 
     @Test
     public void anEmptiedCollectionParksRatherThanDroppingEverything() {
-        engine.members.clear();
-        engine.sync(COLLECTION);
+        remote.members.clear();
+        engine.sync(collection);
 
-        assertEquals(Map.of("ev-1.ics", BODY), stored());
+        assertEquals(Map.of("ev-1", BODY), stored());
         // NOTE: kept for the user to settle (pimdir SYNC §5), whose
         // acceptance the next run closes the round with.
         assertEquals(
-                List.of(new ParkedRounds.Parked(COLLECTION, 1, 1)), pimdir.parked().unoffered());
-        engine.sync(COLLECTION);
-        assertEquals("parked again", Map.of("ev-1.ics", BODY), stored());
+                List.of(new ParkedRounds.Parked(collection, 1, 1)), pimdir.parked().unoffered());
+        engine.sync(collection);
+        assertEquals("parked again", Map.of("ev-1", BODY), stored());
 
-        pimdir.parked().accept(List.of(COLLECTION));
-        engine.sync(COLLECTION);
+        pimdir.parked().accept(List.of(collection));
+        engine.sync(collection);
         assertEquals("accepted, the absence retires it", Map.of(), stored());
-        assertFalse(pimdir.parked().accepts(COLLECTION));
+        assertFalse(pimdir.parked().accepts(collection));
     }
 
     @Test
     public void aDownloadCountsWhatHasBeenRead() {
         for (int index = 0; index < 130; index++) {
-            String handle = "new-" + index + ".ics";
-            engine.members.put(handle, new String[] {"etag-1", BODY.replace("ev-1", handle)});
+            String id = "new-" + index;
+            remote.members.put(id, new String[] {"etag-1", ical(id, "Event " + id)});
         }
         List<String> told = new ArrayList<>();
         engine.progress =
                 new PimdirEngine.Progress() {
                     @Override
                     public void step(PimDomain domain, int stage, int count) {
-                        told.add("step " + stage + " " + count);
+                        if (stage == PimdirEngine.Progress.STAGE_DOWNLOAD) {
+                            told.add("step " + stage + " " + count);
+                        }
                     }
 
                     @Override
                     public void advance(PimDomain domain, int stage, int done, int total) {
-                        told.add(stage + ": " + done + " of " + total);
+                        if (stage == PimdirEngine.Progress.STAGE_DOWNLOAD) {
+                            told.add(stage + ": " + done + " of " + total);
+                        }
                     }
                 };
-        engine.sync(COLLECTION);
+        engine.sync(collection);
 
         // NOTE: the naming read goes 64 bodies at a time, and the bar
         // follows the reads that landed, never ahead of them.

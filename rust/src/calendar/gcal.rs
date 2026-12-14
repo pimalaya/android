@@ -23,48 +23,55 @@
 //! attendees ([`organized`]), `none` otherwise. A create announced so is
 //! an insert, an import inviting nobody.
 
-use std::collections::BTreeMap;
+use core::future::Future;
+use std::{collections::BTreeMap, pin::pin};
 
-use io_gcal::{
-    coroutine::*,
-    v3::{
-        rest::{
-            acl::GcalAccessRole,
-            calendar_list::{
-                GcalCalendarListEntry,
-                get::GcalCalendarListEntryGet,
-                list::{GcalCalendarListList, GcalCalendarListListParams},
-            },
-            events::{
-                GcalEvent, GcalEventStatus, GcalEvents, GcalSendUpdates,
-                delete::GcalEventDelete,
-                get::GcalEventGet,
-                import::{GcalEventImport, GcalEventImportParams},
-                insert::{GcalEventInsert, GcalEventInsertParams},
-                instances::{GcalEventInstances, GcalEventInstancesParams},
-                list::{GcalEventsList, GcalEventsListParams},
-                update::{GcalEventUpdate, GcalEventUpdateParams},
-            },
-        },
-        send::{GCAL_API_BASE, GcalSendError, GcalSendOutput},
-    },
+use io_free::{
+    driver::{CoroutineState, Driver},
+    io::Io,
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_gcal::v3::{
+    rest::{
+        acl::GcalAccessRole,
+        calendar_list::{
+            GcalCalendarListEntry,
+            get::gcal_calendar_list_entry_get,
+            list::{GcalCalendarListEntryListParams, gcal_calendar_list_entry_list},
+        },
+        events::{
+            GcalEvent, GcalEventStatus, GcalEvents, GcalSendUpdates,
+            delete::gcal_event_delete,
+            get::gcal_event_get,
+            import::{GcalEventImportParams, gcal_event_import},
+            insert::{GcalEventInsertParams, gcal_event_insert},
+            instances::{GcalEventInstanceListParams, gcal_event_instance_list},
+            list::{GcalEventListParams, gcal_event_list},
+            update::{GcalEventUpdateParams, gcal_event_update},
+        },
+    },
+    send::{GCAL_API_BASE, GcalSendError},
+};
+use io_http::coroutine::Http;
+use log::{debug, info};
 use sha2::{Digest, Sha256};
 
 use crate::{
     calendar::{
         Calendar, Event, EventDelta, EventRef, EventUpdate,
+        gcal::write::{GcalAsk, GcalCall, GcalReply, gcal_entry_update, gcal_series_create},
         occurrence::{
-            OccurrenceChange, OccurrenceWrite, no_instance, occurrence_changes, occurrence_window,
-            occurrences, refuse_ranges, set_apart, unattended,
+            OccurrenceChange, OccurrenceWrite, no_instance, occurrences, refuse_ranges, set_apart,
+            unattended,
         },
         read::organized,
     },
-    client::{Client, Host},
-    error::{BridgeError, REFUSED, coroutine_error, parts_failure},
+    client::{Auth, Client, Host, http::HttpWay},
+    error::{BridgeError, REFUSED, coroutine_error},
     offline::default_role,
 };
+
+/// The vocabulary token of every Calendar coroutine.
+const IO: Io<Http> = Io::new();
 
 /// The page size asked for when listing events, the API's ceiling.
 const PAGE_SIZE: u32 = 2500;
@@ -79,9 +86,8 @@ impl<H: Host> Gcal<'_, H> {
     /// The primary calendar's id, the address of the account it belongs to,
     /// read off the calendar list, which older grants' list scope covers too.
     pub fn primary_id(&mut self) -> Result<Option<String>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalCalendarListEntryGet::new(&auth, "primary").map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_calendar_list_entry_get(IO, &auth, "primary");
 
         Ok(self.run(coroutine)?.id)
     }
@@ -89,17 +95,16 @@ impl<H: Host> Gcal<'_, H> {
     /// Lists the user's calendars. Collection URLs are left empty: the
     /// caller composes them, only it knowing the account they belong to.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::bearer(self.token);
         let mut calendars = Vec::new();
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalCalendarListListParams {
+            let params = GcalCalendarListEntryListParams {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let coroutine =
-                GcalCalendarListList::new(&auth, &params).map_err(|err| err.to_string())?;
+            let coroutine = gcal_calendar_list_entry_list(IO, &auth, &params);
             let page = self.run(coroutine)?;
 
             calendars.extend(page.items.into_iter().filter_map(gcal_calendar));
@@ -132,45 +137,17 @@ impl<H: Host> Gcal<'_, H> {
             return Ok(Some(delta(bodies, Vec::new(), token, true)));
         };
 
-        let (changes, token) = match self.listing(calendar, None, Some(token))? {
-            Ok(changes) => changes,
-            Err(err) if err.is_sync_token_expired() => {
-                log::info!("calendar sync token expired, listing in full");
-                return Ok(None);
-            }
-            Err(err) => return Err(coroutine_error(&err)),
+        let Some((changes, token)) = token_listing(self.listing(calendar, None, Some(token))?)?
+        else {
+            return Ok(None);
         };
-
-        let mut bodies = Vec::new();
-        let mut vanished = Vec::new();
-        // NOTE: the series to read again, by master id, with the iCalUID
-        // the changes named them by.
-        let mut series: BTreeMap<String, Option<String>> = BTreeMap::new();
-
-        for event in changes {
-            if let Some(master) = event.recurring_event_id.clone() {
-                let uid = series.entry(master).or_default();
-                if uid.is_none() {
-                    *uid = event.ical_uid;
-                }
-                continue;
-            }
-            let Some(id) = event.id.clone().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            if event.status == Some(GcalEventStatus::Cancelled) {
-                vanished.push(id);
-            } else if !event.recurrence.is_empty() {
-                series.insert(id, event.ical_uid);
-            } else {
-                bodies.push(entry(event, &[]));
-            }
-        }
+        let ChangesPlan {
+            mut bodies,
+            mut vanished,
+            series,
+        } = changes_plan(changes);
 
         for (id, uid) in series {
-            if vanished.contains(&id) {
-                continue;
-            }
             match self.series_by_uid(calendar, &id, uid.as_deref())? {
                 Some((master, instances)) => bodies.push(entry(master, &instances)),
                 None => vanished.push(id),
@@ -247,10 +224,10 @@ impl<H: Host> Gcal<'_, H> {
 
     /// Runs one Google Calendar coroutine to completion over the
     /// transport.
-    fn run<C, T>(&mut self, coroutine: C) -> Result<T, BridgeError>
-    where
-        C: GcalCoroutine<Yield = GcalYield, Return = Result<GcalSendOutput<T>, GcalSendError>>,
-    {
+    fn run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, GcalSendError>>,
+    ) -> Result<T, BridgeError> {
         self.try_run(coroutine)?
             .map_err(|err| coroutine_error(&err))
     }
@@ -258,24 +235,62 @@ impl<H: Host> Gcal<'_, H> {
     /// [`Self::run`] keeping Calendar's own error, so a caller can
     /// tell an expired sync token apart; the outer error is the
     /// transport's.
-    fn try_run<C, T>(&mut self, mut coroutine: C) -> Result<Result<T, GcalSendError>, BridgeError>
-    where
-        C: GcalCoroutine<Yield = GcalYield, Return = Result<GcalSendOutput<T>, GcalSendError>>,
-    {
-        let mut arg: Option<Vec<u8>> = None;
+    fn try_run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, GcalSendError>>,
+    ) -> Result<Result<T, GcalSendError>, BridgeError> {
+        let coroutine = pin!(coroutine);
+        self.client.http(HttpWay::fixed(GCAL_API_BASE), coroutine)
+    }
 
+    /// Drives an entry write of `calendar` ([`GcalCall`]) to completion,
+    /// each call it asks one request.
+    fn drive<T>(
+        &mut self,
+        calendar: &str,
+        coroutine: impl Future<Output = Result<T, BridgeError>>,
+    ) -> Result<T, BridgeError> {
+        let coroutine = pin!(coroutine);
+        let mut driver = Driver::<GcalCall, _>::new(coroutine);
+        let mut reply = None;
         loop {
-            match coroutine.resume(arg.as_deref()) {
-                GcalCoroutineState::Complete(Ok(output)) => return Ok(Ok(output.response)),
-                GcalCoroutineState::Complete(Err(err)) => return Ok(Err(err)),
-                GcalCoroutineState::Yielded(GcalYield::WantsRead) => {
-                    arg = Some(self.client.http_read(GCAL_API_BASE)?);
-                }
-                GcalCoroutineState::Yielded(GcalYield::WantsWrite(bytes)) => {
-                    self.client.http_write(GCAL_API_BASE, &bytes)?;
-                    arg = None;
+            match driver.resume(reply.take()) {
+                CoroutineState::Complete(written) => return written,
+                CoroutineState::Yielded(ask) => reply = Some(self.answer(calendar, ask)),
+                CoroutineState::Peeking(_) | CoroutineState::PeekingOr(..) => {
+                    return Err("Google entry write peeked at no stream".into());
                 }
             }
+        }
+    }
+
+    /// Runs one call an entry write of `calendar` asks ([`GcalAsk`]).
+    fn answer(&mut self, calendar: &str, ask: GcalAsk) -> GcalReply {
+        match ask {
+            GcalAsk::Insert {
+                event,
+                send_updates,
+            } => GcalReply::Event(self.insert(calendar, &event, send_updates)),
+            GcalAsk::Held(event) => GcalReply::Held(self.held(calendar, &event)),
+            GcalAsk::Import(event) => GcalReply::Event(self.import(calendar, &event)),
+            GcalAsk::Series(id) => GcalReply::Series(self.series(calendar, &id)),
+            GcalAsk::Event(id) => GcalReply::Event(self.event(calendar, &id)),
+            GcalAsk::Instances { id, start, end } => {
+                GcalReply::Instances(self.instances(calendar, &id, &start, &end))
+            }
+            GcalAsk::Update {
+                id,
+                event,
+                etag,
+                send_updates,
+            } => {
+                GcalReply::Event(self.update(calendar, &id, &event, etag.as_deref(), send_updates))
+            }
+            GcalAsk::Delete {
+                id,
+                etag,
+                send_updates,
+            } => GcalReply::Deleted(self.delete(calendar, &id, etag.as_deref(), send_updates)),
         }
     }
 }
@@ -288,19 +303,17 @@ impl<H: Host> Gcal<'_, H> {
     fn events(
         &mut self,
         calendar: &str,
-        params: &GcalEventsListParams,
+        params: &GcalEventListParams,
     ) -> Result<Result<GcalEvents, GcalSendError>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventsList::new(&auth, calendar, params).map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_event_list(IO, &auth, calendar, params);
         self.try_run(coroutine)
     }
 
     /// Reads one event.
     fn event(&mut self, calendar: &str, id: &str) -> Result<GcalEvent, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventGet::new(&auth, calendar, id, None, None).map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_event_get(IO, &auth, calendar, id, None, None);
         self.run(coroutine)
     }
 }
@@ -311,9 +324,8 @@ impl<H: Host> Gcal<'_, H> {
     /// Imports one event, which notifies nobody.
     fn import(&mut self, calendar: &str, event: &GcalEvent) -> Result<GcalEvent, BridgeError> {
         let params = GcalEventImportParams::default();
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventImport::new(&auth, calendar, event, &params).map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_event_import(IO, &auth, calendar, event, &params);
         self.run(coroutine)
     }
 
@@ -328,9 +340,8 @@ impl<H: Host> Gcal<'_, H> {
             send_updates: Some(send_updates),
             ..Default::default()
         };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventInsert::new(&auth, calendar, event, &params).map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_event_insert(IO, &auth, calendar, event, &params);
         self.run(coroutine)
     }
 
@@ -343,15 +354,14 @@ impl<H: Host> Gcal<'_, H> {
         start: &str,
         end: &str,
     ) -> Result<Vec<GcalEvent>, BridgeError> {
-        let params = GcalEventInstancesParams {
+        let params = GcalEventInstanceListParams {
             time_min: Some(start),
             time_max: Some(end),
             max_results: Some(PAGE_SIZE),
             ..Default::default()
         };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GcalEventInstances::new(&auth, calendar, id, &params).map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_event_instance_list(IO, &auth, calendar, id, &params);
         Ok(self.run(coroutine)?.items)
     }
 
@@ -368,9 +378,8 @@ impl<H: Host> Gcal<'_, H> {
             send_updates: Some(send_updates),
             ..Default::default()
         };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = GcalEventUpdate::new(&auth, calendar, id, event, &params, if_match)
-            .map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_event_update(IO, &auth, calendar, id, event, &params, if_match);
         self.run(coroutine)
     }
 
@@ -382,9 +391,8 @@ impl<H: Host> Gcal<'_, H> {
         if_match: Option<&str>,
         send_updates: GcalSendUpdates,
     ) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = GcalEventDelete::new(&auth, calendar, id, Some(send_updates), if_match)
-            .map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gcal_event_delete(IO, &auth, calendar, id, Some(send_updates), if_match);
         self.run(coroutine)?;
         Ok(())
     }
@@ -408,86 +416,141 @@ impl<H: Host> Gcal<'_, H> {
         ical: &str,
         addresses: &[String],
     ) -> Result<EventRef, BridgeError> {
-        refuse_ranges(ical, "Google Calendar")?;
-        let (overridden, _) = set_apart(ical)?;
-        let organizes = organized(ical, addresses);
-        let quiet = match overridden && organizes {
-            true => unattended(ical)?,
-            false => None,
-        };
-        let master = quiet.as_deref().unwrap_or(ical);
-
-        let event = GcalEvent::from_ical(master.as_bytes()).map_err(|err| err.to_string())?;
-        let created = match organizes {
-            true => {
-                let send_updates = match quiet {
-                    Some(_) => GcalSendUpdates::None,
-                    None => GcalSendUpdates::All,
-                };
-                match self.insert(calendar, &event, send_updates) {
-                    Err(err) if err.status == Some(409) => {
-                        self.held(calendar, &event).ok_or(err)?
-                    }
-                    inserted => inserted?,
-                }
-            }
-            false => self.import(calendar, &event)?,
-        };
-        let id = created.id.clone().unwrap_or_default();
-        if !overridden {
-            return Ok(EventRef {
-                etag: revision(&created, &[]),
-                id,
-            });
-        }
-
-        let mut entry = GcalEntry {
-            gcal: Gcal {
-                client: self.client,
-                token: self.token,
-            },
-            calendar,
-            id: &id,
-        };
-        let mut told = GcalSendUpdates::None;
-        let written = entry
-            .write_occurrences(master, None, GcalSendUpdates::None)
-            .and_then(|written| match &quiet {
-                Some(_) => {
-                    told = GcalSendUpdates::All;
-                    entry.invite(ical)
-                }
-                None => Ok(written),
-            });
-        match written {
-            Ok(etag) => Ok(EventRef { etag, id }),
-            Err(err) => {
-                if let Err(undo) = entry.gcal.delete(calendar, &id, None, told) {
-                    log::warn!("cannot delete series {id} of {calendar} again: {undo}");
-                }
-                let message = format!(
-                    "Google took the series created in {calendar} without all its \
-                     occurrences, so it was deleted again: {err}"
-                );
-                Err(match err.status {
-                    Some(REFUSED) => BridgeError::refusal(message),
-                    _ => BridgeError {
-                        message,
-                        status: Some(412),
-                        ..Default::default()
-                    },
-                })
-            }
-        }
+        let coroutine = gcal_series_create(Io::new(), calendar, ical, addresses);
+        self.drive(calendar, coroutine)
     }
 
     /// The live event already filed under `event`'s `iCalUID`, if any.
     fn held(&mut self, calendar: &str, event: &GcalEvent) -> Option<GcalEvent> {
         let uid = event.ical_uid.as_deref()?;
         let (events, _) = self.listing(calendar, Some(uid), None).ok()?.ok()?;
-        events.into_iter().find(|held| {
-            held.recurring_event_id.is_none() && held.status != Some(GcalEventStatus::Cancelled)
-        })
+        held_event(events)
+    }
+}
+
+/// What a round from a sync token makes of the changes it lists.
+struct ChangesPlan {
+    /// The lone events changed, whole as listed.
+    bodies: Vec<Event>,
+    /// The lone events and masters cancelled.
+    vanished: Vec<String>,
+    /// The series to read again, by master id, with the `iCalUID` the
+    /// changes named them by.
+    series: BTreeMap<String, Option<String>>,
+}
+
+/// Sorts a round's changes: a lone event comes whole, a cancelled lone
+/// event or master is gone, and a series changed in any part, an instance
+/// cancelled included, is read again once, unless cancelled whole.
+fn changes_plan(changes: Vec<GcalEvent>) -> ChangesPlan {
+    let mut bodies = Vec::new();
+    let mut vanished = Vec::new();
+    let mut series: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+    for event in changes {
+        if let Some(master) = event.recurring_event_id.clone() {
+            let uid = series.entry(master).or_default();
+            if uid.is_none() {
+                *uid = event.ical_uid;
+            }
+            continue;
+        }
+        let Some(id) = event.id.clone().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if event.status == Some(GcalEventStatus::Cancelled) {
+            vanished.push(id);
+        } else if !event.recurrence.is_empty() {
+            series.insert(id, event.ical_uid);
+        } else {
+            bodies.push(entry(event, &[]));
+        }
+    }
+
+    series.retain(|id, _| !vanished.contains(id));
+    ChangesPlan {
+        bodies,
+        vanished,
+        series,
+    }
+}
+
+/// A listing from a sync token: [`None`] once Google expired the token,
+/// the calendar then listed in full.
+fn token_listing(listed: Result<Listed, GcalSendError>) -> Result<Option<Listed>, BridgeError> {
+    match listed {
+        Ok(listed) => Ok(Some(listed)),
+        Err(err) if err.is_sync_token_expired() => {
+            info!("calendar sync token expired, listing in full");
+            Ok(None)
+        }
+        Err(err) => Err(coroutine_error(&err)),
+    }
+}
+
+/// How a new event is filed.
+struct CreatePlan {
+    /// Whether the series overrides occurrences, written after it.
+    overridden: bool,
+    /// The series without its guests, filed first when they are invited
+    /// last.
+    quiet: Option<String>,
+    /// The event filed.
+    event: GcalEvent,
+    /// Who an insert notifies; an import when [`None`].
+    insert: Option<GcalSendUpdates>,
+}
+
+/// How `ical` is filed: inserted when the user organizes it with
+/// attendees, quietly and without its guests when it also overrides
+/// occurrences, imported otherwise. An override of this and future
+/// occurrences is refused.
+fn create_plan(ical: &str, addresses: &[String]) -> Result<CreatePlan, BridgeError> {
+    refuse_ranges(ical, "Google Calendar")?;
+    let (overridden, _) = set_apart(ical)?;
+    let organizes = organized(ical, addresses);
+    let quiet = match overridden && organizes {
+        true => unattended(ical)?,
+        false => None,
+    };
+    let master = quiet.as_deref().unwrap_or(ical);
+
+    let event = GcalEvent::from_ical(master.as_bytes()).map_err(|err| err.to_string())?;
+    let insert = organizes.then_some(match quiet {
+        Some(_) => GcalSendUpdates::None,
+        None => GcalSendUpdates::All,
+    });
+    Ok(CreatePlan {
+        overridden,
+        quiet,
+        event,
+        insert,
+    })
+}
+
+/// The live event among those filed under one `iCalUID`: its master, not
+/// cancelled.
+fn held_event(events: Vec<GcalEvent>) -> Option<GcalEvent> {
+    events.into_iter().find(|held| {
+        held.recurring_event_id.is_none() && held.status != Some(GcalEventStatus::Cancelled)
+    })
+}
+
+/// What a series created in `calendar` without all its occurrences, and
+/// deleted again, answers: a refusal of an occurrence for good, 412
+/// otherwise.
+fn create_failure(calendar: &str, err: BridgeError) -> BridgeError {
+    let message = format!(
+        "Google took the series created in {calendar} without all its \
+         occurrences, so it was deleted again: {err}"
+    );
+    match err.status {
+        Some(REFUSED) => BridgeError::refusal(message),
+        _ => BridgeError {
+            message,
+            status: Some(412),
+            ..Default::default()
+        },
     }
 }
 
@@ -534,200 +597,166 @@ impl<H: Host> GcalEntry<'_, H> {
         if_match: Option<&str>,
         addresses: &[String],
     ) -> Result<(), BridgeError> {
-        let (current, instances) = match self.gcal.series(self.calendar, self.id) {
-            Err(err) if matches!(err.status, Some(404 | 410)) => {
-                log::debug!("event {} of {} gone already", self.id, self.calendar);
-                return Ok(());
-            }
-            read => read?,
-        };
-        if standing(current.clone()).is_none() {
-            log::debug!("event {} of {} cancelled already", self.id, self.calendar);
+        let read = self.gcal.series(self.calendar, self.id);
+        let Some((current, instances)) = delete_read(read)? else {
+            debug!(
+                "event {} of {} gone or cancelled already",
+                self.id, self.calendar
+            );
             return Ok(());
-        }
+        };
         check_revision(self.id, &current, &instances, if_match)?;
 
         let held = entry(current.clone(), &instances).ical;
-        let etag = if_match.and(current.etag.as_deref());
-        match self
-            .gcal
-            .delete(self.calendar, self.id, etag, notified(&[&held], addresses))
-        {
-            Err(err) if matches!(err.status, Some(404 | 410)) => Ok(()),
-            deleted => deleted,
-        }
+        let etag = delete_etag(if_match, &current);
+        deleted(
+            self.gcal
+                .delete(self.calendar, self.id, etag, notified(&[&held], addresses)),
+        )
     }
 
-    /// Writes the master, merged onto the server copy, then each occurrence.
-    ///
-    /// The merge keeps what the projection does not model. An occurrence not
-    /// landing answers 412 once the rest is written, the edit staying staged;
-    /// refused for good alone, [`REFUSED`], a refusal not a wait.
+    /// Writes the master, merged onto the server copy, then each
+    /// occurrence ([`gcal_entry_update`]).
     pub fn update(
         &mut self,
         ical: &str,
         if_match: Option<&str>,
         addresses: &[String],
     ) -> Result<Option<String>, BridgeError> {
-        let id = self.id;
-        refuse_ranges(ical, "Google Calendar")?;
-        let (current, instances) = self.gcal.series(self.calendar, id)?;
-        check_revision(id, &current, &instances, if_match)?;
-
-        let base = entry(current.clone(), &instances).ical;
-        // NOTE: both copies judged, so dropped guests still hear.
-        let send_updates = notified(&[ical, &base], addresses);
-        let pending = occurrence_changes(ical, &base)?;
-        let projected = GcalEvent::from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
-        let held = GcalEvent::from_ical(base.as_bytes()).map_err(|err| err.to_string())?;
-
-        // NOTE: an edit of occurrences alone leaves the master as it is.
-        let wrote = projected != held;
-        let mut written = revision(&current, &instances);
-        if wrote {
-            let event = projected.merge(&current);
-            let updated = self.gcal.update(
-                self.calendar,
-                id,
-                &event,
-                current.etag.as_deref(),
-                send_updates,
-            )?;
-            written = revision(&updated, &instances);
-        }
-        if pending.is_empty() {
-            return Ok(written);
-        }
-
-        let read = (!wrote).then_some((current, instances));
-        self.write_occurrences(ical, read, send_updates)
-            .map_err(|err| match err.status {
-                Some(REFUSED) => BridgeError::refusal(format!(
-                    "Google refuses an occurrence of event {id} for good: {err}"
-                )),
-                _ => BridgeError {
-                    message: format!(
-                        "Event {id} was written to Google without all its occurrences: {err}"
-                    ),
-                    status: Some(412),
-                    ..Default::default()
-                },
-            })
+        let coroutine = gcal_entry_update(Io::new(), self.id, ical, if_match, addresses);
+        self.gcal.drive(self.calendar, coroutine)
     }
+}
 
-    /// Writes each occurrence the object holds otherwise than its series,
-    /// answering the entry's revision once all landed, else the first error.
-    ///
-    /// The series is the one `read`, unless the master was written since,
-    /// which can change its instances.
-    fn write_occurrences(
-        &mut self,
-        ical: &str,
-        read: Option<(GcalEvent, Vec<GcalEvent>)>,
-        send_updates: GcalSendUpdates,
-    ) -> Result<Option<String>, BridgeError> {
-        let id = self.id;
-        let (master, instances) = match read {
-            Some(read) => read,
-            None => self.gcal.series(self.calendar, id)?,
-        };
-        let server = entry(master.clone(), &instances).ical;
-
-        let mut failures = Vec::new();
-        for change in occurrence_changes(ical, &server)? {
-            if let Err(err) = self.write_occurrence(&master, &instances, &change, send_updates) {
-                log::warn!(
-                    "cannot write occurrence {} of event {id}: {err}",
-                    change.stamp()
-                );
-                failures.push(err);
-            }
+/// What a read of an entry to delete leaves to delete: [`None`] when it
+/// is gone (404, 410) or its master cancelled, the removal done already.
+fn delete_read(
+    read: Result<(GcalEvent, Vec<GcalEvent>), BridgeError>,
+) -> Result<Option<(GcalEvent, Vec<GcalEvent>)>, BridgeError> {
+    match read {
+        Err(err) if matches!(err.status, Some(404 | 410)) => Ok(None),
+        read => {
+            Ok(read.map(|(current, instances)| {
+                standing(current).map(|current| (current, instances))
+            })?)
         }
-
-        if let Some(err) = parts_failure(failures) {
-            return Err(err);
-        }
-        let (master, instances) = self.gcal.series(self.calendar, id)?;
-        Ok(revision(&master, &instances))
     }
+}
 
-    /// Adds the guests `ical` names to the series, Google inviting them to
-    /// it and to each occurrence it overrides; answers the entry's revision.
-    fn invite(&mut self, ical: &str) -> Result<Option<String>, BridgeError> {
-        let (calendar, id) = (self.calendar, self.id);
-        let current = self.gcal.event(calendar, id)?;
-        let event = GcalEvent::from_ical(ical.as_bytes())
-            .map_err(|err| err.to_string())?
-            .merge(&current);
-        let etag = current.etag.as_deref();
-        self.gcal
-            .update(calendar, id, &event, etag, GcalSendUpdates::All)?;
-        let (master, instances) = self.gcal.series(calendar, id)?;
-        Ok(revision(&master, &instances))
+/// The ETag a delete goes on: the master's, when the delete is guarded.
+fn delete_etag<'a>(if_match: Option<&str>, current: &'a GcalEvent) -> Option<&'a str> {
+    if_match.and(current.etag.as_deref())
+}
+
+/// A delete answered gone (404, 410) deleted already.
+fn deleted(deleted: Result<(), BridgeError>) -> Result<(), BridgeError> {
+    match deleted {
+        Err(err) if matches!(err.status, Some(404 | 410)) => Ok(()),
+        deleted => deleted,
     }
+}
 
-    /// Writes one occurrence through its instance: among the changed and
-    /// cancelled ones read with the series, else among the instances of a
-    /// window around it, each told by the identity its projection gives it.
-    fn write_occurrence(
-        &mut self,
-        master: &GcalEvent,
-        instances: &[GcalEvent],
-        change: &OccurrenceChange,
-        send_updates: GcalSendUpdates,
-    ) -> Result<(), BridgeError> {
-        let (calendar, id) = (self.calendar, self.id);
-        let told = |instance: &GcalEvent| {
+/// The master `ical` writes over the server copy `current`, whose own
+/// iCalendar is `base`: [`None`] when the edit leaves it as it is (an edit
+/// of occurrences alone), else merged onto `current`, which keeps what the
+/// projection does not model.
+fn master_write(
+    ical: &str,
+    base: &str,
+    current: &GcalEvent,
+) -> Result<Option<GcalEvent>, BridgeError> {
+    let projected = GcalEvent::from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
+    let held = GcalEvent::from_ical(base.as_bytes()).map_err(|err| err.to_string())?;
+    Ok((projected != held).then(|| projected.merge(current)))
+}
+
+/// What an occurrence of the event `id` that did not land answers: a
+/// refusal for good alone refuses the edit, anything else keeps it staged
+/// (412).
+fn occurrence_failure(id: &str, err: BridgeError) -> BridgeError {
+    match err.status {
+        Some(REFUSED) => BridgeError::refusal(format!(
+            "Google refuses an occurrence of event {id} for good: {err}"
+        )),
+        _ => BridgeError {
+            message: format!("Event {id} was written to Google without all its occurrences: {err}"),
+            status: Some(412),
+            ..Default::default()
+        },
+    }
+}
+
+/// The instance among `instances` of the occurrence `change` names, told
+/// by the identity its projection with `master` gives it.
+fn held_instance(
+    master: &GcalEvent,
+    instances: &[GcalEvent],
+    change: &OccurrenceChange,
+) -> Option<GcalEvent> {
+    instances
+        .iter()
+        .find(|instance| {
             occurrences(&master.to_ical_series(&[instance]))
                 .is_ok_and(|ids| ids.first() == Some(&change.id))
-        };
+        })
+        .cloned()
+}
 
-        let instance = match instances.iter().find(|instance| told(instance)) {
-            Some(instance) => Some(instance.clone()),
-            None => {
-                let (start, end) = occurrence_window(change.id);
-                self.gcal
-                    .instances(calendar, id, &start, &end)?
-                    .into_iter()
-                    .find(|instance| told(instance))
-            }
-        };
+/// What one occurrence write sends to its instance.
+enum OccurrenceAction {
+    /// Nothing: the occurrence holds as staged already.
+    Nothing,
+    /// A delete of the instance `handle`, on its ETag.
+    Delete {
+        handle: String,
+        etag: Option<String>,
+    },
+    /// A replacement of the instance `handle`, on its ETag.
+    Replace {
+        handle: String,
+        event: Box<GcalEvent>,
+        etag: Option<String>,
+    },
+}
 
-        // NOTE: an occurrence with no instance is gone already, which is all
-        // a removal asks, or an override of no occurrence the series has,
-        // which Google has nowhere to keep.
-        let Some(instance) = instance.filter(|instance| instance.id.is_some()) else {
-            return match change.write {
-                OccurrenceWrite::Delete => Ok(()),
-                OccurrenceWrite::Update { .. } => Err(no_instance("Google", id, change)),
-            };
+/// What the occurrence `change` of the series `id` sends to its
+/// `instance`: a removal deletes it unless cancelled already, an update
+/// replaces it, merged onto it, unless it holds as staged.
+///
+/// An occurrence with no instance is gone already, which is all a removal
+/// asks, or an override of no occurrence the series has, which Google has
+/// nowhere to keep.
+fn occurrence_action(
+    id: &str,
+    instance: Option<GcalEvent>,
+    change: &OccurrenceChange,
+) -> Result<OccurrenceAction, BridgeError> {
+    let Some(instance) = instance.filter(|instance| instance.id.is_some()) else {
+        return match change.write {
+            OccurrenceWrite::Delete => Ok(OccurrenceAction::Nothing),
+            OccurrenceWrite::Update { .. } => Err(no_instance("Google", id, change)),
         };
-        let handle = instance.id.as_deref().unwrap_or_default();
-        let etag = instance.etag.as_deref();
+    };
+    let handle = instance.id.clone().unwrap_or_default();
+    let etag = instance.etag.clone();
 
-        match &change.write {
-            OccurrenceWrite::Delete if instance.status == Some(GcalEventStatus::Cancelled) => {
-                Ok(())
+    match &change.write {
+        OccurrenceWrite::Delete if instance.status == Some(GcalEventStatus::Cancelled) => {
+            Ok(OccurrenceAction::Nothing)
+        }
+        OccurrenceWrite::Delete => Ok(OccurrenceAction::Delete { handle, etag }),
+        OccurrenceWrite::Update { staged, server } => {
+            let projected =
+                GcalEvent::from_ical(staged.as_bytes()).map_err(|err| err.to_string())?;
+            let held = GcalEvent::from_ical(server.as_bytes()).map_err(|err| err.to_string())?;
+            if projected == held {
+                return Ok(OccurrenceAction::Nothing);
             }
-            OccurrenceWrite::Delete => {
-                match self.gcal.delete(calendar, handle, etag, send_updates) {
-                    Err(err) if matches!(err.status, Some(404 | 410)) => Ok(()),
-                    deleted => deleted,
-                }
-            }
-            OccurrenceWrite::Update { staged, server } => {
-                let projected =
-                    GcalEvent::from_ical(staged.as_bytes()).map_err(|err| err.to_string())?;
-                let held =
-                    GcalEvent::from_ical(server.as_bytes()).map_err(|err| err.to_string())?;
-                if projected == held {
-                    return Ok(());
-                }
-                let event = projected.merge(&instance);
-                self.gcal
-                    .update(calendar, handle, &event, etag, send_updates)
-                    .map(drop)
-            }
+            Ok(OccurrenceAction::Replace {
+                handle,
+                event: Box::new(projected.merge(&instance)),
+                etag,
+            })
         }
     }
 }
@@ -775,7 +804,7 @@ impl<H: Host> Gcal<'_, H> {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalEventsListParams {
+            let params = GcalEventListParams {
                 ical_uid: uid,
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
@@ -837,15 +866,7 @@ impl<H: Host> Gcal<'_, H> {
             let (events, _) = self
                 .listing(calendar, Some(uid), None)?
                 .map_err(|err| coroutine_error(&err))?;
-            let mut master = None;
-            let mut instances = Vec::new();
-            for event in events {
-                if event.id.as_deref() == Some(id) {
-                    master = Some(event);
-                } else if event.recurring_event_id.as_deref() == Some(id) {
-                    instances.push(event);
-                }
-            }
+            let (master, instances) = split_series(events, id);
             if let Some(master) = master {
                 return Ok(standing(master).map(|master| (master, instances)));
             }
@@ -857,6 +878,21 @@ impl<H: Host> Gcal<'_, H> {
             Err(err) => Err(err),
         }
     }
+}
+
+/// A listing by one `iCalUID` split into the master `id`, when it holds
+/// it, and the instances that belong to it.
+fn split_series(events: Vec<GcalEvent>, id: &str) -> (Option<GcalEvent>, Vec<GcalEvent>) {
+    let mut master = None;
+    let mut instances = Vec::new();
+    for event in events {
+        if event.id.as_deref() == Some(id) {
+            master = Some(event);
+        } else if event.recurring_event_id.as_deref() == Some(id) {
+            instances.push(event);
+        }
+    }
+    (master, instances)
 }
 
 /// The event, unless it was cancelled.
@@ -977,6 +1013,8 @@ fn gcal_calendar(entry: GcalCalendarListEntry) -> Option<Calendar> {
         vtodo: None,
     })
 }
+
+mod write;
 
 #[cfg(test)]
 mod tests;

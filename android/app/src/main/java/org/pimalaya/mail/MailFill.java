@@ -1,8 +1,13 @@
 package org.pimalaya.mail;
 
+import android.content.Context;
+
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.pimalaya.account.AccountActivation;
+import org.pimalaya.account.MergedFilter;
+import org.pimalaya.account.PimDomain;
 
 /**
  * Which mailbox the background fill lists next, a chunk at a time.
@@ -54,13 +59,24 @@ public final class MailFill {
         return "inbox".equals(role) || "sent".equals(role);
     }
 
-    /** What a fill queue reads, so the queue itself can be tested. */
-    public interface Host {
-        /** Whether the fill may go on: foreground, unmetered, no other sync. */
-        boolean allowed();
-
-        /** The account's mailboxes and how far their chunks reached, afresh. */
-        List<MailStore.Edge> edges();
+    /**
+     * An account's mailboxes the fill lists and how far their chunks reached,
+     * read afresh from the store.
+     *
+     * <p>An account that is off syncs nothing, the background fill included,
+     * nor does a mailbox the filter unticks; one stepped through account-wide
+     * (Gmail, JMAP) holds what its steps brought.
+     */
+    static List<MailStore.Edge> edges(Context context, MailStore mail, String accountEmail) {
+        MergedFilter filter = MergedFilter.of(context, PimDomain.MAIL);
+        List<MailStore.Edge> edges = mail.edges();
+        edges.removeIf(
+                edge ->
+                        !edge.accountEmail.equals(accountEmail)
+                                || edge.allMail
+                                || !filter.chosen(edge.collection)
+                                || !AccountActivation.enabled(context, edge.accountEmail));
+        return edges;
     }
 
     /** How a fill queue ended. */
@@ -83,26 +99,34 @@ public final class MailFill {
      * stopped fill resumes from the floors reached.
      */
     public static final class Queue {
-        private final Host host;
+        private final Context context;
+        private final MailStore mail;
+        private final String accountEmail;
 
         /** The mailboxes a job holds, by collection. */
         private final Set<String> busy = new HashSet<>();
 
         private boolean failed;
 
-        public Queue(Host host) {
-            this.host = host;
+        /** The queue of one account's mailboxes in {@code mail}. */
+        public Queue(Context context, MailStore mail, String accountEmail) {
+            this.context = context;
+            this.mail = mail;
+            this.accountEmail = accountEmail;
         }
 
         /**
          * The mailbox a free job lists next, null once there is none for it:
          * the fill paused or failed, every other mailbox under way or whole.
+         *
+         * @param allowed whether the fill may go on now: foreground,
+         *     unmetered, no other sync
          */
-        public synchronized MailStore.Edge take() {
-            if (failed || !host.allowed()) {
+        public synchronized MailStore.Edge take(boolean allowed) {
+            if (failed || !allowed) {
                 return null;
             }
-            List<MailStore.Edge> edges = host.edges();
+            List<MailStore.Edge> edges = edges(context, mail, accountEmail);
             edges.removeIf(edge -> busy.contains(edge.collection));
             MailStore.Edge edge = next(edges);
             if (edge != null) {
@@ -119,15 +143,19 @@ public final class MailFill {
             }
         }
 
-        /** How the queue ended, once its jobs are done. */
-        public synchronized Step outcome() {
+        /**
+         * How the queue ended, once its jobs are done.
+         *
+         * @param allowed whether the fill may go on now, as {@link #take}
+         */
+        public synchronized Step outcome(boolean allowed) {
             if (failed) {
                 return Step.FAILED;
             }
-            if (!host.allowed()) {
+            if (!allowed) {
                 return Step.PAUSED;
             }
-            return next(host.edges()) == null ? Step.DONE : Step.PAUSED;
+            return next(edges(context, mail, accountEmail)) == null ? Step.DONE : Step.PAUSED;
         }
     }
 }

@@ -1,19 +1,41 @@
 //! # Microsoft Graph calendar tests
 //!
-//! The [`Msgraph`] calendar verbs over fake Graph servers: the create's
-//! transaction, the calendar listing, the `$batch` entry read and the
-//! entry write.
+//! The [`Msgraph`] calendar verbs' own decisions over hand-built
+//! io-msgraph values: the create's transaction, the calendar listing,
+//! the `$batch` entry read and the entry write. The writes whose order
+//! matters are driven by hand in the tests of
+//! [`write`](crate::calendar::msgraph::write).
 
+use std::pin::pin;
+
+use core::future::Future;
+
+use io_free::{
+    buffer::ReadBufferNone,
+    pump::{Pump, PumpState},
+};
+use io_http::coroutine::{Http, HttpYield};
 use io_msgraph::v1::{
     field::MsgraphField,
-    rest::users::events::{
-        MsgraphPatternedRecurrence, MsgraphRecurrenceRange, MsgraphRecurrenceRangeType,
+    rest::{
+        batch::MsgraphBatchResponse,
+        users::events::{
+            MsgraphPatternedRecurrence, MsgraphRecurrenceRange, MsgraphRecurrenceRangeType,
+        },
     },
 };
+use serde_json::{Value, from_value, json, to_value};
 
-use serde_json::{from_value, json};
-
-use crate::calendar::msgraph::*;
+use crate::{
+    calendar::{
+        edit::write,
+        msgraph::*,
+        occurrence::{OccurrenceChange, occurrence_changes},
+        series::remove,
+    },
+    client::Auth,
+    error::parts_failure,
+};
 
 /// A create sent again after a lost answer names the same transaction,
 /// another create another one.
@@ -154,975 +176,551 @@ fn a_bounded_series_is_read_around_today() {
     );
 }
 
-mod batch {
-    //! # Entry read tests
-    //!
-    //! The Graph entry read over a fake Graph: one `$batch` read answers what
-    //! reading one request at a time did, for a fraction of the requests.
-    //!
-    //! The fake answers an entry read's three requests (a `$batch` of event
-    //! reads and instance listings, an event alone, a listing page by its
-    //! absolute URL), and counts each.
-
-    use std::collections::BTreeMap;
-
-    use io_msgraph::coroutine::{MsgraphCoroutine, MsgraphCoroutineState, MsgraphYield};
-    use io_msgraph::v1::rest::batch::{
-        MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponse,
-        MsgraphBatchResponses,
-    };
-    use serde_json::{Value, json};
-
-    use crate::{
-        calendar::msgraph::*,
-        client::{
-            Client,
-            fake::{BoxedServer, FakeRequest, FakeResponse, FakeServer},
-            msgraph::relative,
+/// A weekly series of six Mondays at 09:00 UTC from 5 October 2026.
+fn weekly() -> MsgraphEvent {
+    from_value(json!({
+        "id": "m",
+        "iCalUId": "uid-m",
+        "changeKey": "ck-0",
+        "type": "seriesMaster",
+        "subject": "Series",
+        "start": {"dateTime": "2026-10-05T09:00:00.0000000", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-10-05T10:00:00.0000000", "timeZone": "UTC"},
+        "recurrence": {
+            "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday"]},
+            "range": {"type": "numbered", "startDate": "2026-10-05", "numberOfOccurrences": 6},
         },
+    }))
+    .unwrap()
+}
+
+const DAYS: [&str; 6] = [
+    "2026-10-05",
+    "2026-10-12",
+    "2026-10-19",
+    "2026-10-26",
+    "2026-11-02",
+    "2026-11-09",
+];
+
+/// The instance of the occurrence on `day`, starting at `hour` under
+/// `subject`: an exception unless it is the series' own.
+fn instance(day: &str, hour: &str, subject: &str) -> MsgraphEvent {
+    let kind = match (hour, subject) {
+        ("09", "Series") => "occurrence",
+        _ => "exception",
     };
+    from_value(json!({
+        "id": format!("m-{day}"),
+        "changeKey": format!("ck-m-{day}"),
+        "type": kind,
+        "seriesMasterId": "m",
+        "originalStart": format!("{day}T09:00:00Z"),
+        "subject": subject,
+        "start": {"dateTime": format!("{day}T{hour}:00:00.0000000"), "timeZone": "UTC"},
+        "end": {"dateTime": format!("{day}T{hour}:30:00.0000000"), "timeZone": "UTC"},
+    }))
+    .unwrap()
+}
 
-    /// A Graph calendar, and what was asked of it.
-    #[derive(Default)]
-    struct FakeGraph {
-        /// Lone events and series masters, by id.
-        events: BTreeMap<String, Value>,
-        /// Each series' exceptions, by master id.
-        exceptions: BTreeMap<String, Vec<Value>>,
-        /// The page a listing is cut at, none when a window is one page.
-        page: Option<usize>,
-        /// Whether every request inside a batch is refused (throttled).
-        throttled: bool,
-        /// The event deleted once a batch has read it.
-        vanishing: Option<String>,
-        /// Batches sent.
-        batches: usize,
-        /// Events read alone.
-        singles: usize,
-        /// Listing pages read alone.
-        pages: usize,
-    }
+/// Every instance a window listing of the weekly series answers, as it
+/// would be were none changed.
+fn plain_window() -> Vec<MsgraphEvent> {
+    DAYS.iter()
+        .map(|day| instance(day, "09", "Series"))
+        .collect()
+}
 
-    const TODAY: &str = "2026-10-07";
+/// One entry as Graph serves it: the series `master` with the
+/// `exceptions` read with it.
+fn series_ical(master: &MsgraphEvent, exceptions: &[MsgraphEvent]) -> String {
+    let held: Vec<&MsgraphEvent> = exceptions.iter().collect();
+    master.to_ical_series(&held)
+}
 
-    fn today() -> Date {
-        TODAY.parse().unwrap()
-    }
+/// A lone event at its `changeKey`.
+fn lone(id: &str) -> MsgraphEvent {
+    from_value(json!({
+        "id": id,
+        "iCalUId": format!("uid-{id}"),
+        "changeKey": format!("ck-{id}"),
+        "type": "singleInstance",
+        "subject": format!("Event {id}"),
+        "start": {"dateTime": "2026-10-08T09:00:00.0000000", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-10-08T10:00:00.0000000", "timeZone": "UTC"},
+    }))
+    .unwrap()
+}
 
-    fn lone(id: &str) -> Value {
-        json!({
-            "id": id,
-            "iCalUId": format!("uid-{id}"),
-            "changeKey": format!("ck-{id}"),
-            "type": "singleInstance",
-            "subject": format!("Event {id}"),
-            "start": {"dateTime": "2026-10-08T09:00:00.0000000", "timeZone": "UTC"},
-            "end": {"dateTime": "2026-10-08T10:00:00.0000000", "timeZone": "UTC"},
-        })
-    }
+/// A weekly series begun in 2020 that never ends: three windows around
+/// 7 October 2026 (2021 to 2026, 2026 to 2031, and the last days).
+fn open_series(id: &str) -> MsgraphEvent {
+    from_value(json!({
+        "id": id,
+        "iCalUId": format!("uid-{id}"),
+        "changeKey": format!("ck-{id}"),
+        "type": "seriesMaster",
+        "subject": format!("Series {id}"),
+        "start": {"dateTime": "2020-01-06T09:00:00.0000000", "timeZone": "UTC"},
+        "end": {"dateTime": "2020-01-06T10:00:00.0000000", "timeZone": "UTC"},
+        "recurrence": {
+            "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday"]},
+            "range": {"type": "noEnd", "startDate": "2020-01-06"},
+        },
+    }))
+    .unwrap()
+}
 
-    /// A weekly series begun in 2020 that never ends: three windows around
-    /// today (2021 to 2026, 2026 to 2031, and the last days).
-    fn series(id: &str) -> Value {
-        json!({
-            "id": id,
-            "iCalUId": format!("uid-{id}"),
-            "changeKey": format!("ck-{id}"),
-            "type": "seriesMaster",
-            "subject": format!("Series {id}"),
-            "start": {"dateTime": "2020-01-06T09:00:00.0000000", "timeZone": "UTC"},
-            "end": {"dateTime": "2020-01-06T10:00:00.0000000", "timeZone": "UTC"},
-            "recurrence": {
-                "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday"]},
-                "range": {"type": "noEnd", "startDate": "2020-01-06"},
-            },
-        })
-    }
+/// The entry a read builds holds the master at its `changeKey`, with each
+/// exception its windows listed once: the plain occurrences and a repeat
+/// across a page boundary leave it as the one-by-one read built it.
+#[test]
+fn a_batched_read_builds_the_entries_the_one_by_one_read_built() {
+    let master = weekly();
+    let moved = instance("2026-10-12", "10", "Moved");
+    let mut listed = plain_window();
+    listed[1] = moved.clone();
+    listed.push(moved.clone());
 
-    /// An exception of `master`, moved an hour later on `day`.
-    fn exception(master: &str, day: &str) -> Value {
-        json!({
-            "id": format!("{master}-{day}"),
-            "changeKey": format!("ck-{master}-{day}"),
-            "type": "exception",
-            "seriesMasterId": master,
-            "originalStart": format!("{day}T09:00:00Z"),
-            "subject": format!("Series {master}, moved"),
-            "start": {"dateTime": format!("{day}T10:00:00.0000000"), "timeZone": "UTC"},
-            "end": {"dateTime": format!("{day}T11:00:00.0000000"), "timeZone": "UTC"},
-        })
-    }
+    let read = entry(master.clone(), listed).unwrap();
 
-    /// A calendar of `size` events, every eighth a series with two exceptions
-    /// in different windows.
-    fn calendar(name: &str, size: usize) -> FakeGraph {
-        let mut graph = FakeGraph::default();
-        for index in 0..size {
-            let id = format!("{name}{index:03}");
-            if index % 8 == 0 {
-                graph.events.insert(id.clone(), series(&id));
-                graph.exceptions.insert(
-                    id.clone(),
-                    vec![exception(&id, "2023-03-06"), exception(&id, "2026-10-12")],
-                );
-            } else {
-                graph.events.insert(id.clone(), lone(&id));
-            }
-        }
-        graph
-    }
+    assert_eq!(read.id, "m");
+    assert_eq!(read.etag.as_deref(), Some("ck-0"));
+    assert_eq!(read.ical, series_ical(&master, &[moved]));
+    assert_eq!(read.ical.matches("RECURRENCE-ID").count(), 1);
+}
 
-    impl FakeGraph {
-        /// Runs `verb` over a Graph API this calendar serves.
-        fn serve<T>(&mut self, verb: impl FnOnce(Msgraph<'_, BoxedServer<'_>>) -> T) -> T {
-            let mut client = Client::new(FakeServer::boxed(|request| self.answer(request)));
-            verb(Msgraph {
-                client: &mut client,
-                token: "token",
-            })
-        }
+/// A `$batch` reply of `status` with `body`.
+fn reply(status: u16, body: Value) -> Option<MsgraphBatchResponse> {
+    Some(MsgraphBatchResponse {
+        id: "0".into(),
+        status,
+        body: Some(body),
+        ..Default::default()
+    })
+}
 
-        /// Answers one Graph request: a `$batch`, or a GET alone.
-        fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-            assert_eq!(request.header("Authorization"), Some("Bearer token"));
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/v1.0/$batch") => self.batch(request),
-                ("GET", path) => {
-                    let mut url =
-                        Url::parse(&format!("https://graph.microsoft.com{path}")).unwrap();
-                    url.query_pairs_mut().extend_pairs(&request.query);
-                    match path.ends_with("/instances") {
-                        true => self.pages += 1,
-                        false => self.singles += 1,
-                    }
-                    let (status, body) = self.get(&url);
-                    FakeResponse::json(status, &body)
-                }
-                other => panic!("unexpected request {other:?}: {}", request.text),
-            }
-        }
+/// A reply the batch could not serve (none, throttled, failed or
+/// unreadable) is read again alone; one served is read as it is.
+#[test]
+fn a_batch_graph_could_not_serve_is_read_again_alone() {
+    let read = |reply| batch_reply::<MsgraphEvent>(reply);
+    let throttled = json!({"error": {"code": "TooManyRequests"}});
 
-        /// Answers one `$batch` of GETs.
-        fn batch(&mut self, request: &FakeRequest) -> FakeResponse {
-            let requests: Vec<MsgraphBatchRequest> =
-                serde_json::from_value(request.json::<Value>()["requests"].take()).unwrap();
-            assert!(!requests.is_empty() && requests.len() <= MSGRAPH_BATCH_MAX_REQUESTS);
-            self.batches += 1;
+    assert!(matches!(read(None), BatchReply::Alone));
+    assert!(matches!(read(reply(429, throttled)), BatchReply::Alone));
+    assert!(matches!(read(reply(500, json!({}))), BatchReply::Alone));
+    assert!(matches!(read(reply(200, json!([1]))), BatchReply::Alone));
+    let BatchReply::Read(event) = read(reply(200, to_value(lone("a")).unwrap())) else {
+        panic!("a served reply is not read");
+    };
+    assert_eq!(event.id, "a");
+}
 
-            // NOTE: in no particular order, as Graph answers them.
-            let responses = requests
-                .iter()
-                .rev()
-                .map(|request| {
-                    assert_eq!(request.method, "GET");
-                    let (status, body) = if self.throttled {
-                        (429, json!({"error": {"code": "TooManyRequests"}}))
-                    } else {
-                        let url = format!("https://graph.microsoft.com/v1.0{}", request.url);
-                        self.get(&Url::parse(&url).unwrap())
-                    };
-                    MsgraphBatchResponse {
-                        id: request.id.clone(),
-                        status,
-                        body: Some(body),
-                        ..Default::default()
-                    }
-                })
-                .collect();
-            if let Some(id) = &self.vanishing {
-                self.events.remove(id);
-            }
-            FakeResponse::json(200, &MsgraphBatchResponses { responses })
-        }
+/// Every series read costs one instance listing a window, in window
+/// order; a lone event, one gone or a series without a readable range
+/// costs none. The listings then ride `$batch`es of 20 as the event reads
+/// do ([`crate::client::msgraph::batched`]).
+#[test]
+fn a_series_costs_one_listing_a_window() {
+    let today: Date = "2026-10-07".parse().unwrap();
+    let ids = ["s0", "a1", "gone", "s3", "bare"];
+    let mut bare = lone("bare");
+    bare.event_type = Some(MsgraphEventType::SeriesMaster);
+    let masters = [
+        Some(open_series("s0")),
+        Some(lone("a1")),
+        None,
+        Some(open_series("s3")),
+        Some(bare),
+    ];
 
-        /// Answers one GET by its address.
-        fn get(&self, url: &Url) -> (u16, Value) {
-            let segments: Vec<&str> = url.path_segments().unwrap().collect();
-            let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
-            match segments.as_slice() {
-                ["v1.0", "me", "events", id] => {
-                    assert_eq!(query["$select"], MSGRAPH_EVENT_ICAL_SELECT);
-                    assert_eq!(query["$expand"], MSGRAPH_EVENT_STASH_EXPAND);
-                    match self.events.get(*id) {
-                        Some(event) => (200, event.clone()),
-                        None => (404, json!({"error": {"code": "ErrorItemNotFound"}})),
-                    }
-                }
-                ["v1.0", "me", "events", id, "instances"] => {
-                    if !self.events.contains_key(*id) {
-                        return (404, json!({"error": {"code": "ErrorItemNotFound"}}));
-                    }
-                    let start = query["startDateTime"].as_str();
-                    let end = query["endDateTime"].as_str();
-                    let skip: usize = query.get("$skip").map_or(0, |skip| skip.parse().unwrap());
-                    let inside: Vec<Value> = self
-                        .exceptions
-                        .get(*id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|event| {
-                            let original = event["originalStart"].as_str().unwrap();
-                            original >= start && original < end
-                        })
-                        .cloned()
-                        .collect();
-                    let size = self.page.unwrap_or(usize::MAX);
-                    let value: Vec<Value> = inside.iter().skip(skip).take(size).cloned().collect();
-                    let mut page = json!({"value": value});
-                    if skip + size < inside.len() {
-                        let mut next = url.clone();
-                        next.query_pairs_mut()
-                            .append_pair("$skip", &(skip + size).to_string());
-                        page["@odata.nextLink"] = json!(next.as_str());
-                    }
-                    (200, page)
-                }
-                other => panic!("unexpected request {other:?}"),
-            }
-        }
-    }
+    let jobs = jobs(&ids, &masters, today).unwrap();
 
-    /// What the one-by-one read built an entry from: the event, and its
-    /// exceptions window after window.
-    fn expected(graph: &FakeGraph, id: &str) -> Event {
-        let master: MsgraphEvent = serde_json::from_value(graph.events[id].clone()).unwrap();
-        let mut exceptions: Vec<MsgraphEvent> = Vec::new();
-        if let Some(windows) = series_windows(&master, today()) {
-            for (start, end) in windows {
-                for exception in graph.exceptions.get(id).into_iter().flatten() {
-                    let original = exception["originalStart"].as_str().unwrap();
-                    if original >= start.as_str() && original < end.as_str() {
-                        exceptions.push(serde_json::from_value(exception.clone()).unwrap());
-                    }
-                }
-            }
-        }
-        let exceptions: Vec<&MsgraphEvent> = exceptions.iter().collect();
-        Event {
-            id: master.id.clone(),
-            etag: master.change_key.clone(),
-            ical: master.to_ical_series(&exceptions),
-            ical_base64: None,
-        }
-    }
+    let indexes: Vec<usize> = jobs.iter().map(|(index, _)| *index).collect();
+    assert_eq!(indexes, [0, 0, 0, 3, 3, 3]);
+    let windows = series_windows(&open_series("s0"), today).unwrap();
+    let (start, end) = &windows[1];
+    assert_eq!(jobs[1].1, instances_url("s0", start, end).unwrap());
+}
 
-    /// The requests the one-by-one read sent for `ids`: one an event, and one
-    /// a window of each series.
-    fn one_by_one_requests(graph: &FakeGraph, ids: &[&str]) -> usize {
-        ids.iter()
-            .map(|id| {
-                let master: MsgraphEvent =
-                    serde_json::from_value(graph.events[*id].clone()).unwrap();
-                let windows = match master.event_type {
-                    Some(MsgraphEventType::SeriesMaster) => {
-                        series_windows(&master, today()).map_or(0, |windows| windows.len())
-                    }
-                    _ => 0,
-                };
-                1 + windows
-            })
-            .sum()
-    }
+/// An event a batch answers gone (404) is left out of the read.
+#[test]
+fn an_event_gone_since_the_listing_is_left_out() {
+    let gone = json!({"error": {"code": "ErrorItemNotFound"}});
+    assert!(matches!(
+        batch_reply::<MsgraphEvent>(reply(404, gone)),
+        BatchReply::Gone
+    ));
 
-    fn plain(events: &[Event]) -> Vec<(String, Option<String>, String)> {
-        events
+    let read = entries(
+        vec![Some(lone("a1")), None, Some(lone("a8"))],
+        vec![Vec::new(), Vec::new(), Vec::new()],
+        &[false, false, false],
+    )
+    .unwrap();
+
+    let ids: Vec<&str> = read.iter().map(|event| event.id.as_str()).collect();
+    assert_eq!(ids, ["a1", "a8"]);
+}
+
+/// A series whose instances a window answers gone was deleted since its
+/// read: the whole entry is left out.
+#[test]
+fn a_series_deleted_between_its_read_and_its_instances_is_left_out() {
+    let read = entries(
+        vec![Some(open_series("s0")), Some(lone("a1"))],
+        vec![Vec::new(), Vec::new()],
+        &[true, false],
+    )
+    .unwrap();
+
+    let ids: Vec<&str> = read.iter().map(|event| event.id.as_str()).collect();
+    assert_eq!(ids, ["a1"]);
+}
+
+/// A window listing is read page by page until no next link is left.
+#[test]
+fn a_window_of_several_pages_is_read_to_its_end() {
+    let page = |days: &[&str], next: Option<&str>| -> MsgraphEventListResponse {
+        let value: Vec<MsgraphEvent> = days
             .iter()
-            .map(|event| (event.id.clone(), event.etag.clone(), event.ical.clone()))
-            .collect()
-    }
+            .map(|day| instance(day, "10", "Moved"))
+            .collect();
+        from_value(json!({ "value": value, "@odata.nextLink": next })).unwrap()
+    };
+    let first = page(
+        &DAYS[..2],
+        Some("https://graph.microsoft.com/v1.0/next?$skip=2"),
+    );
+    let mut asked = Vec::new();
 
-    #[test]
-    fn a_batched_read_builds_the_entries_the_one_by_one_read_built() {
-        let mut graph = calendar("a", 24);
-        let ids: Vec<String> = graph.events.keys().cloned().collect();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let read = pages(first, |link| {
+        asked.push(link.to_string());
+        Ok(match asked.len() {
+            1 => page(
+                &DAYS[2..4],
+                Some("https://graph.microsoft.com/v1.0/next?$skip=4"),
+            ),
+            _ => page(&DAYS[4..], None),
+        })
+    })
+    .unwrap();
 
-        let read = graph
-            .serve(|mut msgraph| msgraph.read_entries(&ids, today()))
-            .unwrap();
-        let wanted: Vec<Event> = ids.iter().map(|id| expected(&graph, id)).collect();
+    assert_eq!(read.len(), 6);
+    assert_eq!(asked.len(), 2, "the next links followed");
+    assert_eq!(asked[1], "https://graph.microsoft.com/v1.0/next?$skip=4");
+}
 
-        assert_eq!(plain(&read), plain(&wanted));
-        let series = read.iter().find(|event| event.id == "a000").unwrap();
-        assert_eq!(series.ical.matches("RECURRENCE-ID").count(), 2);
-        assert_eq!(graph.singles + graph.pages, 0, "everything rode a batch");
-    }
-
-    #[test]
-    fn a_batch_graph_could_not_serve_is_read_again_alone() {
-        let mut graph = calendar("a", 24);
-        let ids: Vec<String> = graph.events.keys().cloned().collect();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let wanted = graph
-            .serve(|mut msgraph| msgraph.read_entries(&ids, today()))
-            .unwrap();
-
-        graph.throttled = true;
-        graph.batches = 0;
-        let read = graph
-            .serve(|mut msgraph| msgraph.read_entries(&ids, today()))
-            .unwrap();
-
-        assert_eq!(plain(&read), plain(&wanted));
-        assert_eq!(graph.singles, 24);
-        assert_eq!(graph.pages, one_by_one_requests(&graph, &ids) - 24);
-    }
-
-    #[test]
-    fn a_hundred_and_twenty_events_ride_a_few_batches() {
-        // NOTE: the owner's tenant, rounded: three calendars, 118 events,
-        // read one request an event and one more per window of a series.
-        let mut sent = 0;
-        let mut one_by_one = 0;
-        for name in ["a", "b", "c"] {
-            let mut graph = calendar(name, 40);
-            let ids: Vec<String> = graph.events.keys().cloned().collect();
-            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-
-            let read = graph
-                .serve(|mut msgraph| msgraph.read_entries(&ids, today()))
-                .unwrap();
-
-            assert_eq!(read.len(), 40);
-            sent += graph.batches + graph.singles + graph.pages;
-            one_by_one += one_by_one_requests(&graph, &ids);
-        }
-
-        // NOTE: 40 events are 2 batches, the 5 series' 15 windows a third.
-        assert_eq!(sent, 9);
-        assert_eq!(one_by_one, 3 * (40 + 5 * 3));
-    }
-
-    #[test]
-    fn an_event_gone_since_the_listing_is_left_out() {
-        let mut graph = calendar("a", 9);
-        let read = graph
-            .serve(|mut msgraph| msgraph.read_entries(&["a001", "missing", "a008"], today()))
-            .unwrap();
-
-        let ids: Vec<&str> = read.iter().map(|event| event.id.as_str()).collect();
-        assert_eq!(ids, ["a001", "a008"]);
-    }
-
-    #[test]
-    fn a_series_deleted_between_its_read_and_its_instances_is_left_out() {
-        let mut graph = calendar("a", 3);
-        // NOTE: gone once its event has been read.
-        graph.vanishing = Some("a000".into());
-        let read = graph
-            .serve(|mut msgraph| msgraph.read_entries(&["a000", "a001"], today()))
-            .unwrap();
-
-        let ids: Vec<&str> = read.iter().map(|event| event.id.as_str()).collect();
-        assert_eq!(ids, ["a001"]);
-    }
-
-    #[test]
-    fn a_window_of_several_pages_is_read_to_its_end() {
-        let mut graph = calendar("a", 1);
-        graph.exceptions.insert(
-            "a000".into(),
-            [
-                "2026-10-12",
-                "2026-10-19",
-                "2026-10-26",
-                "2026-11-02",
-                "2026-11-09",
-            ]
-            .iter()
-            .map(|day| exception("a000", day))
-            .collect(),
-        );
-        graph.page = Some(2);
-
-        let read = graph
-            .serve(|mut msgraph| msgraph.read_entries(&["a000"], today()))
-            .unwrap();
-
-        assert_eq!(read[0].ical.matches("RECURRENCE-ID").count(), 5);
-        assert_eq!(graph.pages, 2, "the next links followed");
-        assert_eq!(plain(&read), plain(&[expected(&graph, "a000")]));
-    }
-
-    /// The path and query a coroutine's request line asks for.
-    fn requested<C>(mut coroutine: C) -> String
-    where
-        C: MsgraphCoroutine<Yield = MsgraphYield>,
-    {
-        match coroutine.resume(None) {
-            MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes)) => {
-                let request = String::from_utf8(bytes).unwrap();
-                let line = request.lines().next().unwrap();
-                line.split(' ').nth(1).unwrap().to_owned()
-            }
-            _ => panic!("no request"),
-        }
-    }
-
-    #[test]
-    fn a_batched_read_asks_what_the_single_reads_ask() {
-        let auth = HttpAuthBearer::new("token");
-
-        let single = requested(
-            MsgraphEventGet::new(
-                &auth,
-                "me",
-                "AAMk-1=",
-                Some(MSGRAPH_EVENT_ICAL_SELECT),
-                Some(MSGRAPH_EVENT_STASH_EXPAND),
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            single,
-            format!("/v1.0{}", relative(&event_url("AAMk-1=").unwrap()))
-        );
-
-        let params = MsgraphEventsListParams {
-            top: Some(PAGE_SIZE),
-            select: Some(MSGRAPH_EVENT_ICAL_SELECT),
-            ..Default::default()
-        };
-        let start = "2021-10-07T00:00:00Z";
-        let end = "2026-10-06T00:00:00Z";
-        let single = requested(
-            MsgraphEventInstances::new(&auth, "me", "AAMk-1=", start, end, &params).unwrap(),
-        );
-        assert_eq!(
-            single,
-            format!(
-                "/v1.0{}",
-                relative(&instances_url("AAMk-1=", start, end).unwrap())
-            )
-        );
+/// The URL the first request of `coroutine` asks for, resumed by hand
+/// once.
+fn requested<T>(
+    coroutine: impl Future<Output = Result<MsgraphSendOutput<T>, MsgraphSendError>>,
+) -> Url {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+    match pump.resume() {
+        PumpState::Yielded {
+            request: HttpYield::Send(params),
+            ..
+        } => params.request.url,
+        _ => panic!("no request sent"),
     }
 }
 
-mod write {
-    //! # Entry write tests
-    //!
-    //! The Graph entry write over a fake Graph: the master patched with what
-    //! changed, then each occurrence held otherwise through its instance, a
-    //! refused instance leaving the edit staged.
-    //!
-    //! The fake serves one weekly series of six Mondays at 09:00 UTC from
-    //! 5 October 2026, and records every write.
+/// A read riding a `$batch` asks what io-msgraph's own reads ask: the
+/// event with its stash, a window of instances by its first page.
+#[test]
+fn a_batched_read_asks_what_the_single_reads_ask() {
+    let auth = Auth::bearer("token");
 
-    use serde_json::{Value, from_value, json};
+    let single = requested(msgraph_event_get(
+        IO,
+        &auth,
+        "me",
+        "AAMk-1=",
+        Some(MSGRAPH_EVENT_ICAL_SELECT),
+        Some(MSGRAPH_EVENT_STASH_EXPAND),
+    ));
+    assert_eq!(single, event_url("AAMk-1=").unwrap());
 
-    use crate::{
-        calendar::{edit::write, msgraph::*, series::remove},
-        client::{
-            Client,
-            fake::{BoxedServer, FakeRequest, FakeResponse, FakeServer},
-        },
+    let params = MsgraphEventListParams {
+        top: Some(PAGE_SIZE),
+        select: Some(MSGRAPH_EVENT_ICAL_SELECT),
+        ..Default::default()
+    };
+    let start = "2021-10-07T00:00:00Z";
+    let end = "2026-10-06T00:00:00Z";
+    let single = requested(msgraph_event_instance_list(
+        IO, &auth, "me", "AAMk-1=", start, end, &params,
+    ));
+    assert_eq!(single, instances_url("AAMk-1=", start, end).unwrap());
+}
+
+fn this(day: &str, edit: Value) -> String {
+    let mut edit = edit;
+    edit["scope"] = json!("this");
+    edit["recurrenceId"] = json!(format!("{}T090000", day.replace('-', "")));
+    edit.to_string()
+}
+
+fn moved(day: &str, hour: &str) -> String {
+    let stamp = day.replace('-', "");
+    this(
+        day,
+        json!({
+            "start": {"time": format!("{stamp}T{hour}0000")},
+            "end": {"time": format!("{stamp}T{hour}3000")},
+        }),
+    )
+}
+
+/// The one occurrence `staged` holds otherwise than the series `master`
+/// with `exceptions`.
+fn one_change(
+    master: &MsgraphEvent,
+    exceptions: &[MsgraphEvent],
+    staged: &str,
+) -> OccurrenceChange {
+    let mut changes = occurrence_changes(staged, &series_ical(master, exceptions)).unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    changes.remove(0)
+}
+
+/// What writing `change` sends the series' instance standing for it,
+/// found among `exceptions`, else in `window`.
+fn instance_write(
+    master: &MsgraphEvent,
+    exceptions: &[MsgraphEvent],
+    window: &[MsgraphEvent],
+    change: &OccurrenceChange,
+) -> Option<InstanceWrite> {
+    let instance = held_instance(master, exceptions, change)
+        .or_else(|| held_instance(master, window, change))
+        .map(|instance| instance.id.clone());
+    occurrence_write("m", instance, change).unwrap()
+}
+
+/// An occurrence moved alone leaves the master unwritten and patches the
+/// instance its window lists with its new times alone.
+#[test]
+fn an_occurrence_moved_alone_patches_its_instance_alone() {
+    let master = weekly();
+    let staged = write(&series_ical(&master, &[]), &moved("2026-10-19", "10")).unwrap();
+
+    let plan = entry_plan("m", &staged, &master, &[], Some("ck-0")).unwrap();
+    assert!(plan.patch.is_none() && plan.occurrences, "{plan:?}");
+
+    let change = one_change(&master, &[], &staged);
+    assert!(held_instance(&master, &[], &change).is_none());
+    let Some(InstanceWrite::Patch(instance, patch)) =
+        instance_write(&master, &[], &plain_window(), &change)
+    else {
+        panic!("the instance is not patched");
     };
 
-    /// A Graph series, and what was written to it.
-    struct FakeGraph {
-        master: MsgraphEvent,
-        exceptions: Vec<MsgraphEvent>,
-        /// Every write, its method, the event it names and its body.
-        sent: Vec<(&'static str, String, Value)>,
-        /// The instance whose write Graph fails, as it may not next time.
-        failing: Option<String>,
-        /// The instance whose write Graph refuses for good.
-        refusing: Option<String>,
-        /// Instance listings asked for.
-        listings: usize,
-        /// Series read whole.
-        reads: usize,
-    }
+    assert_eq!(instance, "m-2026-10-19");
+    let body = to_value(&patch).unwrap();
+    assert_eq!(body["start"]["dateTime"], "2026-10-19T10:00:00");
+    assert_eq!(body["end"]["dateTime"], "2026-10-19T10:30:00");
+    assert!(body.get("subject").is_none(), "{body}");
+    assert!(body.get("recurrence").is_none(), "{body}");
+}
 
-    const DAYS: [&str; 6] = [
-        "2026-10-05",
-        "2026-10-12",
-        "2026-10-19",
-        "2026-10-26",
-        "2026-11-02",
-        "2026-11-09",
-    ];
-
-    fn graph() -> FakeGraph {
-        FakeGraph {
-            master: from_value(json!({
-                "id": "m",
-                "iCalUId": "uid-m",
-                "changeKey": "ck-0",
-                "type": "seriesMaster",
-                "subject": "Series",
-                "start": {"dateTime": "2026-10-05T09:00:00.0000000", "timeZone": "UTC"},
-                "end": {"dateTime": "2026-10-05T10:00:00.0000000", "timeZone": "UTC"},
-                "recurrence": {
-                    "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday"]},
-                    "range": {"type": "numbered", "startDate": "2026-10-05", "numberOfOccurrences": 6},
-                },
-            }))
-            .unwrap(),
-            exceptions: Vec::new(),
-            sent: Vec::new(),
-            failing: None,
-            refusing: None,
-            listings: 0,
-            reads: 0,
-        }
-    }
-
-    /// The instance of the occurrence on `day`, starting at `hour` under
-    /// `subject`: an exception unless it is the series' own.
-    fn instance(day: &str, hour: &str, subject: &str) -> MsgraphEvent {
-        let kind = match (hour, subject) {
-            ("09", "Series") => "occurrence",
-            _ => "exception",
-        };
-        from_value(json!({
-            "id": format!("m-{day}"),
-            "changeKey": format!("ck-m-{day}"),
-            "type": kind,
-            "seriesMasterId": "m",
-            "originalStart": format!("{day}T09:00:00Z"),
-            "subject": subject,
-            "start": {"dateTime": format!("{day}T{hour}:00:00.0000000"), "timeZone": "UTC"},
-            "end": {"dateTime": format!("{day}T{hour}:30:00.0000000"), "timeZone": "UTC"},
-        }))
+#[test]
+fn an_occurrence_deleted_alone_deletes_its_instance() {
+    let master = weekly();
+    let staged = remove(&series_ical(&master, &[]), &this("2026-10-26", json!({})))
         .unwrap()
-    }
-
-    /// Where a series read lists the exceptions from: the series' first
-    /// day, the start of its one window.
-    const SERIES_FROM: &str = "2026-10-05T00:00:00Z";
-
-    impl FakeGraph {
-        /// Runs `verb` over a Graph API this series stands on.
-        fn serve<T>(&mut self, verb: impl FnOnce(Msgraph<'_, BoxedServer<'_>>) -> T) -> T {
-            let mut client = Client::new(FakeServer::boxed(|request| self.answer(request)));
-            verb(Msgraph {
-                client: &mut client,
-                token: "token",
-            })
-        }
-
-        /// Answers one Graph request, routed on its method and path.
-        fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-            assert_eq!(request.header("Authorization"), Some("Bearer token"));
-            if let Some(calendar) = request
-                .path
-                .strip_prefix("/v1.0/me/calendars/")
-                .and_then(|path| path.strip_suffix("/events"))
-            {
-                return self.created(calendar, request);
-            }
-            let path = request.path.strip_prefix("/v1.0/me/events/").unwrap();
-            let segments: Vec<&str> = path.split('/').collect();
-
-            match (request.method.as_str(), segments.as_slice()) {
-                ("GET", [id]) => {
-                    assert_eq!(*id, "m");
-                    assert_eq!(request.param("$select"), Some(MSGRAPH_EVENT_ICAL_SELECT));
-                    assert_eq!(request.param("$expand"), Some(MSGRAPH_EVENT_STASH_EXPAND));
-                    FakeResponse::json(200, &self.master)
-                }
-                ("GET", [id, "instances"]) => self.instances(id, request),
-                ("PATCH", [id]) => {
-                    let body = request.json();
-                    match self.written("PATCH", id, body) {
-                        Ok(()) => FakeResponse::json(200, &self.master),
-                        Err(refused) => refused,
-                    }
-                }
-                ("DELETE", [id]) => match self.written("DELETE", id, Value::Null) {
-                    Ok(()) => FakeResponse::empty(204),
-                    Err(refused) => refused,
-                },
-                other => panic!("unexpected request {other:?}: {}", request.text),
-            }
-        }
-
-        /// Answers an instance listing: every occurrence of the series in
-        /// the window, an exception standing in for its own.
-        fn instances(&mut self, id: &str, request: &FakeRequest) -> FakeResponse {
-            assert_eq!(id, "m");
-            let start = request.param("startDateTime").unwrap();
-            let end = request.param("endDateTime").unwrap();
-            match start == SERIES_FROM {
-                true => self.reads += 1,
-                false => self.listings += 1,
-            }
-
-            let value: Vec<MsgraphEvent> = DAYS
-                .iter()
-                .map(|day| {
-                    self.exceptions
-                        .iter()
-                        .find(|exception| exception.id == format!("m-{day}"))
-                        .cloned()
-                        .unwrap_or_else(|| instance(day, "09", "Series"))
-                })
-                .filter(|instance| {
-                    let original = instance.original_start.as_deref().unwrap();
-                    original >= start && original < end
-                })
-                .collect();
-            FakeResponse::json(200, &json!({ "value": value }))
-        }
-
-        /// Answers an event create: the series becomes what was posted,
-        /// filed as `m`.
-        fn created(&mut self, calendar: &str, request: &FakeRequest) -> FakeResponse {
-            let body: Value = request.json();
-            self.sent.push(("POST", calendar.to_string(), body.clone()));
-            let mut master: MsgraphEvent = from_value(body).unwrap();
-            master.id = "m".into();
-            master.change_key = Some("ck-0".into());
-            master.event_type = Some(MsgraphEventType::SeriesMaster);
-            self.master = master;
-            FakeResponse::json(201, &self.master)
-        }
-
-        /// The entry as a read hands it over.
-        fn ical(&self) -> String {
-            let exceptions: Vec<&MsgraphEvent> = self.exceptions.iter().collect();
-            self.master.to_ical_series(&exceptions)
-        }
-
-        /// Records one write; the error Graph answers when it names the
-        /// failing or the refusing instance.
-        fn written(
-            &mut self,
-            method: &'static str,
-            id: &str,
-            body: Value,
-        ) -> Result<(), FakeResponse> {
-            self.sent.push((method, id.to_string(), body));
-            if self.failing.as_deref() == Some(id) {
-                let error = json!({"error": {
-                    "code": "InternalServerError",
-                    "message": "Internal server error",
-                }});
-                return Err(FakeResponse::json(500, &error));
-            }
-            if self.refusing.as_deref() == Some(id) {
-                let error = json!({"error": {
-                    "code": "ErrorOccurrenceCrossingBoundary",
-                    "message": "ErrorOccurrenceCrossingBoundary",
-                }});
-                return Err(FakeResponse::json(400, &error));
-            }
-            self.master.change_key = Some(format!("ck-{}", self.sent.len()));
-            Ok(())
-        }
-
-        fn writes(&self) -> Vec<(&'static str, &str)> {
-            self.sent
-                .iter()
-                .map(|(method, id, _)| (*method, id.as_str()))
-                .collect()
-        }
-    }
-
-    fn this(day: &str, edit: Value) -> String {
-        let mut edit = edit;
-        edit["scope"] = json!("this");
-        edit["recurrenceId"] = json!(format!("{}T090000", day.replace('-', "")));
-        edit.to_string()
-    }
-
-    fn moved(day: &str, hour: &str) -> String {
-        let stamp = day.replace('-', "");
-        this(
-            day,
-            json!({
-                "start": {"time": format!("{stamp}T{hour}0000")},
-                "end": {"time": format!("{stamp}T{hour}3000")},
-            }),
-        )
-    }
-
-    #[test]
-    fn an_occurrence_moved_alone_patches_its_instance_alone() {
-        let mut graph = graph();
-        let staged = write(&graph.ical(), &moved("2026-10-19", "10")).unwrap();
-
-        let revision = graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap();
-
-        assert_eq!(graph.writes(), [("PATCH", "m-2026-10-19")]);
-        let body = &graph.sent[0].2;
-        assert_eq!(body["start"]["dateTime"], "2026-10-19T10:00:00");
-        assert_eq!(body["end"]["dateTime"], "2026-10-19T10:30:00");
-        assert!(body.get("subject").is_none(), "{body}");
-        assert!(body.get("recurrence").is_none(), "{body}");
-        assert_eq!(revision.as_deref(), Some("ck-1"));
-        assert_eq!(
-            graph.reads, 1,
-            "the master unwritten, the series read stands"
-        );
-    }
-
-    #[test]
-    fn an_edit_of_the_series_and_one_occurrence_writes_both() {
-        let mut graph = graph();
-        let renamed = write(
-            &graph.ical(),
-            &json!({"scope": "all", "summary": "Renamed"}).to_string(),
-        )
-        .unwrap();
-        let staged = write(&renamed, &moved("2026-10-26", "11")).unwrap();
-
-        graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap();
-
-        assert_eq!(graph.writes(), [("PATCH", "m"), ("PATCH", "m-2026-10-26")]);
-        assert_eq!(graph.sent[0].2["subject"], "Renamed");
-        assert!(graph.sent[0].2.get("start").is_none());
-        assert_eq!(graph.reads, 2, "read again once the master is written");
-    }
-
-    #[test]
-    fn an_occurrence_deleted_alone_deletes_its_instance() {
-        let mut graph = graph();
-        let staged = remove(&graph.ical(), &this("2026-10-26", json!({})))
-            .unwrap()
-            .unwrap();
-
-        graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap();
-
-        assert_eq!(graph.writes(), [("DELETE", "m-2026-10-26")]);
-    }
-
-    #[test]
-    fn an_exception_edited_again_is_patched_from_what_graph_holds() {
-        let mut graph = graph();
-        graph.exceptions = vec![instance("2026-10-12", "10", "Moved")];
-        let staged = write(
-            &graph.ical(),
-            &this("2026-10-12", json!({"summary": "Moved twice"})),
-        )
         .unwrap();
 
-        graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap();
+    let plan = entry_plan("m", &staged, &master, &[], Some("ck-0")).unwrap();
+    assert!(plan.patch.is_none() && plan.occurrences, "{plan:?}");
 
-        assert_eq!(graph.writes(), [("PATCH", "m-2026-10-12")]);
-        assert_eq!(graph.sent[0].2["subject"], "Moved twice");
-        assert!(graph.sent[0].2.get("start").is_none());
-        assert_eq!(graph.listings, 0, "the exception came with the series");
-    }
+    let change = one_change(&master, &[], &staged);
+    let write = instance_write(&master, &[], &plain_window(), &change);
+    assert!(
+        matches!(&write, Some(InstanceWrite::Delete(id)) if id == "m-2026-10-26"),
+        "{write:?}"
+    );
+}
 
-    #[test]
-    fn an_exception_reverted_is_patched_back_to_the_series() {
-        let mut graph = graph();
-        graph.exceptions = vec![instance("2026-10-12", "10", "Moved")];
-        let staged = graph.master.to_ical();
+/// An exception is found among those read with the series, no window
+/// listed, and patched from what Graph holds of it.
+#[test]
+fn an_exception_edited_again_is_patched_from_what_graph_holds() {
+    let master = weekly();
+    let exceptions = [instance("2026-10-12", "10", "Moved")];
+    let staged = write(
+        &series_ical(&master, &exceptions),
+        &this("2026-10-12", json!({"summary": "Moved twice"})),
+    )
+    .unwrap();
 
-        graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap();
+    let change = one_change(&master, &exceptions, &staged);
+    let held = held_instance(&master, &exceptions, &change).unwrap();
+    assert_eq!(held.id, "m-2026-10-12");
+    let Some(InstanceWrite::Patch(_, patch)) = instance_write(&master, &exceptions, &[], &change)
+    else {
+        panic!("the exception is not patched");
+    };
 
-        assert_eq!(graph.writes(), [("PATCH", "m-2026-10-12")]);
-        let body = &graph.sent[0].2;
-        assert_eq!(body["subject"], "Series");
-        assert_eq!(body["start"]["dateTime"], "2026-10-12T09:00:00");
-        assert_eq!(body["end"]["dateTime"], "2026-10-12T10:00:00");
-    }
+    let body = to_value(&patch).unwrap();
+    assert_eq!(body["subject"], "Moved twice");
+    assert!(body.get("start").is_none(), "{body}");
+}
 
-    #[test]
-    fn an_occurrence_graph_refuses_leaves_the_edit_staged() {
-        let mut graph = graph();
-        graph.failing = Some("m-2026-10-19".into());
-        let first = write(&graph.ical(), &moved("2026-10-19", "10")).unwrap();
-        let staged = write(&first, &moved("2026-11-02", "10")).unwrap();
+#[test]
+fn an_exception_reverted_is_patched_back_to_the_series() {
+    let master = weekly();
+    let exceptions = [instance("2026-10-12", "10", "Moved")];
+    let staged = master.to_ical();
 
-        let refused = graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap_err();
+    let change = one_change(&master, &exceptions, &staged);
+    let Some(InstanceWrite::Patch(instance, patch)) =
+        instance_write(&master, &exceptions, &[], &change)
+    else {
+        panic!("the exception is not patched");
+    };
 
-        assert_eq!(refused.status, Some(412), "{}", refused.message);
-        assert_eq!(
-            graph.writes(),
-            [("PATCH", "m-2026-10-19"), ("PATCH", "m-2026-11-02")],
-            "the other occurrence still lands"
-        );
-    }
+    assert_eq!(instance, "m-2026-10-12");
+    let body = to_value(&patch).unwrap();
+    assert_eq!(body["subject"], "Series");
+    assert_eq!(body["start"]["dateTime"], "2026-10-12T09:00:00");
+    assert_eq!(body["end"]["dateTime"], "2026-10-12T10:00:00");
+}
 
-    #[test]
-    fn a_series_moved_on_graph_writes_nothing() {
-        let mut graph = graph();
-        let staged = write(&graph.ical(), &moved("2026-10-19", "10")).unwrap();
-        graph.master.change_key = Some("ck-elsewhere".into());
+/// A removal whose occurrence has no instance is done already; an
+/// override of no occurrence the series has is refused for good.
+#[test]
+fn an_occurrence_without_its_instance_is_gone_or_refused() {
+    let master = weekly();
+    let base = series_ical(&master, &[]);
+    let removed = remove(&base, &this("2026-10-26", json!({})))
+        .unwrap()
+        .unwrap();
+    let change = one_change(&master, &[], &removed);
+    assert!(occurrence_write("m", None, &change).unwrap().is_none());
 
-        let refused = graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap_err();
+    let staged = write(&base, &moved("2026-10-19", "10")).unwrap();
+    let change = one_change(&master, &[], &staged);
+    let refused = occurrence_write("m", None, &change).unwrap_err();
+    assert_eq!(refused.status, Some(REFUSED));
+}
 
-        assert_eq!(refused.status, Some(412));
-        assert!(graph.sent.is_empty());
-    }
+/// An occurrence write Graph answered `status`, beside one that landed,
+/// as the edit answers it.
+fn refused_with(status: u16) -> BridgeError {
+    let failure = BridgeError {
+        message: format!("Graph returned HTTP {status}"),
+        status: Some(status),
+        ..Default::default()
+    };
+    entry_failure("m", parts_failure(vec![failure]).unwrap())
+}
 
-    #[test]
-    fn an_occurrence_graph_refuses_for_good_refuses_the_edit() {
-        let mut graph = graph();
-        graph.refusing = Some("m-2026-10-19".into());
-        let first = write(&graph.ical(), &moved("2026-10-19", "10")).unwrap();
-        let staged = write(&first, &moved("2026-11-02", "10")).unwrap();
+/// An occurrence Graph fails leaves the edit staged (412).
+#[test]
+fn an_occurrence_graph_refuses_leaves_the_edit_staged() {
+    assert_eq!(refused_with(500).status, Some(412));
+    assert_eq!(refused_with(412).status, Some(412));
+}
 
-        let refused = graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap_err();
+#[test]
+fn an_occurrence_graph_refuses_for_good_refuses_the_edit() {
+    let refused = refused_with(400);
 
-        assert_eq!(refused.status, Some(422), "{}", refused.message);
-        assert_eq!(
-            graph.writes(),
-            [("PATCH", "m-2026-10-19"), ("PATCH", "m-2026-11-02")],
-            "the other occurrence still lands"
-        );
-    }
+    assert_eq!(refused.status, Some(REFUSED));
+    assert!(refused.message.contains("for good"), "{}", refused.message);
+}
 
-    #[test]
-    fn a_refusal_beside_a_failure_keeps_the_edit_waiting() {
-        let mut graph = graph();
-        graph.refusing = Some("m-2026-10-19".into());
-        graph.failing = Some("m-2026-11-02".into());
-        let first = write(&graph.ical(), &moved("2026-10-19", "10")).unwrap();
-        let staged = write(&first, &moved("2026-11-02", "10")).unwrap();
+/// The weekly series as a new object, Ada invited: the 26 October
+/// excluded, and an override named by `recurrence_id` moving the 19
+/// October to 10:00.
+fn new_series(recurrence_id: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Pimalaya//Android//EN\r\n\
+         BEGIN:VEVENT\r\nUID:uid-m\r\nDTSTAMP:20261001T080000Z\r\n\
+         DTSTART:20261005T090000Z\r\nDTEND:20261005T100000Z\r\nSUMMARY:Series\r\n\
+         RRULE:FREQ=WEEKLY;COUNT=6\r\nEXDATE:20261026T090000Z\r\n\
+         ORGANIZER:mailto:jane@example.com\r\nATTENDEE:mailto:ada@example.com\r\n\
+         END:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:uid-m\r\nDTSTAMP:20261001T080000Z\r\n{recurrence_id}\r\n\
+         DTSTART:20261019T100000Z\r\nDTEND:20261019T103000Z\r\nSUMMARY:Series\r\n\
+         ORGANIZER:mailto:jane@example.com\r\nATTENDEE:mailto:ada@example.com\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
 
-        let refused = graph
-            .serve(|msgraph| GraphEntry { msgraph, id: "m" }.update(&staged, Some("ck-0")))
-            .unwrap_err();
+/// A series setting occurrences apart is filed whole, its master first
+/// without its attendees; one setting none apart is filed as it is.
+#[test]
+fn a_series_setting_occurrences_apart_is_filed_whole_and_quiet() {
+    let plan = create_plan(&new_series("RECURRENCE-ID:20261019T090000Z")).unwrap();
 
-        assert_eq!(refused.status, Some(412), "{}", refused.message);
-    }
+    assert!(plan.whole);
+    let quiet = plan.quiet.unwrap();
+    assert!(!quiet.contains("ATTENDEE"), "{quiet}");
+    assert!(quiet.contains("EXDATE"), "{quiet}");
 
-    /// The weekly series as a new object, Ada invited: the 26 October
-    /// excluded, and an override named by `recurrence_id` moving the 19
-    /// October to 10:00.
-    fn new_series(recurrence_id: &str) -> String {
-        format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Pimalaya//Android//EN\r\n\
-             BEGIN:VEVENT\r\nUID:uid-m\r\nDTSTAMP:20261001T080000Z\r\n\
-             DTSTART:20261005T090000Z\r\nDTEND:20261005T100000Z\r\nSUMMARY:Series\r\n\
-             RRULE:FREQ=WEEKLY;COUNT=6\r\nEXDATE:20261026T090000Z\r\n\
-             ORGANIZER:mailto:jane@example.com\r\nATTENDEE:mailto:ada@example.com\r\n\
-             END:VEVENT\r\n\
-             BEGIN:VEVENT\r\nUID:uid-m\r\nDTSTAMP:20261001T080000Z\r\n{recurrence_id}\r\n\
-             DTSTART:20261019T100000Z\r\nDTEND:20261019T103000Z\r\nSUMMARY:Series\r\n\
-             ORGANIZER:mailto:jane@example.com\r\nATTENDEE:mailto:ada@example.com\r\n\
-             END:VEVENT\r\nEND:VCALENDAR\r\n"
-        )
-    }
+    let plain = create_plan(&weekly().to_ical()).unwrap();
+    assert!(!plain.whole && plain.quiet.is_none());
+}
 
-    /// A series is created whole: the master without its attendees, its
-    /// occurrences, then its attendees, so they are invited once.
-    #[test]
-    fn a_new_series_is_created_whole_its_attendees_last() {
-        let mut graph = graph();
-        let ical = new_series("RECURRENCE-ID:20261019T090000Z");
+/// An override of this and future occurrences has no instance to
+/// carry it: refused before anything is written.
+#[test]
+fn a_new_series_overriding_this_and_future_is_refused_unwritten() {
+    let ical = new_series("RECURRENCE-ID;RANGE=THISANDFUTURE:20261019T090000Z");
 
-        let created = graph
-            .serve(|mut msgraph| msgraph.create_event("cal", &ical))
-            .unwrap();
+    let refused = create_plan(&ical).err().expect("a refused create");
 
-        assert_eq!(created.id, "m");
-        assert_eq!(
-            graph.writes(),
-            [
-                ("POST", "cal"),
-                ("PATCH", "m-2026-10-19"),
-                ("DELETE", "m-2026-10-26"),
-                ("PATCH", "m"),
-            ]
-        );
-        let body = |index: usize| &graph.sent[index].2;
-        assert!(body(0).get("attendees").is_none(), "{}", body(0));
-        assert_eq!(body(1)["start"]["dateTime"], "2026-10-19T10:00:00");
-        assert!(body(1).get("attendees").is_none(), "{}", body(1));
-        let invited = &body(3)["attendees"][0]["emailAddress"]["address"];
-        assert_eq!(invited, "ada@example.com", "{}", body(3));
-    }
+    assert_eq!(refused.status, Some(REFUSED), "{}", refused.message);
+}
 
-    /// An override of no occurrence the series has refuses the create, the
-    /// master deleted again.
-    #[test]
-    fn a_new_series_overriding_no_occurrence_is_refused_and_deleted() {
-        let mut graph = graph();
-        let ical = new_series("RECURRENCE-ID:20261020T090000Z");
+/// A series created without all its occurrences, deleted again, answers
+/// a refusal when an occurrence was refused for good, 412 otherwise.
+#[test]
+fn a_series_created_without_all_its_occurrences_says_why() {
+    let refused = create_failure("cal", BridgeError::refusal("no instance"));
+    let failed = create_failure(
+        "cal",
+        BridgeError {
+            message: "unavailable".into(),
+            status: Some(503),
+            ..Default::default()
+        },
+    );
 
-        let Err(refused) = graph.serve(|mut msgraph| msgraph.create_event("cal", &ical)) else {
-            panic!("created: {:?}", graph.writes());
-        };
-
-        assert_eq!(refused.status, Some(422), "{}", refused.message);
-        let writes = graph.writes();
-        assert_eq!(writes.first(), Some(&("POST", "cal")));
-        assert_eq!(writes.last(), Some(&("DELETE", "m")));
-        assert!(!writes.contains(&("PATCH", "m")), "nobody invited");
-    }
-
-    /// An override of this and future occurrences has no instance to
-    /// carry it: refused before anything is written.
-    #[test]
-    fn a_new_series_overriding_this_and_future_is_refused_unwritten() {
-        let mut graph = graph();
-        let ical = new_series("RECURRENCE-ID;RANGE=THISANDFUTURE:20261019T090000Z");
-
-        let Err(refused) = graph.serve(|mut msgraph| msgraph.create_event("cal", &ical)) else {
-            panic!("created: {:?}", graph.writes());
-        };
-
-        assert_eq!(refused.status, Some(422), "{}", refused.message);
-        assert!(graph.sent.is_empty(), "{:?}", graph.writes());
-    }
+    assert_eq!(refused.status, Some(REFUSED));
+    assert!(
+        refused.message.contains("deleted again"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(failed.status, Some(412));
 }
 
 /// A delete of an event Graph no longer holds, read gone (404, 410) or
 /// answered gone, is done: nothing is left to delete.
 #[test]
 fn a_delete_of_an_event_already_gone_is_done() {
-    use crate::client::{
-        Client,
-        fake::{FakeRequest, FakeResponse, FakeServer},
+    let gone = |status| BridgeError {
+        message: "gone".into(),
+        status: Some(status),
+        ..Default::default()
     };
 
-    let mut answered = Vec::new();
-    for (read, delete) in [(404, 204), (410, 204), (200, 404), (200, 410)] {
-        let mut deletes = 0;
-        let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-            let gone = json!({"error": {"code": "ErrorItemNotFound", "message": "gone"}});
-            match request.method.as_str() {
-                "GET" if read != 200 => FakeResponse::json(read, &gone),
-                "GET" => FakeResponse::json(200, &json!({"id": "m", "changeKey": "k1"})),
-                "DELETE" => {
-                    deletes += 1;
-                    match delete {
-                        204 => FakeResponse::empty(204),
-                        status => FakeResponse::json(status, &gone),
-                    }
-                }
-                other => panic!("unexpected {other}"),
-            }
-        }));
-        let deleted = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .delete_event("m", Some("k1"));
-        drop(client);
-        let deleted = deleted.map_err(|err| err.status);
-        answered.push((read, delete, deleted, deletes));
-    }
-
+    assert!(delete_read("m", Err(gone(404))).unwrap().is_none());
+    assert!(delete_read("m", Err(gone(410))).unwrap().is_none());
+    assert!(delete_read("m", Ok(lone("m"))).unwrap().is_some());
     assert_eq!(
-        answered,
-        [
-            (404, 204, Ok(()), 0),
-            (410, 204, Ok(()), 0),
-            (200, 404, Ok(()), 1),
-            (200, 410, Ok(()), 1)
-        ]
+        delete_read("m", Err(gone(500))).unwrap_err().status,
+        Some(500)
     );
+
+    assert!(deleted(Err(gone(404))).is_ok());
+    assert!(deleted(Err(gone(410))).is_ok());
+    assert!(deleted(Ok(())).is_ok());
+    assert_eq!(deleted(Err(gone(412))).unwrap_err().status, Some(412));
 }

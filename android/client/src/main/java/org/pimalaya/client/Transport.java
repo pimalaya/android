@@ -47,21 +47,24 @@ public final class Transport implements AutoCloseable {
     private static boolean waitsStopped;
 
     private final Map<String, Connection> connections = new HashMap<>();
-    private final byte[] buffer = new byte[16 * 1024];
     private int losses;
 
     /**
-     * Reads the next chunk from the URL's stream; empty signals EOF.
+     * Reads at most {@code max} bytes, at least one, from the URL's stream
+     * into the start of {@code into}: how many came, 0 at its end.
      *
      * <p>A connection that failed, timed out or ended is dropped: a read
      * that timed out leaves its answer on the way, and the next request
      * must never read it as its own.
      */
-    public byte[] read(String url) throws IOException {
+    public int read(String url, byte[] into, int max) throws IOException {
+        if (max <= 0) {
+            throw new IllegalArgumentException("A read asks for at least one byte");
+        }
         Connection connection = connect(url);
         int read;
         try {
-            read = connection.input.read(buffer);
+            read = connection.input.read(into, 0, max);
         } catch (IOException failure) {
             lose(url);
             throw failure;
@@ -69,12 +72,9 @@ public final class Transport implements AutoCloseable {
 
         if (read <= 0) {
             lose(url);
-            return new byte[0];
+            return 0;
         }
-
-        byte[] chunk = new byte[read];
-        System.arraycopy(buffer, 0, chunk, 0, read);
-        return chunk;
+        return read;
     }
 
     /**

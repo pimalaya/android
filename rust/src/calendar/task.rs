@@ -16,7 +16,7 @@ use ical::{
     value::{IcalValue, binary::IcalBinary},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, from_str};
 
 use crate::{
     calendar::{
@@ -106,7 +106,7 @@ pub struct TaskRow {
 /// One call for a whole list, rather than one per row: an object that is
 /// not a to-do, or does not parse, is not a task and is left out.
 pub fn tasks(objects: &str) -> Result<Vec<TaskRow>, BridgeError> {
-    let objects: Vec<TaskObject> = serde_json::from_str(objects).map_err(|err| err.to_string())?;
+    let objects: Vec<TaskObject> = from_str(objects).map_err(|err| err.to_string())?;
 
     Ok(objects
         .into_iter()
@@ -389,8 +389,8 @@ impl Named<'_> {
 /// time's offset in the object's own `VTIMEZONE`. A page reads them off the
 /// body ([`task`]).
 pub fn tasks_of(rows: &str, categories: &str) -> Result<Vec<TaskRow>, BridgeError> {
-    let rows: Table = serde_json::from_str(rows).map_err(|err| err.to_string())?;
-    let categories: Table = serde_json::from_str(categories).map_err(|err| err.to_string())?;
+    let rows: Table = from_str(rows).map_err(|err| err.to_string())?;
+    let categories: Table = from_str(categories).map_err(|err| err.to_string())?;
 
     let mut listed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for category in categories.named() {
@@ -481,7 +481,17 @@ fn stamp(instant: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::calendar::{edit::write, task::*, tests::object, zone::EventTimeKind};
+    use serde_json::json;
+
+    use crate::calendar::{
+        edit::{EventDraft, create, write},
+        task::*,
+        zone::EventTimeKind,
+    };
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
 
     /// A to-do read off its summary row reads as its body would, but for
     /// what no summary holds: its state and categories from its category
@@ -710,7 +720,7 @@ mod tests {
 
     #[test]
     fn a_capture_states_when_it_was_captured() {
-        let draft = crate::calendar::edit::EventDraft {
+        let draft = EventDraft {
             component: "VTODO",
             uid: "10",
             stamp: "20261028T090000Z",
@@ -719,7 +729,7 @@ mod tests {
             vtimezone: "",
         };
 
-        let ical = crate::calendar::edit::create(&draft).unwrap();
+        let ical = create(&draft).unwrap();
 
         assert!(ical.contains("DTSTAMP:20261028T090000Z\r\nCREATED:20261028T090000Z\r\n"));
         assert_eq!(task(&ical).unwrap().unwrap().created, "20261028T090000Z");
@@ -736,7 +746,7 @@ mod tests {
     fn a_listing_keeps_the_todos_under_their_keys() {
         let todo = object("BEGIN:VTODO\r\nUID:5\r\nEND:VTODO\r\n");
         let event = object("BEGIN:VEVENT\r\nUID:6\r\nDTSTART:20261027T090000\r\nEND:VEVENT\r\n");
-        let objects = serde_json::json!([
+        let objects = json!([
             {"key": "a", "ical": todo},
             {"key": "b", "ical": event},
             {"key": "c", "ical": "not a calendar"},
@@ -753,7 +763,7 @@ mod tests {
     fn an_edit_writes_every_gtd_field_and_reads_it_back() {
         let ical =
             object("BEGIN:VTODO\r\nUID:7\r\nSUMMARY:Feedback\r\nX-VENDOR:keep\r\nEND:VTODO\r\n");
-        let edit = serde_json::json!({
+        let edit = json!({
             "gtd": "waiting",
             "parent": "project-1",
             "categories": "@computer, @phone",
@@ -809,7 +819,7 @@ mod tests {
 
     #[test]
     fn a_capture_is_a_todo_with_no_date() {
-        let draft = crate::calendar::edit::EventDraft {
+        let draft = EventDraft {
             component: "VTODO",
             uid: "10",
             stamp: "20261027T090000Z",
@@ -818,12 +828,12 @@ mod tests {
             vtimezone: "",
         };
 
-        let ical = crate::calendar::edit::create(&draft).unwrap();
+        let ical = create(&draft).unwrap();
 
         assert!(!ical.contains("DTSTART"));
         assert!(task(&ical).unwrap().is_some());
         assert!(
-            crate::calendar::edit::create(&crate::calendar::edit::EventDraft {
+            create(&EventDraft {
                 component: "VEVENT",
                 ..draft
             })

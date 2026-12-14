@@ -23,7 +23,7 @@ use jni::{
     objects::JClass,
     sys::{JNI_VERSION_1_6, JavaVM, jboolean, jint},
 };
-use log::{Level, LevelFilter, Log, Metadata, Record};
+use log::{Level, LevelFilter, Log, Metadata, Record, set_logger, set_max_level};
 use simd_cpu::SimdCpu;
 
 use crate::ffi::ErrorReply;
@@ -48,8 +48,8 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(_vm: *mut JavaVM, _reserved: *mut c_void) -> jint {
     let _ = catch_unwind(|| {
-        if log::set_logger(&LOGGER).is_ok() {
-            log::set_max_level(LevelFilter::Warn);
+        if set_logger(&LOGGER).is_ok() {
+            set_max_level(LevelFilter::Warn);
         }
         let _ = SimdCpu::install_detected();
     });
@@ -65,7 +65,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_debugLogs<'local>(
 ) {
     env.with_env(|_| -> Result<(), Error> {
         VERBOSE.store(on, Ordering::Relaxed);
-        log::set_max_level(match on {
+        set_max_level(match on {
             true => LevelFilter::Debug,
             false => LevelFilter::Warn,
         });

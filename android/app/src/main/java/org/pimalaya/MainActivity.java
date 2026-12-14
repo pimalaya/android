@@ -1525,7 +1525,7 @@ public class MainActivity extends Host
      * The agenda's and the Tasks list's pull ({@link
      * SyncCoordinator#syncCalendars}).
      */
-    void syncCalendars() {
+    private void syncCalendars() {
         sync.syncCalendars();
     }
 
@@ -1558,12 +1558,12 @@ public class MainActivity extends Host
     }
 
     /** The contacts list's pull ({@link SyncCoordinator#syncContacts}). */
-    void syncContacts() {
+    private void syncContacts() {
         sync.syncContacts();
     }
 
     /** The drawer's sync of every domain ({@link SyncCoordinator#syncAll}). */
-    void syncAll() {
+    private void syncAll() {
         sync.syncAll();
     }
 

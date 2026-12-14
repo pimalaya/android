@@ -14,8 +14,9 @@ ignore = [
 multiple-versions = "warn"
 
 [sources]
-# crates.io only: no git source, no other registry.
+# crates.io, and the pimalaya organisation for the family's git pins.
 allow-git = []
+allow-org = { github = ["pimalaya"] }
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 unknown-git = "deny"
 unknown-registry = "deny"

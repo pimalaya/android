@@ -1,23 +1,34 @@
 //! # JMAP mail tests
 //!
-//! The JMAP mail verbs: a send through Drafts to Sent over a fake account,
-//! delta projection, `Email/set` arguments and refusals, blob download URLs.
-//!
-//! The fake answers the requests a submission sends (RFC 8621 sections
-//! 4.8, 6.1, 7.5 and RFC 8620 section 6.1) the way a server does where it
-//! matters here, and records what it was asked.
+//! The JMAP mail decisions over hand-built answers: what a send goes by,
+//! its submission's arguments and outcome, delta projection, the round
+//! and enumeration queries, the roster, `Email/set` arguments and
+//! refusals, blob download URLs. The send's order of calls is
+//! [`crate::mail::jmap::send`]'s, tested there.
 
+use std::collections::BTreeMap;
+
+use io_jmap::{
+    rfc8620::{get::JmapUnparsed, session::JmapSession},
+    rfc8621::{
+        email::{JmapEmail, import::JmapEmailImportItemError, set::JmapEmailSetItemError},
+        email_submission::set::{JmapEmailSubmissionSetError, JmapEmailSubmissionSetOutput},
+        identity::JmapIdentity,
+        mailbox::JmapMailbox,
+    },
+};
 use io_pimdir::summary::{PimdirSummary, mail::derive_meta};
-use secrecy::SecretString;
-use serde_json::{Map, Value, from_value, json, to_value};
+use serde_json::{Value, from_str, from_value, json, to_value};
 
 use crate::{
-    client::{
-        Auth, Client,
-        fake::{FakeRequest, FakeResponse, FakeServer, jmap_session},
+    error::{BridgeError, REFUSED, converged},
+    mail::{
+        SendFailure,
+        compose::envelope,
+        jmap::*,
+        jmap_step::JmapDelta,
+        listing::{MailPage, Named, Scope},
     },
-    error::REFUSED,
-    mail::{jmap::*, listing::Named},
 };
 
 /// A message to Ada, copying Bob, blind to Carol.
@@ -30,27 +41,27 @@ const MESSAGE: &str = "From: Jane <jane@example.com>\r\n\
     \r\n\
     Hello\r\n";
 
+/// A session serving `capabilities`, its primary accounts `primary`.
+fn jmap_session(capabilities: Value, primary: Value) -> JmapSession {
+    from_value(json!({
+        "username": "jane@example.com",
+        "accounts": {},
+        "primaryAccounts": primary,
+        "capabilities": capabilities,
+        "apiUrl": "https://api.example.com/jmap/",
+        "downloadUrl": "",
+        "uploadUrl": "",
+        "eventSourceUrl": "",
+        "state": "s1",
+    }))
+    .unwrap()
+}
+
 /// A session whose mail account is `u42`, downloading from `template`.
 fn session(template: &str) -> JmapSession {
     let mut session = jmap_session(json!({}), json!({ "urn:ietf:params:jmap:mail": "u42" }));
     session.download_url = template.to_string();
     session
-}
-
-/// A JMAP mail account, and what a submission asked of it.
-struct FakeMail {
-    identities: Vec<JmapIdentity>,
-    mailboxes: Vec<(String, String, String)>,
-    uploaded: Vec<Vec<u8>>,
-    imported: Vec<(String, String)>,
-    submitted: Vec<Value>,
-    destroyed: Vec<String>,
-    /// The error the import answers the message with.
-    import_refusal: Option<Value>,
-    /// The error the submission answers the message with.
-    refusal: Option<Value>,
-    /// Whether the submission's answer never comes.
-    lost: bool,
 }
 
 fn identity(id: &str, email: &str) -> JmapIdentity {
@@ -61,317 +72,21 @@ fn mailbox(id: &str, role: &str) -> (String, String, String) {
     (id.into(), id.into(), role.into())
 }
 
-fn account() -> FakeMail {
-    FakeMail {
-        identities: vec![
-            identity("i0", "other@example.com"),
-            identity("i1", "Jane@Example.com"),
-        ],
-        mailboxes: vec![
-            mailbox("mb-inbox", "inbox"),
-            mailbox("mb-drafts", "drafts"),
-            mailbox("mb-sent", "sent"),
-        ],
-        uploaded: Vec::new(),
-        imported: Vec::new(),
-        submitted: Vec::new(),
-        destroyed: Vec::new(),
-        import_refusal: None,
-        refusal: None,
-        lost: false,
-    }
+/// The account's identities: none sends as Jane but by case.
+fn identities() -> Vec<JmapIdentity> {
+    vec![
+        identity("i0", "other@example.com"),
+        identity("i1", "Jane@Example.com"),
+    ]
 }
 
-impl FakeMail {
-    /// Sends `raw` over this account, the server taking `max_upload` bytes
-    /// at most.
-    fn send(&mut self, raw: &[u8], max_upload: Option<u64>) -> Result<(), BridgeError> {
-        let mut client = Client::new(FakeServer::new(|request| self.answer(request)));
-        let mut jmap = Jmap {
-            client: &mut client,
-            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-            auth: Auth::Bearer("token"),
-        };
-        let mut session = session("");
-        session.upload_url = "https://api.example.com/jmap/upload/{accountId}/".into();
-        let mut calls = JmapCalls {
-            jmap: &mut jmap,
-            session,
-            auth: SecretString::from("Bearer token"),
-        };
-        calls
-            .send(&crate::mail::compose::envelope(raw)?, max_upload)
-            .map_err(|failed| failed.error)
-    }
-
-    /// Answers one request: a blob upload (RFC 8620 section 6.1), or one
-    /// JMAP API request, its method calls in order (RFC 8620 section 3.4).
-    fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-        assert_eq!(request.header("Authorization"), Some("Bearer token"));
-        match (request.method.as_str(), request.path.as_str()) {
-            ("POST", "/jmap/upload/u42/") => {
-                assert_eq!(request.header("Content-Type"), Some("message/rfc822"));
-                self.uploaded.push(request.body.clone());
-                let blob = json!({
-                    "accountId": "u42",
-                    "blobId": "blob1",
-                    "type": "message/rfc822",
-                    "size": request.body.len(),
-                });
-                FakeResponse::json(201, &blob)
-            }
-            ("POST", "/jmap/") => {
-                let calls: Vec<(String, Map<String, Value>, String)> =
-                    from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-                let mut responses = Vec::new();
-                for (name, mut args, id) in calls {
-                    assert_eq!(args.remove("accountId"), Some(json!("u42")));
-                    let (name, result) = match name.as_str() {
-                        "Identity/get" => ("Identity/get", self.identities_get()),
-                        "Mailbox/get" => ("Mailbox/get", self.mailboxes_get()),
-                        "Email/import" => ("Email/import", self.import(&args)),
-                        "EmailSubmission/set" if self.lost => {
-                            self.submitted.push(Value::Object(args));
-                            return FakeResponse::lost();
-                        }
-                        "EmailSubmission/set" => {
-                            self.submitted.push(Value::Object(args));
-                            ("EmailSubmission/set", self.submission())
-                        }
-                        "Email/set" => ("Email/set", self.destroy(&args)),
-                        other => panic!("unexpected method {other}"),
-                    };
-                    responses.push(json!([name, result, id]));
-                }
-                let body = json!({ "methodResponses": responses, "sessionState": "s1" });
-                FakeResponse::json(200, &body)
-            }
-            other => panic!("unexpected request {other:?}"),
-        }
-    }
-
-    /// The `Identity/get` response: every identity.
-    fn identities_get(&self) -> Value {
-        json!({
-            "accountId": "u42",
-            "state": "i1",
-            "list": self.identities,
-            "notFound": [],
-        })
-    }
-
-    /// The `Mailbox/get` response: every mailbox, named by its path.
-    fn mailboxes_get(&self) -> Value {
-        let list: Vec<Value> = self
-            .mailboxes
-            .iter()
-            .map(|(id, path, role)| json!({ "id": id, "name": path, "role": role }))
-            .collect();
-        json!({ "accountId": "u42", "state": "m1", "list": list, "notFound": [] })
-    }
-
-    /// The `Email/import` response of the one email imported, `m0`.
-    fn import(&mut self, args: &Map<String, Value>) -> Value {
-        let import = &args["emails"]["m0"];
-        let drafts = import["mailboxIds"].as_object().unwrap();
-        assert_eq!(drafts.len(), 1);
-        let drafts = drafts.keys().next().unwrap();
-        let blob = import["blobId"].as_str().unwrap();
-        self.imported.push((blob.into(), drafts.clone()));
-
-        let mut result = json!({ "accountId": "u42", "oldState": "e1", "newState": "e2" });
-        match self.import_refusal.clone() {
-            Some(refusal) => result["notCreated"] = json!({ "m0": refusal }),
-            None => {
-                result["created"] = json!({ "m0": {
-                    "id": "email1",
-                    "blobId": blob,
-                    "threadId": "t1",
-                    "size": 120,
-                } })
-            }
-        }
-        result
-    }
-
-    /// The `EmailSubmission/set` response of the one submission, `s0`.
-    fn submission(&self) -> Value {
-        let mut result = json!({ "accountId": "u42", "oldState": "u1", "newState": "u2" });
-        match self.refusal.clone() {
-            Some(refusal) => result["notCreated"] = json!({ "s0": refusal }),
-            None => result["created"] = json!({ "s0": { "id": "sub1" } }),
-        }
-        result
-    }
-
-    /// The `Email/set` response destroying what it names.
-    fn destroy(&mut self, args: &Map<String, Value>) -> Value {
-        let destroyed: Vec<String> = from_value(args["destroy"].clone()).unwrap();
-        self.destroyed.extend(destroyed.iter().cloned());
-        json!({
-            "accountId": "u42",
-            "oldState": "e2",
-            "newState": "e3",
-            "destroyed": destroyed,
-        })
-    }
-}
-
-#[test]
-fn a_message_goes_through_drafts_to_sent_with_its_blind_copy_in_the_envelope() {
-    let mut mail = account();
-
-    mail.send(MESSAGE.as_bytes(), None).unwrap();
-
-    let uploaded = String::from_utf8(mail.uploaded[0].clone()).unwrap();
-    assert!(!uploaded.contains("Bcc"), "{uploaded}");
-    assert!(uploaded.contains("Message-ID: <m1@example.com>"));
-    assert_eq!(mail.imported, [("blob1".into(), "mb-drafts".into())]);
-    assert_eq!(
-        mail.submitted,
-        [json!({
-            "create": { "s0": {
-                "identityId": "i1",
-                "emailId": "email1",
-                "envelope": {
-                    "mailFrom": { "email": "jane@example.com", "parameters": null },
-                    "rcptTo": [
-                        { "email": "ada@example.com", "parameters": null },
-                        { "email": "bob@example.com", "parameters": null },
-                        { "email": "carol@example.com", "parameters": null },
-                    ],
-                },
-            } },
-            "onSuccessUpdateEmail": { "#s0": {
-                "mailboxIds/mb-drafts": null,
-                "mailboxIds/mb-sent": true,
-                "keywords/$draft": null,
-            } },
-        })]
-    );
-    assert!(mail.destroyed.is_empty());
-}
-
-#[test]
-fn an_account_with_no_sent_mailbox_keeps_no_copy() {
-    let mut mail = account();
-    mail.mailboxes.retain(|(_, _, role)| role != "sent");
-
-    mail.send(MESSAGE.as_bytes(), None).unwrap();
-
-    assert_eq!(mail.submitted[0]["onSuccessDestroyEmail"], json!(["#s0"]));
-    assert!(mail.submitted[0].get("onSuccessUpdateEmail").is_none());
-}
-
-#[test]
-fn a_wildcard_identity_sends_as_any_address_of_its_domain() {
-    let mut mail = account();
-    mail.identities = vec![identity("i9", "*@example.com")];
-
-    mail.send(MESSAGE.as_bytes(), None).unwrap();
-
-    assert_eq!(mail.submitted[0]["create"]["s0"]["identityId"], "i9");
-}
-
-#[test]
-fn a_sender_the_server_refuses_is_refused_for_good_and_its_draft_destroyed() {
-    let mut mail = account();
-    mail.refusal = Some(json!({ "type": "forbiddenFrom", "description": "Not yours" }));
-
-    let refused = mail.send(MESSAGE.as_bytes(), None).unwrap_err();
-
-    assert_eq!(refused.status, Some(REFUSED));
-    assert_eq!(
-        refused.message,
-        "The server refused to send the message: JMAP forbiddenFrom: Not yours"
-    );
-    assert_eq!(mail.destroyed, ["email1"]);
-}
-
-#[test]
-fn a_rate_limit_waits_for_the_next_drain() {
-    let mut mail = account();
-    mail.refusal = Some(json!({ "type": "rateLimit" }));
-
-    let failed = mail.send(MESSAGE.as_bytes(), None).unwrap_err();
-
-    assert_eq!(failed.status, None);
-    assert_eq!(
-        mail.destroyed,
-        ["email1"],
-        "the next drain imports it again"
-    );
-}
-
-#[test]
-fn a_submission_whose_answer_never_came_keeps_its_draft() {
-    let mut mail = account();
-    mail.lost = true;
-
-    let failed = mail.send(MESSAGE.as_bytes(), None).unwrap_err();
-
-    assert_eq!(failed.status, None);
-    assert!(
-        mail.destroyed.is_empty(),
-        "the server may have sent it and filed it in Sent already"
-    );
-}
-
-#[test]
-fn an_import_the_server_refuses_is_refused_for_good() {
-    let mut mail = account();
-    mail.import_refusal = Some(json!({ "type": "invalidEmail" }));
-
-    let refused = mail.send(MESSAGE.as_bytes(), None).unwrap_err();
-
-    assert_eq!(refused.status, Some(REFUSED));
-    assert!(mail.submitted.is_empty());
-}
-
-#[test]
-fn what_no_pass_changes_is_refused_before_anything_is_written() {
-    let mut nobody = account();
-    nobody.identities = vec![identity("i0", "other@example.com")];
-    let mut no_drafts = account();
-    no_drafts.mailboxes.retain(|(_, _, role)| role != "drafts");
-    let mut too_large = account();
-
-    let refusals = [
-        nobody.send(MESSAGE.as_bytes(), None).unwrap_err(),
-        no_drafts.send(MESSAGE.as_bytes(), None).unwrap_err(),
-        too_large.send(MESSAGE.as_bytes(), Some(10)).unwrap_err(),
-    ];
-
-    for refused in &refusals {
-        assert_eq!(refused.status, Some(REFUSED), "{}", refused.message);
-    }
-    for mail in [nobody, no_drafts, too_large] {
-        assert!(mail.uploaded.is_empty());
-    }
-}
-
-/// A request refused whole keeps its status, named as a JMAP problem or
-/// not: its 401 is what renews the token.
-#[test]
-fn a_request_refused_as_a_jmap_problem_keeps_its_status() {
-    let problem = json!({"type": "urn:ietf:params:jmap:error:notRequest", "status": 401});
-    for body in [json!({}), problem] {
-        let refuse = |_: &FakeRequest| FakeResponse::json(401, &body);
-        let mut client = Client::new(FakeServer::new(refuse));
-        let mut jmap = Jmap {
-            client: &mut client,
-            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-            auth: Auth::Bearer("token"),
-        };
-        let mut calls = JmapCalls {
-            jmap: &mut jmap,
-            session: session(""),
-            auth: SecretString::from("Bearer token"),
-        };
-
-        let err = calls.identities().unwrap_err();
-        assert_eq!(err.status, Some(401), "{}", err.message);
-    }
+/// The account's mailboxes, by role.
+fn mailboxes() -> Vec<(String, String, String)> {
+    vec![
+        mailbox("mb-inbox", "inbox"),
+        mailbox("mb-drafts", "drafts"),
+        mailbox("mb-sent", "sent"),
+    ]
 }
 
 /// One email of a mail delta, filed in `mailboxes`.
@@ -481,181 +196,6 @@ fn a_delete_destroys() {
     assert_eq!(args, json!({ "destroy": ["m1"] }));
 }
 
-/// What `mailbox_ids` reads of a mailbox listing `held`, two ids a page,
-/// each `Email/query` stating `total` when some, and the positions queried.
-fn mailbox_ids_over(
-    held: &[String],
-    total: Option<usize>,
-) -> (Result<Option<Vec<String>>, BridgeError>, Vec<usize>) {
-    let mut queries = Vec::new();
-    let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-        let calls: Vec<(String, Map<String, Value>, String)> =
-            from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-        let (name, args, id) = calls.into_iter().next().unwrap();
-        assert_eq!(name, "Email/query", "ids alone, no Email/get");
-        assert_eq!(args["filter"], json!({ "inMailbox": "mb-inbox" }));
-        assert_eq!(args["calculateTotal"], true);
-        let position = args["position"].as_u64().unwrap() as usize;
-        let limit = args["limit"].as_u64().unwrap() as usize;
-        queries.push(position);
-        let ids: Vec<&String> = held.iter().skip(position).take(limit).collect();
-        let mut result = json!({
-            "accountId": "u42",
-            "queryState": "q1",
-            "canCalculateChanges": false,
-            "position": position,
-            "ids": ids,
-        });
-        if let Some(total) = total {
-            result["total"] = json!(total);
-        }
-        let body =
-            json!({ "methodResponses": [["Email/query", result, id]], "sessionState": "s1" });
-        FakeResponse::json(200, &body)
-    }));
-    let mut jmap = Jmap {
-        client: &mut client,
-        session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-        auth: Auth::Bearer("token"),
-    };
-    let api_url = Url::parse("https://api.example.com/jmap/").unwrap();
-    let ids = jmap.mailbox_ids(
-        &session(""),
-        &SecretString::from("Bearer token"),
-        &api_url,
-        "mb-inbox",
-        2,
-    );
-    drop(jmap);
-    drop(client);
-    (ids, queries)
-}
-
-/// A narrowed round's enumeration: `Email/query` filtered by the mailbox
-/// alone, no date, ids only, paged by position until the total is read
-/// (SYNC §4).
-#[test]
-fn a_mailboxs_every_id_is_queried_by_the_mailbox_alone() {
-    let held: Vec<String> = (0..5).map(|index| format!("e{index}")).collect();
-
-    let (ids, queries) = mailbox_ids_over(&held, Some(held.len()));
-
-    assert_eq!(ids.unwrap(), Some(held));
-    assert_eq!(queries, [0, 2, 4], "a query per page of two");
-}
-
-/// A server states `total` only when asked (RFC 8620 §5.5), so an answer
-/// stating none ends nothing: the enumeration reads on to an empty page.
-#[test]
-fn an_enumeration_stating_no_total_reads_every_page() {
-    let held: Vec<String> = (0..5).map(|index| format!("e{index}")).collect();
-
-    let (ids, _) = mailbox_ids_over(&held, None);
-
-    assert_eq!(ids.unwrap(), Some(held), "past the first page");
-}
-
-/// An enumeration ending short of the total its server states lacks members
-/// the mailbox holds, so it is handed as none (SYNC §5).
-#[test]
-fn an_enumeration_short_of_its_total_is_none() {
-    let held: Vec<String> = (0..3).map(|index| format!("e{index}")).collect();
-
-    let (ids, queries) = mailbox_ids_over(&held, Some(5));
-
-    assert_eq!(ids.unwrap(), None);
-    assert_eq!(queries, [0, 2, 3], "an empty page at the third");
-}
-
-/// A mailbox io-jmap could not read is no mailbox gone: a roster leaving it
-/// out would retire its collection, so the roster is refused.
-#[test]
-fn a_roster_holding_a_mailbox_unread_is_refused() {
-    let list = |garbled: bool| {
-        let mut list = vec![json!({ "id": "mb-inbox", "name": "Inbox", "role": "inbox" })];
-        if garbled {
-            list.push(json!({ "id": "mb-odd", "name": 42 }));
-        }
-        list
-    };
-    let roster = |garbled: bool| {
-        let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-            let calls: Vec<(String, Map<String, Value>, String)> =
-                from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-            let (name, _, id) = calls.into_iter().next().unwrap();
-            assert_eq!(name, "Mailbox/get");
-            let result = json!({
-                "accountId": "u42",
-                "state": "m1",
-                "list": list(garbled),
-                "notFound": [],
-            });
-            let body =
-                json!({ "methodResponses": [["Mailbox/get", result, id]], "sessionState": "s1" });
-            FakeResponse::json(200, &body)
-        }));
-        let mut jmap = Jmap {
-            client: &mut client,
-            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-            auth: Auth::Bearer("token"),
-        };
-        let api_url = Url::parse("https://api.example.com/jmap/").unwrap();
-        jmap.list_mailboxes(&session(""), &SecretString::from("Bearer token"), &api_url)
-    };
-
-    assert_eq!(roster(false).unwrap().len(), 1);
-    let err = roster(true).unwrap_err();
-    assert!(
-        err.message
-            .starts_with("JMAP Mailbox/get is not whole, objects unread: 1"),
-        "{}",
-        err.message
-    );
-}
-
-/// A `/` or a `%` in a mailbox's own name is escaped in its path, so a
-/// top-level `A/B` and the child `B` of `A` are two collections.
-#[test]
-fn a_slash_in_a_mailboxs_own_name_keys_a_collection_of_its_own() {
-    let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-        let calls: Vec<(String, Map<String, Value>, String)> =
-            from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-        let (_, _, id) = calls.into_iter().next().unwrap();
-        let result = json!({
-            "accountId": "u42",
-            "state": "m1",
-            "list": [
-                { "id": "ab", "name": "A/B" },
-                { "id": "a", "name": "A" },
-                { "id": "b", "name": "B", "parentId": "a" },
-                { "id": "pc", "name": "100%" },
-            ],
-            "notFound": [],
-        });
-        let body =
-            json!({ "methodResponses": [["Mailbox/get", result, id]], "sessionState": "s1" });
-        FakeResponse::json(200, &body)
-    }));
-    let mut jmap = Jmap {
-        client: &mut client,
-        session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-        auth: Auth::Bearer("token"),
-    };
-    let api_url = Url::parse("https://api.example.com/jmap/").unwrap();
-    let roster = jmap
-        .list_mailboxes(&session(""), &SecretString::from("Bearer token"), &api_url)
-        .unwrap();
-
-    let paths: Vec<(&str, &str)> = roster
-        .iter()
-        .map(|(id, path, _)| (id.as_str(), path.as_str()))
-        .collect();
-    assert_eq!(
-        paths,
-        [("a", "A"), ("ab", "A%2FB"), ("b", "A/B"), ("pc", "100%25")]
-    );
-}
-
 /// A message is named from its raw header fields by the derivation a body
 /// is read with (STORAGE Annex A.1), never from what the server parsed: a
 /// `Date` in a military zone, a `Message-ID` with a comment and a subject
@@ -708,119 +248,331 @@ fn a_message_is_named_from_its_header_bytes() {
     let named = &page.items[0];
     assert_eq!(named.link_id, expected.link_id);
     assert_eq!(
-        serde_json::to_value(&named.summary).unwrap(),
-        serde_json::to_value(&expected.summary).unwrap(),
+        to_value(&named.summary).unwrap(),
+        to_value(&expected.summary).unwrap(),
     );
-    let summary = serde_json::to_value(&named.summary).unwrap();
+    let summary = to_value(&named.summary).unwrap();
     assert_eq!(summary["title"], "=?utf-8?q?x?=");
 }
 
-/// A band round over a mailbox holding a message dated in the band and
-/// received three days after its `Date`, past the band's ceiling and its
-/// margin: listed, `Email/query` bounded by the floor alone.
+/// The plan of a send from Jane: her identity, Drafts and Sent.
+fn plan(sent: Option<&str>) -> SendPlan {
+    SendPlan {
+        identity: "i1".into(),
+        drafts: "mb-drafts".into(),
+        sent: sent.map(String::from),
+    }
+}
+
+/// The recipients of [`MESSAGE`], the blind one among them.
+fn recipients() -> Vec<String> {
+    envelope(MESSAGE.as_bytes()).unwrap().recipients
+}
+
+/// The submission sends as the plan's identity to every recipient, the
+/// blind one in the envelope, then files the draft in Sent.
+#[test]
+fn a_submission_names_its_identity_its_blind_copy_and_files_in_sent() {
+    let args = submission_args(
+        &plan(Some("mb-sent")),
+        "email1",
+        "jane@example.com",
+        &recipients(),
+    );
+
+    assert_eq!(
+        to_value(args).unwrap(),
+        json!({
+            "create": { "s0": {
+                "identityId": "i1",
+                "emailId": "email1",
+                "envelope": {
+                    "mailFrom": { "email": "jane@example.com", "parameters": null },
+                    "rcptTo": [
+                        { "email": "ada@example.com", "parameters": null },
+                        { "email": "bob@example.com", "parameters": null },
+                        { "email": "carol@example.com", "parameters": null },
+                    ],
+                },
+            } },
+            "onSuccessUpdateEmail": { "#s0": {
+                "mailboxIds/mb-drafts": null,
+                "mailboxIds/mb-sent": true,
+                "keywords/$draft": null,
+            } },
+        })
+    );
+}
+
+#[test]
+fn an_account_with_no_sent_mailbox_keeps_no_copy() {
+    let args = submission_args(&plan(None), "email1", "jane@example.com", &recipients());
+    let args = to_value(args).unwrap();
+
+    assert_eq!(args["onSuccessDestroyEmail"], json!(["#s0"]));
+    assert!(args.get("onSuccessUpdateEmail").is_none());
+}
+
+#[test]
+fn a_wildcard_identity_sends_as_any_address_of_its_domain() {
+    let wildcard = vec![identity("i9", "*@example.com")];
+
+    assert_eq!(
+        sender_identity(&wildcard, "jane@example.com").unwrap(),
+        "i9"
+    );
+    assert_eq!(
+        sender_identity(&identities(), "jane@example.com").unwrap(),
+        "i1",
+        "compared without case"
+    );
+}
+
+/// No identity, no Drafts or a message larger than the server takes is
+/// refused for good.
+#[test]
+fn what_no_pass_changes_is_refused_before_anything_is_written() {
+    let nobody = vec![identity("i0", "other@example.com")];
+    let mut no_drafts = mailboxes();
+    no_drafts.retain(|(_, _, role)| role != "drafts");
+
+    let refusals = [
+        sender_identity(&nobody, "jane@example.com").unwrap_err(),
+        send_plan("i1".into(), &no_drafts, 10, None).unwrap_err(),
+        send_plan("i1".into(), &mailboxes(), 11, Some(10)).unwrap_err(),
+    ];
+
+    for refused in &refusals {
+        assert_eq!(refused.status, Some(REFUSED), "{}", refused.message);
+    }
+    let fits = send_plan("i1".into(), &mailboxes(), 10, Some(10));
+    assert_eq!(fits.unwrap(), plan(Some("mb-sent")));
+    let unsent = send_plan("i1".into(), &mailboxes()[..2], 10, None);
+    assert_eq!(unsent.unwrap(), plan(None), "no Sent, no copy kept");
+}
+
+/// An answered submission naming `s0` created is sent; one refusing it
+/// with `refusal`.
+fn answered(refusal: Option<Value>) -> JmapEmailSubmissionSetOutput {
+    let (created, not_created) = match refusal {
+        Some(refusal) => (
+            BTreeMap::new(),
+            BTreeMap::from([("s0".into(), from_value(refusal).unwrap())]),
+        ),
+        None => (
+            BTreeMap::from([("s0".into(), from_value(json!({ "id": "sub1" })).unwrap())]),
+            BTreeMap::new(),
+        ),
+    };
+    JmapEmailSubmissionSetOutput {
+        new_state: "u2".into(),
+        created,
+        not_created,
+        email_set: None,
+    }
+}
+
+/// A sender the server refuses is refused for good, with what it said.
+#[test]
+fn a_sender_the_server_refuses_is_refused_for_good() {
+    let refusal = json!({ "type": "forbiddenFrom", "description": "Not yours" });
+
+    let refused = submission_outcome(answered(Some(refusal))).unwrap_err();
+
+    assert_eq!(refused.status, Some(REFUSED));
+    assert_eq!(
+        refused.message,
+        "The server refused to send the message: JMAP forbiddenFrom: Not yours"
+    );
+    assert_eq!(submission_outcome(answered(None)).unwrap(), None, "sent");
+}
+
+#[test]
+fn a_rate_limit_waits_for_the_next_drain() {
+    let failed = submission_outcome(answered(Some(json!({ "type": "rateLimit" })))).unwrap_err();
+
+    assert_eq!(failed.status, None);
+    assert!(!failed.refused);
+
+    let nothing = JmapEmailSubmissionSetOutput {
+        not_created: BTreeMap::new(),
+        ..answered(None)
+    };
+    let nothing = JmapEmailSubmissionSetOutput {
+        created: BTreeMap::new(),
+        ..nothing
+    };
+    let empty = submission_outcome(nothing).unwrap_err();
+    assert_eq!(empty.status, None, "answered with nothing");
+}
+
+/// A submission whose answer never came may have been sent, so it is taken
+/// (its draft kept: the server may have filed it in Sent already); one
+/// lost before its request went whole is not.
+#[test]
+fn a_submission_whose_answer_never_came_keeps_its_draft() {
+    let lost = || Err(BridgeError::from("Connection reset"));
+
+    let failed = submission_failure(lost(), true).unwrap_err();
+    assert!(failed.taken);
+    assert_eq!(failed.error.status, None);
+
+    assert!(!submission_failure(lost(), false).unwrap_err().taken);
+    assert!(submission_failure(Ok(Ok(answered(None))), true).is_ok());
+}
+
+#[test]
+fn an_import_the_server_refuses_is_refused_for_good() {
+    let import_error =
+        |kind: &str| -> JmapEmailImportItemError { from_value(json!({ "type": kind })).unwrap() };
+
+    for kind in ["invalidEmail", "tooLarge", "forbidden"] {
+        let refused = import_refusal(import_error(kind));
+        assert_eq!(refused.status, Some(REFUSED), "{kind}");
+        assert!(
+            refused
+                .message
+                .starts_with("The server refused the message: ")
+        );
+    }
+    for kind in ["alreadyExists", "overQuota", "rateLimit"] {
+        assert_eq!(import_refusal(import_error(kind)).status, None, "{kind}");
+    }
+}
+
+/// A narrowed round's enumeration: `Email/query` filtered by the mailbox
+/// alone, no date, ids only, its total asked for (SYNC §4); the paging is
+/// [`paged`]'s, pure-tested in client/jmap.rs.
+#[test]
+fn a_mailboxs_every_id_is_queried_by_the_mailbox_alone() {
+    let query = mailbox_ids_query("mb-inbox", 4, 2);
+
+    assert_eq!(
+        to_value(&query.filter).unwrap(),
+        json!({ "inMailbox": "mb-inbox" })
+    );
+    assert!(query.calculate_total);
+    assert_eq!(query.position, Some(4));
+    assert_eq!(query.limit, Some(2));
+    assert!(query.sort.is_none());
+}
+
+/// A mailbox io-jmap could not read is no mailbox gone: a roster leaving it
+/// out would retire its collection, so the roster is refused.
+#[test]
+fn a_roster_holding_a_mailbox_unread_is_refused() {
+    assert!(parsed(&[], "Mailbox/get").is_ok());
+
+    let garbled = JmapUnparsed {
+        id: Some("mb-odd".into()),
+        error: "invalid type: integer `42`, expected a string".into(),
+    };
+    let err = parsed(&[garbled], "Mailbox/get").unwrap_err();
+
+    assert!(
+        err.message
+            .starts_with("JMAP Mailbox/get is not whole, objects unread: 1"),
+        "{}",
+        err.message
+    );
+}
+
+/// A `/` or a `%` in a mailbox's own name is escaped in its path, so a
+/// top-level `A/B` and the child `B` of `A` are two collections.
+#[test]
+fn a_slash_in_a_mailboxs_own_name_keys_a_collection_of_its_own() {
+    let mailboxes: Vec<JmapMailbox> = from_value(json!([
+        { "id": "ab", "name": "A/B" },
+        { "id": "a", "name": "A" },
+        { "id": "b", "name": "B", "parentId": "a" },
+        { "id": "pc", "name": "100%" },
+        { "id": "mb-sent", "name": "Sent", "role": "sent" },
+    ]))
+    .unwrap();
+
+    let roster = roster(mailboxes);
+
+    let paths: Vec<(&str, &str, &str)> = roster
+        .iter()
+        .map(|(id, path, role)| (id.as_str(), path.as_str(), role.as_str()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("a", "A", ""),
+            ("ab", "A%2FB", ""),
+            ("b", "A/B", ""),
+            ("mb-sent", "Sent", "sent"),
+            ("pc", "100%25", ""),
+        ]
+    );
+}
+
+/// A message dated in a band and received three days after its `Date`,
+/// past the band's ceiling and its margin, is listed: a round's
+/// `Email/query` is bounded by the floor alone, less the margin, and the
+/// message is named by its `Date`.
 #[test]
 fn a_band_lists_a_message_received_after_its_date() {
-    let held = [
-        (
-            "late",
-            "Sat, 03 Oct 2026 12:00:00 +0000",
-            "2026-10-06T12:00:00Z",
-        ),
-        (
-            "near",
-            "Fri, 02 Oct 2026 12:00:00 +0000",
-            "2026-10-02T12:00:00Z",
-        ),
-    ];
-    let email = |(id, date, received): (&str, &str, &str)| {
-        json!({
-            "id": id,
-            "mailboxIds": { "mb-inbox": true },
-            "keywords": {},
-            "size": 100,
-            "hasAttachment": false,
-            "receivedAt": received,
-            "headers": [
-                { "name": "Message-ID", "value": format!(" <{id}@example.com>") },
-                { "name": "Date", "value": format!(" {date}") },
-            ],
-        })
-    };
-    let session = jmap_session(
-        json!({ "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {} }),
-        json!({ "urn:ietf:params:jmap:mail": "u42" }),
-    );
-    let mut filters = Vec::new();
-    let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-        if request.method == "GET" {
-            return FakeResponse::json(200, &session);
-        }
-        let calls: Vec<(String, Map<String, Value>, String)> =
-            from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-        let mut responses = Vec::new();
-        let mut matched: Vec<&str> = Vec::new();
-        for (name, args, id) in calls {
-            let result = match name.as_str() {
-                "Email/query" => {
-                    let filter = args["filter"].clone();
-                    let after = filter["after"].as_str().map(String::from);
-                    let before = filter["before"].as_str().map(String::from);
-                    filters.push(filter);
-                    matched = held
-                        .iter()
-                        .filter(|(_, _, received)| {
-                            after.as_deref().is_none_or(|after| *received >= after)
-                                && before.as_deref().is_none_or(|before| *received < before)
-                        })
-                        .map(|(id, _, _)| *id)
-                        .collect();
-                    json!({
-                        "accountId": "u42",
-                        "queryState": "q1",
-                        "canCalculateChanges": false,
-                        "position": 0,
-                        "ids": matched,
-                        "total": matched.len(),
-                    })
-                }
-                "Email/get" => json!({
-                    "accountId": "u42",
-                    "state": "s1",
-                    "list": held
-                        .iter()
-                        .filter(|(id, _, _)| matched.contains(id))
-                        .map(|held| email(*held))
-                        .collect::<Vec<Value>>(),
-                    "notFound": [],
-                }),
-                other => panic!("unexpected method {other}"),
-            };
-            responses.push(json!([name, result, id]));
-        }
-        FakeResponse::json(
-            200,
-            &json!({ "methodResponses": responses, "sessionState": "s1" }),
-        )
-    }));
-    let mut jmap = Jmap {
-        client: &mut client,
-        session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-        auth: Auth::Bearer("token-s2-band"),
-    };
-    let request: MailRequest = from_value(json!({
-        "listing": { "kind": "round", "band": true },
-        "scope": { "since": "2026-10-01T00:00:00Z", "until": "2026-10-04T00:00:00Z" },
+    let scope: Scope = from_value(json!({
+        "since": "2026-10-01T00:00:00Z",
+        "until": "2026-10-04T00:00:00Z",
     }))
     .unwrap();
 
-    let page = jmap
-        .list_page(&JmapRun::default(), "mb-inbox", &request)
-        .unwrap();
-    drop(jmap);
-    drop(client);
+    let query = round_query("mb-inbox", &scope, 50, 25);
 
-    let mut listed: Vec<&str> = page.items.iter().map(|item| item.handle.as_str()).collect();
-    listed.sort();
-    assert_eq!(listed, ["late", "near"]);
-    assert_eq!(filters[0].get("before"), None, "{:?}", filters[0]);
+    assert_eq!(
+        to_value(&query.filter).unwrap(),
+        json!({ "inMailbox": "mb-inbox", "after": "2026-09-29T00:00:00Z" })
+    );
+    assert_eq!(
+        to_value(&query.sort).unwrap(),
+        json!([{ "property": "receivedAt", "isAscending": false }])
+    );
+    assert_eq!(query.position, Some(50));
+    assert_eq!(query.limit, Some(25));
+    assert!(
+        query
+            .properties
+            .is_some_and(|properties| properties.len() == 7)
+    );
+
+    let late: JmapEmail = from_value(json!({
+        "id": "late",
+        "mailboxIds": { "mb-inbox": true },
+        "keywords": {},
+        "size": 100,
+        "hasAttachment": false,
+        "receivedAt": "2026-10-06T12:00:00Z",
+        "headers": [
+            { "name": "Message-ID", "value": " <late@example.com>" },
+            { "name": "Date", "value": " Sat, 03 Oct 2026 12:00:00 +0000" },
+        ],
+    }))
+    .unwrap();
+    assert_eq!(named(late, &scope).unwrap().handle, "late");
+}
+
+/// The submission answered 200 with a body that does not parse may have
+/// been created, so its message is parked as possibly sent; one whose
+/// arguments never serialized went nowhere, and neither did a message
+/// whose upload was lost, before the submission's own request.
+#[test]
+fn a_jmap_submission_answered_200_unparsed_is_parked_uncertain() {
+    let unparsed = from_str::<Value>("<html>accepted</html>").unwrap_err();
+    assert!(submission_taken(
+        &JmapEmailSubmissionSetError::ParseResponse(unparsed)
+    ));
+    assert!(submission_taken(
+        &JmapEmailSubmissionSetError::MissingResponse
+    ));
+
+    let unbuilt = from_str::<Value>("{").unwrap_err();
+    assert!(!submission_taken(
+        &JmapEmailSubmissionSetError::SerializeArgs(unbuilt)
+    ));
+
+    let upload = SendFailure::from(BridgeError::from("Transport read failed"));
+    assert!(!upload.taken, "nothing was submitted before the submission");
 }

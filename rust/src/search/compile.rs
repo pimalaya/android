@@ -25,6 +25,7 @@ use io_pimdir::{
             PimdirQueryTextField,
         },
     },
+    summary::file,
 };
 use jiff::tz::TimeZone;
 
@@ -693,7 +694,7 @@ pub fn media_type(kind: PimdirQueryKind) -> &'static str {
         PimdirQueryKind::Event | PimdirQueryKind::Task | PimdirQueryKind::Journal => {
             "text/calendar"
         }
-        PimdirQueryKind::File => io_pimdir::summary::file::KIND,
+        PimdirQueryKind::File => file::KIND,
     }
 }
 

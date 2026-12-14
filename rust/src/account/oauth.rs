@@ -4,36 +4,37 @@
 //! validation, session strings and scope negotiation as pure functions,
 //! and metadata, registration and token exchanges on the [`Client`].
 
-use std::{borrow::Cow, collections::BTreeMap, str::FromStr};
+use core::{error::Error as StdError, future::Future};
+use std::{borrow::Cow, collections::BTreeMap, pin::pin, str::FromStr};
 
-use io_http::rfc9110::request::HttpRequest;
+use io_free::io::Io;
+use io_http::{
+    coroutine::{Http, HttpSendParams},
+    rfc9110::request::HttpRequest,
+};
 use io_oauth::{
     rfc6749::{
-        access_token_request::{
-            Oauth20AccessTokenRequest, Oauth20AccessTokenRequestParams,
-            Oauth20AccessTokenRequestResult,
-        },
+        access_token_request::{Oauth20AccessTokenRequestParams, oauth20_access_token_request},
         auth_request::Oauth20AuthRequestParams,
         auth_response::Oauth20AuthParams,
         issue_access_token::{
             Oauth20AccessTokenErrorCode, Oauth20AccessTokenErrorParams,
             Oauth20AccessTokenSuccessParams,
         },
-        refresh_access_token::{
-            Oauth20AccessTokenRefresh, Oauth20AccessTokenRefreshParams,
-            Oauth20AccessTokenRefreshResult,
-        },
+        refresh_access_token::{Oauth20AccessTokenRefreshParams, oauth20_access_token_refresh},
         state::Oauth20State,
     },
     rfc7591::register::{
-        Oauth20ClientInformation, Oauth20ClientRegister, Oauth20ClientRegisterParams,
-        Oauth20ClientRegisterResult,
+        Oauth20ClientInformation, Oauth20ClientRegisterParams, oauth20_client_register,
     },
     rfc7636::pkce::{
         Oauth20PkceCodeChallenge, Oauth20PkceCodeChallengeMethod, Oauth20PkceCodeVerifier,
     },
 };
-use io_pim_discovery::rfc8414::{DiscoveryOauthServerMetadata, DiscoveryOauthServerResolve};
+use io_pim_discovery::{
+    coroutine::Discovery,
+    rfc8414::{DiscoveryOauthServerMetadata, discovery_oauth_server_resolve},
+};
 use rand::{rng, seq::IndexedRandom};
 use secrecy::SecretString;
 use serde::{
@@ -44,9 +45,16 @@ use serde_json::from_str;
 use url::Url;
 
 use crate::{
-    client::{Client, Host, trust::require_https},
-    error::BridgeError,
+    client::{
+        Client, Host,
+        http::{HttpKey, HttpRedirectRule, HttpWay},
+        trust::{CrossOrigin, require_https},
+    },
+    error::{BridgeError, chain},
 };
+
+/// The vocabulary token of every OAuth exchange.
+const IO: Io<Http> = Io::new();
 
 /// The RFC 6749 §4.1.1 authorization request [`authorize_url`] builds.
 pub struct AuthorizationRequest<'a> {
@@ -267,18 +275,15 @@ impl<H: Host> Client<H> {
         issuer: &Url,
     ) -> Result<DiscoveryOauthServerMetadata, BridgeError> {
         // NOTE: said once here, where the two tries would each say it.
-        if issuer.scheme() != "https" {
-            let server = issuer.origin().ascii_serialization();
-            let scheme = issuer.scheme();
-            return Err(format!("Refused issuer {server}: {scheme} is not https").into());
-        }
+        require_https_issuer(issuer)?;
 
         let primary = DiscoveryOauthServerMetadata::well_known_url(issuer);
-        match self.run_discovery(DiscoveryOauthServerResolve::new(primary, issuer.clone())) {
+        let io = Io::<Discovery>::new();
+        match self.run_discovery(discovery_oauth_server_resolve(io, &primary, issuer)) {
             Ok(metadata) => Ok(metadata),
             Err(primary_err) => {
                 let fallback = DiscoveryOauthServerMetadata::openid_well_known_url(issuer);
-                self.run_discovery(DiscoveryOauthServerResolve::new(fallback, issuer.clone()))
+                self.run_discovery(discovery_oauth_server_resolve(io, &fallback, issuer))
                     .map_err(|fallback_err| {
                         format!("{primary_err} (OpenID fallback also failed: {fallback_err})")
                             .into()
@@ -294,28 +299,15 @@ impl<H: Host> Client<H> {
         params: &Oauth20ClientRegisterParams,
     ) -> Result<Oauth20ClientInformation, BridgeError> {
         require_https(registration_endpoint, "registration endpoint")?;
-        let request = oauth_post_request(registration_endpoint);
-        let mut coroutine =
-            Oauth20ClientRegister::new(request, params).map_err(|err| err.to_string())?;
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                Oauth20ClientRegisterResult::Ok(Ok(client)) => return Ok(client),
-                Oauth20ClientRegisterResult::Ok(Err(err)) => {
-                    let detail = err
-                        .error_description
-                        .unwrap_or_else(|| format!("{:?}", err.error));
-                    return Err(format!("Client registration rejected: {detail}").into());
-                }
-                Oauth20ClientRegisterResult::Err(err) => return Err(err.to_string().into()),
-                Oauth20ClientRegisterResult::WantsRead => {
-                    arg = Some(self.read(registration_endpoint.as_str())?);
-                }
-                Oauth20ClientRegisterResult::WantsWrite(bytes) => {
-                    self.write(registration_endpoint.as_str(), &bytes)?;
-                    arg = None;
-                }
+        let send = HttpSendParams::new(oauth_post_request(registration_endpoint));
+        let coroutine = oauth20_client_register(IO, send, params);
+        match self.oauth_run(registration_endpoint, coroutine)? {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                let detail = err
+                    .error_description
+                    .unwrap_or_else(|| format!("{:?}", err.error));
+                Err(format!("Client registration rejected: {detail}").into())
             }
         }
     }
@@ -344,25 +336,11 @@ impl<H: Host> Client<H> {
             resource: Vec::new(),
         };
 
-        let mut coroutine =
-            Oauth20AccessTokenRequest::new(oauth_post_request(token_endpoint), params);
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                Oauth20AccessTokenRequestResult::Ok(Ok(success)) => return Ok(success),
-                Oauth20AccessTokenRequestResult::Ok(Err(err)) => {
-                    return Err(oauth_error(err).into());
-                }
-                Oauth20AccessTokenRequestResult::Err(err) => return Err(err.to_string().into()),
-                Oauth20AccessTokenRequestResult::WantsRead => {
-                    arg = Some(self.read(token_endpoint.as_str())?);
-                }
-                Oauth20AccessTokenRequestResult::WantsWrite(bytes) => {
-                    self.write(token_endpoint.as_str(), &bytes)?;
-                    arg = None;
-                }
-            }
+        let send = HttpSendParams::new(oauth_post_request(token_endpoint));
+        let coroutine = oauth20_access_token_request(IO, send, params);
+        match self.oauth_run(token_endpoint, coroutine)? {
+            Ok(success) => Ok(success),
+            Err(err) => Err(oauth_error(err).into()),
         }
     }
 
@@ -383,26 +361,31 @@ impl<H: Host> Client<H> {
         params.client_secret = client_secret.map(SecretString::from);
         params.scopes = scope.split_whitespace().map(Cow::Borrowed).collect();
 
-        let mut coroutine =
-            Oauth20AccessTokenRefresh::new(oauth_post_request(token_endpoint), params);
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                Oauth20AccessTokenRefreshResult::Ok(Ok(success)) => return Ok(success),
-                Oauth20AccessTokenRefreshResult::Ok(Err(err)) => {
-                    return Err(refresh_error(err));
-                }
-                Oauth20AccessTokenRefreshResult::Err(err) => return Err(err.to_string().into()),
-                Oauth20AccessTokenRefreshResult::WantsRead => {
-                    arg = Some(self.read(token_endpoint.as_str())?);
-                }
-                Oauth20AccessTokenRefreshResult::WantsWrite(bytes) => {
-                    self.write(token_endpoint.as_str(), &bytes)?;
-                    arg = None;
-                }
-            }
+        let send = HttpSendParams::new(oauth_post_request(token_endpoint));
+        let coroutine = oauth20_access_token_refresh(IO, send, params);
+        match self.oauth_run(token_endpoint, coroutine)? {
+            Ok(success) => Ok(success),
+            Err(err) => Err(refresh_error(err)),
         }
+    }
+
+    /// Runs one OAuth exchange on `endpoint`'s stream, unthrottled, a
+    /// library failure answered by its message.
+    fn oauth_run<T, E>(
+        &mut self,
+        endpoint: &Url,
+        coroutine: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, BridgeError>
+    where
+        E: StdError + 'static,
+    {
+        let way = HttpWay {
+            key: HttpKey::Fixed(endpoint.as_str()),
+            throttled: false,
+            redirect: HttpRedirectRule::Trust(CrossOrigin::Refuse),
+        };
+        let coroutine = pin!(coroutine);
+        self.http(way, coroutine)?.map_err(|err| chain(&err).into())
     }
 }
 
@@ -441,9 +424,34 @@ fn oauth_error(err: Oauth20AccessTokenErrorParams) -> String {
     }
 }
 
+/// Refuses an issuer that is not https, a loopback one included: its
+/// metadata names where credentials go, so it is never fetched in clear.
+fn require_https_issuer(issuer: &Url) -> Result<(), BridgeError> {
+    if issuer.scheme() == "https" {
+        return Ok(());
+    }
+    let server = issuer.origin().ascii_serialization();
+    let scheme = issuer.scheme();
+    Err(format!("Refused issuer {server}: {scheme} is not https").into())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::account::oauth::*;
+
+    /// No metadata is asked of a cleartext issuer, a loopback one included.
+    #[test]
+    fn oauth_metadata_is_not_fetched_in_clear() {
+        let issuer: Url = "http://127.0.0.1:8080/as".parse().unwrap();
+
+        let err = require_https_issuer(&issuer).unwrap_err();
+
+        assert_eq!(
+            err.message,
+            "Refused issuer http://127.0.0.1:8080: http is not https"
+        );
+        assert!(require_https_issuer(&"https://as.example.org".parse().unwrap()).is_ok());
+    }
 
     /// The authorization URL byte for byte, for Fastmail-shaped inputs.
     ///

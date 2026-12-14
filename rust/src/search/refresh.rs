@@ -30,10 +30,11 @@ use io_pimdir::{
         PimdirAddress, PimdirAddressRole, PimdirSummary,
         calendar::{PimdirEventSummary, PimdirJournalSummary, PimdirTaskSummary, PimdirTime},
         contact::PimdirContactSummary,
-        file::PimdirFileSummary,
+        file::{self, PimdirFileSummary},
         mail::PimdirMailSummary,
     },
 };
+use log::warn;
 use serde::Serialize;
 
 use crate::{
@@ -339,7 +340,7 @@ fn tables_of(kind: &str) -> &'static [Table] {
     match kind.split(';').next().unwrap_or_default().trim() {
         "message/rfc822" => &[Table::Mail],
         "text/vcard" => &[Table::Contact],
-        io_pimdir::summary::file::KIND => &[Table::File],
+        file::KIND => &[Table::File],
         "text/calendar" => &[Table::Event, Table::Task, Table::Journal],
         _ => &[
             Table::Mail,
@@ -651,7 +652,7 @@ pub fn body(blobs: &Path, hash: &PimdirHash) -> Option<Vec<u8>> {
     match hash::hash(&bytes) == *hash {
         true => Some(bytes),
         false => {
-            log::warn!("index: body {name} fails its name, read as missing");
+            warn!("index: body {name} fails its name, read as missing");
             None
         }
     }

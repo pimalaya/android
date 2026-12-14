@@ -24,6 +24,7 @@ use ical::{
     },
     value::{IcalValue, recur::IcalRecur},
 };
+use serde_json::from_str;
 
 use crate::{
     calendar::{
@@ -597,7 +598,7 @@ pub fn restore(cst: &mut IcalCst<'static>, uid: &str, id: &IcalLine<'static>) ->
 /// The second is absent when the occurrence is the series' first, which
 /// makes the edit one of all of it.
 pub fn split(ical: &str, edit: &str) -> Result<(String, Option<String>), BridgeError> {
-    let edit: EventEdit = serde_json::from_str(edit).map_err(|err| err.to_string())?;
+    let edit: EventEdit = from_str(edit).map_err(|err| err.to_string())?;
     let mut cst = cst_of(ical)?.into_static();
 
     let series = Series::of(&cst)?;
@@ -623,7 +624,7 @@ pub fn split(ical: &str, edit: &str) -> Result<(String, Option<String>), BridgeE
 /// ends the series before it. None is left when the whole series goes, or
 /// this and following from its first occurrence.
 pub fn remove(ical: &str, edit: &str) -> Result<Option<String>, BridgeError> {
-    let edit: EventEdit = serde_json::from_str(edit).map_err(|err| err.to_string())?;
+    let edit: EventEdit = from_str(edit).map_err(|err| err.to_string())?;
     let mut cst = cst_of(ical)?.into_static();
 
     let series = Series::of(&cst)?;
@@ -911,8 +912,20 @@ mod tests {
         expand::{MAX_WALKED, expand},
         read::read,
         series::{remove, split},
-        tests::{ROMANCE, object},
     };
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
+
+    /// A zone defined by the object alone, under a name no database
+    /// knows: the rules of Paris since 1996.
+    const ROMANCE: &str = "BEGIN:VTIMEZONE\r\nTZID:/example.org/Romance\r\n\
+         BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nTZOFFSETFROM:+0100\r\n\
+         TZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n\
+         BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nTZOFFSETFROM:+0200\r\n\
+         TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
+         END:VTIMEZONE\r\n";
 
     fn starts(ical: &str) -> Vec<String> {
         expand(ical, "20260101T000000", "20270101T000000")

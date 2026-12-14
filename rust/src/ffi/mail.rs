@@ -19,7 +19,7 @@ use jni::{
     objects::{JByteArray, JClass, JObject, JString},
 };
 use serde::Serialize;
-use serde_json::{from_str, to_string};
+use serde_json::{from_str, json, to_string};
 
 use crate::{
     client::Client,
@@ -487,7 +487,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_relocateMessage<'local>(
         let json = match unsafe { bind(handle, &mut client) }
             .and_then(|mut mail| mail.relocate(&transfer))
         {
-            Ok(Some(assigned)) => serde_json::json!({ "assigned": assigned }).to_string(),
+            Ok(Some(assigned)) => json!({ "assigned": assigned }).to_string(),
             Ok(None) => String::from("{}"),
             Err(err) => error_json(err),
         };
@@ -919,6 +919,7 @@ mod tests {
 
     use io_pimdir::hash;
     use serde_json::{Value, from_str};
+    use tempfile::tempdir;
 
     use crate::{
         ffi::mail::{borrow, drop_handle, parse_stored, write_stored_part},
@@ -939,7 +940,7 @@ mod tests {
             Content-Disposition: attachment; filename=a.pdf\r\n\
             Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n";
         let name = hash::hash(message).0;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let (temp, source) = (dir.path().join(".tmp"), dir.path().join(&name));
         let target = dir.path().join("part");
         let (at, to) = (source.to_str().unwrap(), target.to_str().unwrap());

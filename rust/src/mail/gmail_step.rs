@@ -86,15 +86,7 @@ impl<H: Host> Gmail<'_, H> {
         let exhausted = loop {
             let page = self.list_page(label, None, token.as_deref())?;
             let held = self.client.held(&page.ids)?;
-            for id in page.ids {
-                if fresh.len() == count {
-                    break;
-                }
-                if !held.contains(&id) && !fresh.contains(&id) {
-                    fresh.push(id);
-                }
-            }
-            if fresh.len() == count {
+            if take_fresh(&mut fresh, page.ids, &held, count) {
                 break false;
             }
             match page.next {
@@ -113,6 +105,25 @@ impl<H: Host> Gmail<'_, H> {
             exhausted,
         })
     }
+}
+
+/// Takes into `fresh` the `ids` of a listing page the store does not hold
+/// (`held`), in order, up to `count`: whether `fresh` is full.
+fn take_fresh(
+    fresh: &mut Vec<String>,
+    ids: Vec<String>,
+    held: &HashSet<String>,
+    count: usize,
+) -> bool {
+    for id in ids {
+        if fresh.len() == count {
+            break;
+        }
+        if !held.contains(&id) && !fresh.contains(&id) {
+            fresh.push(id);
+        }
+    }
+    fresh.len() == count
 }
 
 /// What one pool run read of an account, shared by its workers' sessions.
@@ -222,17 +233,20 @@ impl GmailRun {
     /// The history id, taken once before the run reads anything for a round.
     ///
     /// With the clock reading it was recorded at.
-    fn start<H: Host>(&self, gmail: &mut Gmail<'_, H>) -> Result<(String, u64), BridgeError> {
-        self.once(|state| &mut state.starts, "", || gmail.history_id())
+    fn start(
+        &self,
+        fetch: impl FnOnce() -> Result<String, BridgeError>,
+    ) -> Result<(String, u64), BridgeError> {
+        self.once(|state| &mut state.starts, "", fetch)
     }
 
     /// One listing page, read once per run.
-    fn page<H: Host>(
+    fn page(
         &self,
-        gmail: &mut Gmail<'_, H>,
         label: Option<&str>,
         since: Option<i64>,
         token: Option<&str>,
+        fetch: impl FnOnce() -> Result<GmailIds, BridgeError>,
     ) -> Result<GmailIds, BridgeError> {
         let key = format!(
             "{}\u{0}{}\u{0}{}",
@@ -240,21 +254,18 @@ impl GmailRun {
             since.unwrap_or_default(),
             token.unwrap_or_default()
         );
-        let (page, _) = self.once(
-            |state| &mut state.pages,
-            &key,
-            || gmail.list_page(label, since, token),
-        )?;
+        let (page, _) = self.once(|state| &mut state.pages, &key, fetch)?;
         Ok(page)
     }
 
     /// The unread and starred ids received from `since` on.
     ///
-    /// Every page of the two marker labels is read once per run.
-    fn marks<H: Host>(
+    /// Every page of the two marker labels is read once per run, by
+    /// `list` (a label and a page token).
+    fn marks(
         &self,
-        gmail: &mut Gmail<'_, H>,
         since: Option<i64>,
+        mut list: impl FnMut(&str, Option<&str>) -> Result<GmailIds, BridgeError>,
     ) -> Result<Arc<Marks>, BridgeError> {
         let key = since.unwrap_or_default().to_string();
         let (marks, _) = self.once(
@@ -265,7 +276,7 @@ impl GmailRun {
                 for (label, into) in [(UNREAD, &mut marks.unread), (STARRED, &mut marks.starred)] {
                     let mut token: Option<String> = None;
                     loop {
-                        let page = gmail.list_page(Some(label), since, token.as_deref())?;
+                        let page = list(label, token.as_deref())?;
                         into.extend(page.ids);
                         match page.next {
                             Some(next) => token = Some(next),
@@ -283,16 +294,16 @@ impl GmailRun {
     ///
     /// With the clock reading it was recorded at. The messages it deleted
     /// for good are recorded gone, never read.
-    fn history<H: Host>(
+    fn history(
         &self,
-        gmail: &mut Gmail<'_, H>,
         start: &str,
+        fetch: impl FnOnce() -> Result<Option<GmailHistoryDelta>, BridgeError>,
     ) -> Result<Option<(Arc<GmailHistoryDelta>, u64)>, BridgeError> {
         let key = format!("{}\u{0}{start}", self.lock().epoch);
         let (history, at) = self.once(
             |state| &mut state.histories,
             &key,
-            || Ok(gmail.history(start)?.map(Arc::new)),
+            || Ok(fetch()?.map(Arc::new)),
         )?;
         let Some(history) = history else {
             return Ok(None);
@@ -315,12 +326,13 @@ impl GmailRun {
     ///
     /// What the run holds from before is read again. Unclaimed ids are
     /// claimed [`BATCH`] at a time and read, the ones another worker reads
-    /// waited for, so a run's workers share the batches.
-    fn envelopes<H: Host>(
+    /// waited for, so a run's workers share the batches; `read` reads a
+    /// batch.
+    fn envelopes(
         &self,
-        gmail: &mut Gmail<'_, H>,
         ids: &[String],
         after: u64,
+        mut read: impl FnMut(&[String]) -> Result<Vec<(String, Option<GmailEnvelope>)>, BridgeError>,
     ) -> Result<HashMap<String, Option<GmailEnvelope>>, BridgeError> {
         loop {
             let mut state = self.lock();
@@ -358,7 +370,7 @@ impl GmailRun {
             }
             drop(state);
 
-            let read = gmail.envelopes(&claimed);
+            let read = read(&claimed);
 
             let mut state = self.lock();
             let mine = |state: &State, id: &str| {
@@ -475,17 +487,8 @@ impl<H: Host> Gmail<'_, H> {
         request: &MailRequest,
         cursor: Option<&str>,
     ) -> Result<MailPage, BridgeError> {
-        let (start, _) = run.start(self)?;
-        // NOTE: from the oldest reception held (a second early, `after:`
-        // taking whole seconds), or two days below the scope's floor if
-        // later: all the store holds is listed, so what is absent was
-        // deleted.
-        let held = request.received.map(|millis| millis.div_euclid(1000) - 1);
-        let scoped = request
-            .scope
-            .received_since(RECEIVED_MARGIN_DAYS)
-            .map(|since| since.as_second());
-        let since = held.max(scoped);
+        let (start, _) = run.start(|| self.history_id())?;
+        let since = round_since(request);
 
         // NOTE: a round begun before steps left a bare page token, or one
         // behind the account listing's prefix, which it no longer reads.
@@ -493,7 +496,9 @@ impl<H: Host> Gmail<'_, H> {
             Some((_, token)) => token,
             None => cursor,
         });
-        let page = match run.page(self, Some(label), since, token) {
+        let page = match run.page(Some(label), since, token, || {
+            self.list_page(Some(label), since, token)
+        }) {
             Ok(page) => page,
             // NOTE: a page token Gmail no longer honours restarts the round.
             Err(err) if token.is_some() && err.status == Some(400) => {
@@ -501,31 +506,20 @@ impl<H: Host> Gmail<'_, H> {
             }
             Err(err) => return Err(err),
         };
-        let marks = run.marks(self, since)?;
+        let marks = run.marks(since, |label, token| {
+            self.list_page(Some(label), since, token)
+        })?;
 
-        let items = page
-            .ids
-            .into_iter()
-            .map(|id| {
-                let marked = flags(
-                    !marks.unread.contains(&id),
-                    false,
-                    marks.starred.contains(&id),
-                );
-                Named::unnamed(id.clone(), marked).with_server_object_id(id)
-            })
-            .collect();
-        let next = page.next.map(|next| format!("{LABEL_CURSOR}{next}"));
-        let checkpoint = cursor.is_none().then_some(start);
+        let page = round_page(page, &marks, cursor, start);
         // NOTE: `after:` misses a message received before it, whatever its
         // `Date` (SYNC §4), so the last page of a narrowed round hands the
         // label's every id, listed with no query: a request per 500 ids.
         let narrowed = since.is_some();
-        let enumerated = match narrowed && next.is_none() {
+        let enumerated = match narrowed && page.cursor.is_none() {
             true => Some(self.label_ids(label)?),
             false => None,
         };
-        Ok(MailPage::round(items, next, checkpoint).narrowed(narrowed, enumerated))
+        Ok(page.narrowed(narrowed, enumerated))
     }
 
     /// One label's delta, projected from the account's history.
@@ -536,25 +530,67 @@ impl<H: Host> Gmail<'_, H> {
         scope: &Scope,
         checkpoint: &str,
     ) -> Result<MailPage, BridgeError> {
-        let Some((history, at)) = run.history(self, checkpoint)? else {
+        let Some((history, at)) = run.history(checkpoint, || self.history(checkpoint))? else {
             return Ok(MailPage::rejected());
         };
 
-        let read = run.envelopes(self, &history.changed, at)?;
-        let mut items = Vec::new();
-        let mut vanished = Vec::new();
-        for id in &history.changed {
-            match read.get(id).and_then(Option::as_ref) {
-                Some(envelope) if envelope.belongs(label) => {
-                    items.extend(envelope.named(id, scope))
-                }
-                _ => vanished.push(id.clone()),
-            }
-        }
-        vanished.extend(history.deleted.iter().cloned());
-
-        Ok(MailPage::delta(items, vanished, history.next.clone()))
+        let read = run.envelopes(&history.changed, at, |ids| self.envelopes(ids))?;
+        Ok(project(&history, &read, label, scope))
     }
+}
+
+/// The reception a round over a label lists from, in seconds: the oldest
+/// reception held a second early (`after:` takes whole seconds), or two
+/// days below the scope's floor if later, so all the store holds is listed
+/// and what is absent was deleted.
+fn round_since(request: &MailRequest) -> Option<i64> {
+    let held = request.received.map(|millis| millis.div_euclid(1000) - 1);
+    let scoped = request
+        .scope
+        .received_since(RECEIVED_MARGIN_DAYS)
+        .map(|since| since.as_second());
+    held.max(scoped)
+}
+
+/// One page of a round's ids, each named by the run's `marks` alone; the
+/// run's history id `start` is the checkpoint of its first page.
+fn round_page(page: GmailIds, marks: &Marks, cursor: Option<&str>, start: String) -> MailPage {
+    let items = page
+        .ids
+        .into_iter()
+        .map(|id| {
+            let marked = flags(
+                !marks.unread.contains(&id),
+                false,
+                marks.starred.contains(&id),
+            );
+            Named::unnamed(id.clone(), marked).with_server_object_id(id)
+        })
+        .collect();
+    let next = page.next.map(|next| format!("{LABEL_CURSOR}{next}"));
+    let checkpoint = cursor.is_none().then_some(start);
+    MailPage::round(items, next, checkpoint)
+}
+
+/// A history projected on one label's mailbox, its changed messages `read`:
+/// a member while it belongs to the label and its `Date` is in `scope`,
+/// else gone, as is one deleted for good.
+fn project(
+    history: &GmailHistoryDelta,
+    read: &HashMap<String, Option<GmailEnvelope>>,
+    label: &str,
+    scope: &Scope,
+) -> MailPage {
+    let mut items = Vec::new();
+    let mut vanished = Vec::new();
+    for id in &history.changed {
+        match read.get(id).and_then(Option::as_ref) {
+            Some(envelope) if envelope.belongs(label) => items.extend(envelope.named(id, scope)),
+            _ => vanished.push(id.clone()),
+        }
+    }
+    vanished.extend(history.deleted.iter().cloned());
+    MailPage::delta(items, vanished, history.next.clone())
 }
 
 #[cfg(test)]

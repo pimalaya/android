@@ -35,7 +35,6 @@ public class E2eMailSendTest extends E2eCase {
         "offline-store: An action is a local write / A marker written with the radio off",
     })
     public void aMessageSentToSelfIsDeliveredFiledOnceAndDrained() throws Exception {
-        requires(!target.service.equals("jmap"), "a JMAP account sends nothing yet");
         connected();
         String inbox = role(phone, "inbox");
         String sent = role(phone, "sent");
@@ -115,7 +114,6 @@ public class E2eMailSendTest extends E2eCase {
         "mail: Mail syncs on Wi-Fi only / Opening a message on mobile data",
     })
     public void onMobileDataTheOutboxGoesOutAndNothingIsListed() throws Exception {
-        requires(!target.service.equals("jmap"), "a JMAP account sends nothing yet");
         String mailbox = scratch();
         fixture.seed(mailbox, message("before"));
         connected();

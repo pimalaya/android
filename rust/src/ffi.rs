@@ -31,6 +31,7 @@ use jni::{
     objects::{JObject, JString},
     refs::Reference,
 };
+use log::error;
 use serde::de::DeserializeOwned;
 use serde_json::{from_str, to_string};
 use url::Url;
@@ -57,7 +58,7 @@ impl<'any, E: StdError> ErrorPolicy<JObject<'any>, E> for ErrorReply {
         _captures: &mut (),
         err: E,
     ) -> JniResult<JObject<'any>> {
-        log::error!("native call failed: {err}");
+        error!("native call failed: {err}");
         internal(env, err.to_string())
     }
 
@@ -66,7 +67,7 @@ impl<'any, E: StdError> ErrorPolicy<JObject<'any>, E> for ErrorReply {
         _captures: &mut (),
         payload: Box<dyn Any + Send + 'static>,
     ) -> JniResult<JObject<'any>> {
-        log::error!("native call panicked");
+        error!("native call panicked");
         internal(env, panic_hint(payload))
     }
 }
@@ -83,7 +84,7 @@ macro_rules! log_and_default {
                 _captures: &mut (),
                 err: E,
             ) -> JniResult<$answer> {
-                log::error!("native call failed: {err}");
+                error!("native call failed: {err}");
                 Ok(<$answer>::default())
             }
 
@@ -92,7 +93,7 @@ macro_rules! log_and_default {
                 _captures: &mut (),
                 payload: Box<dyn Any + Send + 'static>,
             ) -> JniResult<$answer> {
-                log::error!("native call panicked: {}", panic_hint(payload));
+                error!("native call panicked: {}", panic_hint(payload));
                 Ok(<$answer>::default())
             }
         }
@@ -194,21 +195,8 @@ pub fn error_json(error: impl Into<BridgeError>) -> String {
 }
 
 #[cfg(test)]
-pub mod tests {
-    use serde::Serialize;
-    use serde_json::{to_string, to_value};
-
+mod tests {
     use crate::{account::Backend, client::Auth, ffi::*};
-
-    /// Asserts the value serializes its keys in alphabetical order.
-    ///
-    /// The order a `json!` reply had: serde_json is built without
-    /// `preserve_order`.
-    pub fn assert_key_order(value: &impl Serialize) {
-        let typed = to_string(value).unwrap();
-        let sorted = to_string(&to_value(value).unwrap()).unwrap();
-        assert_eq!(typed, sorted);
-    }
 
     /// The account argument decodes to what the positional `baseUrl, login,
     /// password` gave, per export family; token-only reads take the secret.
