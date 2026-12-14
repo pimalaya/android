@@ -1,0 +1,68 @@
+name: E2E
+
+# The end-to-end suite (cairn/changes/e2e-suite) against the Pimalaya test
+# accounts, by hand only: the targets are shared accounts whose quotas a
+# push storm would burn, and a run writes to them. Never on push.
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: Providers or single targets, comma separated (all, fastmail, google, microsoft, google-imap...)
+        required: true
+        default: fastmail,google,microsoft
+      only:
+        description: Test classes to run, comma separated (E2eMailSendTest...), empty for all
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    if: github.repository == 'pimalaya/android'
+    runs-on: ubuntu-24.04
+    env:
+      GRADLE_USER_HOME: ${{ github.workspace }}/android/.gradle-home
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: soywod
+          skipPush: true
+          extraPullNames: nix-community
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust -> target
+          key: ${{ hashFiles('flake.lock') }}
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      # The suite runs on the JVM with the host libpimalaya.so, as the unit
+      # tests do: no emulator. A target whose secrets are unset skips.
+      - name: End-to-end suite
+        env:
+          TARGETS: ${{ inputs.targets }}
+          ONLY: ${{ inputs.only }}
+          FASTMAIL_APP_PASSWORD: ${{ secrets.FASTMAIL_APP_PASSWORD }}
+          FASTMAIL_DAV_PASSWORD: ${{ secrets.FASTMAIL_DAV_PASSWORD }}
+          FASTMAIL_JMAP_TOKEN: ${{ secrets.FASTMAIL_JMAP_TOKEN }}
+          GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
+          MICROSOFT_TENANT_ID: ${{ secrets.MICROSOFT_TENANT_ID }}
+          MICROSOFT_CLIENT_ID: ${{ secrets.MICROSOFT_CLIENT_ID }}
+          MICROSOFT_CLIENT_SECRET: ${{ secrets.MICROSOFT_CLIENT_SECRET }}
+        run: |
+          args=(-p android :app:e2eTest --console=plain "-Pe2e.targets=$TARGETS")
+          if [ -n "$ONLY" ]; then args+=("-Pe2e.only=$ONLY"); fi
+          nix develop --command gradle "${args[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: e2e-report
+          path: android/app/build/reports/e2e
+          if-no-files-found: ignore
