@@ -12,7 +12,9 @@ use secrecy::SecretString;
 use url::Url;
 
 use crate::client::trust::*;
-use crate::client::{Auth, Client, Host, USER_AGENT, http::HttpWay, jmap::Jmap, webdav::Webdav};
+use crate::client::{
+    Auth, Client, Host, USER_AGENT, fake::hand, http::HttpWay, jmap::Jmap, webdav::Webdav,
+};
 
 /// A server answering each request with the next scripted answer.
 struct Scripted {
@@ -43,8 +45,8 @@ impl Scripted {
 }
 
 impl Host for Scripted {
-    fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
-        Ok(std::mem::take(&mut self.pending))
+    fn read(&mut self, _url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
+        Ok(hand(&mut self.pending, into))
     }
 
     fn write(&mut self, url: &str, bytes: &[u8]) -> Result<(), BridgeError> {

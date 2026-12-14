@@ -62,8 +62,9 @@ use crate::{
 /// The size a read buffer of an exchange starts at, in octets.
 pub const READ_BUFFER_SIZE: usize = 16 * 1024;
 
-/// The size a read buffer of an exchange may grow to, in octets: past
-/// the largest chunk the transport hands, a throttled answer read whole.
+/// The size a read buffer of an exchange may grow to, in octets: the most
+/// a coroutine leaves unread, a throttled answer read whole spread over as
+/// many reads as it needs.
 pub const READ_BUFFER_LIMIT: usize = 1024 * 1024;
 
 /// The stream an exchange goes on.

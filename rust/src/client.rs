@@ -94,10 +94,25 @@ impl<'a> Auth<'a> {
     }
 }
 
+/// The most octets one read asks of the transport.
+pub const READ_CHUNK: usize = 16 * 1024;
+
+/// What one read of a stream handed.
+#[derive(Debug, Eq, PartialEq)]
+pub enum StreamRead {
+    /// This many octets, read into the caller's buffer, zero at the end.
+    Into(usize),
+    /// The first octets of an HTTP answer, read whole to tell whether it
+    /// is throttled ([`Client::http_read`]), maybe past the caller's
+    /// buffer; empty at the end.
+    Whole(Vec<u8>),
+}
+
 /// What the bridge asks of the app: its sockets and its store.
 pub trait Host {
-    /// Reads the next chunk from the stream open on `url`, empty at its end.
-    fn read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError>;
+    /// Reads the next octets from the stream open on `url` into `into`,
+    /// at most its length: how many came, zero at its end.
+    fn read(&mut self, url: &str, into: &mut [u8]) -> Result<usize, BridgeError>;
 
     /// Writes and flushes bytes to the stream open on `url`.
     fn write(&mut self, url: &str, bytes: &[u8]) -> Result<(), BridgeError>;
@@ -175,12 +190,13 @@ impl<H: Host> Client<H> {
 
 /// Transport policy, which every byte read or written passes through.
 impl<H: Host> Client<H> {
-    /// Reads the next chunk from the stream open on `url`.
+    /// Reads the next octets from the stream open on `url` into `into`:
+    /// how many came, zero at its end.
     ///
     /// A failure drops the connection ([`Self::reset`]), so the next use
     /// opens another rather than talking on a dead or desynced one.
-    pub fn read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError> {
-        let read = self.host.read(url);
+    pub fn read(&mut self, url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
+        let read = self.host.read(url, into);
         if read.is_err() {
             self.reset(url);
         }

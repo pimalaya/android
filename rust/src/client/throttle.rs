@@ -38,7 +38,7 @@ use io_gmail::v1::send::GmailApiError;
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 
 use crate::{
-    client::{Client, Host},
+    client::{Client, Host, READ_CHUNK, StreamRead},
     error::BridgeError,
     mail::gmail::{minute_pause, quota},
 };
@@ -173,11 +173,12 @@ impl<H: Host> Client<H> {
         }
     }
 
-    /// Reads the next chunk of the answer from `url`.
+    /// Reads the next octets of the answer from `url` into `into`.
     ///
     /// The first read reads its head, and the whole answer when it may be
-    /// throttled, retrying the request within the bounds.
-    pub fn http_read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError> {
+    /// throttled, retrying the request within the bounds: those octets
+    /// come back whole ([`StreamRead::Whole`]), the others into `into`.
+    pub fn http_read(&mut self, url: &str, into: &mut [u8]) -> Result<StreamRead, BridgeError> {
         let exchange = &mut self.exchange;
         let fresh = !exchange.answering
             && exchange.url == url
@@ -185,11 +186,11 @@ impl<H: Host> Client<H> {
             && !exchange.request.starts_with(b"HEAD ");
         if !fresh {
             let following = exchange.answering && exchange.url == url;
-            let chunk = self.read(url)?;
+            let n = self.read(url, into)?;
             if following {
-                self.follow(url, &chunk);
+                self.follow(url, &into[..n]);
             }
-            return Ok(chunk);
+            return Ok(StreamRead::Into(n));
         }
         self.exchange.answering = true;
 
@@ -198,7 +199,7 @@ impl<H: Host> Client<H> {
             let refusal = match self.read_answer(url)? {
                 Answered::Passed(bytes) => {
                     self.begin_follow(url, &bytes);
-                    return Ok(bytes);
+                    return Ok(StreamRead::Whole(bytes));
                 }
                 // NOTE: a timed-out read may be a server still at work, not
                 // an idle close: sending again could apply it twice, or meet
@@ -208,7 +209,7 @@ impl<H: Host> Client<H> {
                 {
                     return match lost {
                         Some(err) => Err(err),
-                        None => Ok(Vec::new()),
+                        None => Ok(StreamRead::Whole(Vec::new())),
                     };
                 }
                 Answered::Lost(lost) => {
@@ -232,7 +233,7 @@ impl<H: Host> Client<H> {
                     short(url)
                 );
                 self.begin_follow(url, &refusal.bytes);
-                return Ok(refusal.bytes);
+                return Ok(StreamRead::Whole(refusal.bytes));
             }
 
             let (delay, budget) = match (refusal.retry_after, refusal.throttle) {
@@ -264,7 +265,7 @@ impl<H: Host> Client<H> {
                     refusal.reason
                 );
                 self.begin_follow(url, &refusal.bytes);
-                return Ok(refusal.bytes);
+                return Ok(StreamRead::Whole(refusal.bytes));
             }
 
             log::debug!(
@@ -279,7 +280,7 @@ impl<H: Host> Client<H> {
             if let Err(err) = self.host.sleep(delay) {
                 log::debug!("{} wait cut short ({err}), giving up", short(url));
                 self.begin_follow(url, &refusal.bytes);
-                return Ok(refusal.bytes);
+                return Ok(StreamRead::Whole(refusal.bytes));
             }
             self.waited += delay;
             retries += 1;
@@ -376,6 +377,16 @@ impl<H: Host> Client<H> {
         }
     }
 
+    /// Reads the next octets from `url` onto the end of `bytes`, at most
+    /// [`READ_CHUNK`]: how many came, zero at its end.
+    fn read_onto(&mut self, url: &str, bytes: &mut Vec<u8>) -> Result<usize, BridgeError> {
+        let at = bytes.len();
+        bytes.resize(at + READ_CHUNK, 0);
+        let read = self.read(url, &mut bytes[at..]);
+        bytes.truncate(at + read.as_ref().map_or(0, |n| *n));
+        read
+    }
+
     /// Reads an answer's head, and its body when it may be throttled.
     fn read_answer(&mut self, url: &str) -> Result<Answered, BridgeError> {
         self.exchange.limited = false;
@@ -388,17 +399,16 @@ impl<H: Host> Client<H> {
             if bytes.len() > HEAD_CAP {
                 return Ok(Answered::Passed(bytes));
             }
-            let chunk = match self.read(url) {
+            let n = match self.read_onto(url, &mut bytes) {
                 Err(err) if bytes.is_empty() => return Ok(Answered::Lost(Some(err))),
                 read => read?,
             };
-            if chunk.is_empty() && bytes.is_empty() {
+            if n == 0 && bytes.is_empty() {
                 return Ok(Answered::Lost(None));
             }
-            if chunk.is_empty() {
+            if n == 0 {
                 return Ok(Answered::Passed(bytes));
             }
-            bytes.extend_from_slice(&chunk);
         };
 
         let Some(head) = Head::parse(&bytes[..head_end]) else {
@@ -416,11 +426,9 @@ impl<H: Host> Client<H> {
                     return Ok(Answered::Passed(bytes));
                 }
                 Body::Partial => {
-                    let chunk = self.read(url)?;
-                    if chunk.is_empty() {
+                    if self.read_onto(url, &mut bytes)? == 0 {
                         return Ok(Answered::Passed(bytes));
                     }
-                    bytes.extend_from_slice(&chunk);
                 }
             }
         };
@@ -1012,7 +1020,22 @@ mod tests {
 
     use jiff::Timestamp;
 
-    use crate::client::throttle::*;
+    use crate::client::{fake::hand_front, throttle::*};
+
+    impl<H: Host> Client<H> {
+        /// Reads the next octets of `url`'s answer through a buffer of
+        /// [`READ_CHUNK`], an answer read whole handed whole.
+        fn http_read_next(&mut self, url: &str) -> Result<Vec<u8>, BridgeError> {
+            let mut into = vec![0; READ_CHUNK];
+            match self.http_read(url, &mut into)? {
+                StreamRead::Into(n) => {
+                    into.truncate(n);
+                    Ok(into)
+                }
+                StreamRead::Whole(bytes) => Ok(bytes),
+            }
+        }
+    }
 
     fn head(text: &str) -> Head {
         Head::parse(text.as_bytes()).unwrap()
@@ -1097,7 +1120,7 @@ mod tests {
             let mut client =
                 Client::new(Scripted::new(&[answer.as_bytes()], "2026-10-11T08:00:00Z"));
             client.http_write(GRAPH, GRAPH_GET).unwrap();
-            let read = client.http_read(GRAPH).unwrap();
+            let read = client.http_read_next(GRAPH).unwrap();
             assert_eq!(read, answer.as_bytes());
             assert!(client.host.slept.is_empty());
             assert_eq!(client.host.settled, 0);
@@ -1254,12 +1277,12 @@ mod tests {
     }
 
     impl Host for Scripted {
-        fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
+        fn read(&mut self, _url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
             if self.failing > 0 {
                 self.failing -= 1;
                 return Err(self.failure.into());
             }
-            Ok(self.answers.pop_front().unwrap_or_default())
+            Ok(hand_front(&mut self.answers, into))
         }
 
         fn write(&mut self, _url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -1325,19 +1348,19 @@ mod tests {
         let answers = vec![refused.as_slice(); MAX_RETRIES as usize + 1];
         let mut client = Client::new(Scripted::new(&answers, "2026-10-07T08:49:20Z"));
         client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), refused);
+        assert_eq!(client.http_read_next(URL).unwrap(), refused);
         assert!(client.limited(), "a rate limit given up on");
 
         let daily = answer("403 Forbidden", br#"{"reason":"dailyLimitExceeded"}"#);
         let mut client = Client::new(Scripted::new(&[&daily], "2026-10-07T08:49:20Z"));
         client.http_write(URL, REQUEST).unwrap();
-        client.http_read(URL).unwrap();
+        client.http_read_next(URL).unwrap();
         assert!(client.limited(), "a daily quota");
 
         let denied = answer("403 Forbidden", b"Forbidden");
         let mut client = Client::new(Scripted::new(&[&denied], "2026-10-07T08:49:20Z"));
         client.http_write(URL, REQUEST).unwrap();
-        client.http_read(URL).unwrap();
+        client.http_read_next(URL).unwrap();
         assert!(!client.limited(), "a plain refusal");
     }
 
@@ -1348,7 +1371,7 @@ mod tests {
         let mut client = Client::new(Scripted::new(&[&refused, &served], "2026-10-07T08:49:20Z"));
 
         client.http_write(URL, REQUEST).unwrap();
-        let read = client.http_read(URL).unwrap();
+        let read = client.http_read_next(URL).unwrap();
 
         assert_eq!(read, served);
         assert_eq!(client.host.writes, [REQUEST, REQUEST]);
@@ -1372,7 +1395,7 @@ mod tests {
         client.gmail_pace = Some("token".into());
 
         client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
+        assert_eq!(client.http_read_next(URL).unwrap(), served);
 
         // NOTE: two, then three seconds, never the forty to the minute.
         assert_eq!(
@@ -1390,7 +1413,7 @@ mod tests {
         ));
 
         client.http_write(URL, REQUEST).unwrap();
-        let read = client.http_read(URL).unwrap();
+        let read = client.http_read_next(URL).unwrap();
 
         // NOTE: one wait to the next minute fits the budget, a second
         // does not.
@@ -1409,7 +1432,7 @@ mod tests {
         ));
 
         client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
+        assert_eq!(client.http_read_next(URL).unwrap(), served);
 
         // NOTE: two short back-offs, never the forty to the next minute.
         assert_eq!(client.host.slept.len(), 2);
@@ -1432,7 +1455,7 @@ mod tests {
         let mut client = Client::new(Scripted::new(&[&refused, &served], "2026-10-10T20:21:40Z"));
 
         client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
+        assert_eq!(client.http_read_next(URL).unwrap(), served);
         assert_eq!(client.host.slept, [Duration::from_millis(1500)]);
     }
 
@@ -1444,7 +1467,7 @@ mod tests {
         let mut client = Client::new(Scripted::new(&[refused, &served], "2026-10-07T08:49:20Z"));
 
         client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
+        assert_eq!(client.http_read_next(URL).unwrap(), served);
         assert_eq!(client.host.slept, [Duration::from_secs(3)]);
     }
 
@@ -1583,7 +1606,7 @@ mod tests {
         client.host.reused = true;
 
         client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), served);
+        assert_eq!(client.http_read_next(GRAPH).unwrap(), served);
 
         assert_eq!(client.host.writes, [GRAPH_GET, GRAPH_GET]);
         assert_eq!(client.host.resets, 1);
@@ -1598,7 +1621,7 @@ mod tests {
         client.host.failing = 1;
 
         client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), served);
+        assert_eq!(client.http_read_next(GRAPH).unwrap(), served);
         assert_eq!(client.host.writes, [GRAPH_GET, GRAPH_GET]);
     }
 
@@ -1608,20 +1631,20 @@ mod tests {
         let mut post = Client::new(Scripted::new(&[b""], "2026-10-11T08:00:00Z"));
         post.host.reused = true;
         post.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert!(post.http_read(GRAPH).unwrap().is_empty());
+        assert!(post.http_read_next(GRAPH).unwrap().is_empty());
         assert_eq!(post.host.writes.len(), 1);
 
         // NOTE: a fresh connection ending is an answer, not an idle close.
         let mut fresh = Client::new(Scripted::new(&[b""], "2026-10-11T08:00:00Z"));
         fresh.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert!(fresh.http_read(GRAPH).unwrap().is_empty());
+        assert!(fresh.http_read_next(GRAPH).unwrap().is_empty());
         assert_eq!(fresh.host.writes.len(), 1);
 
         let mut failing = Client::new(Scripted::new(&[], "2026-10-11T08:00:00Z"));
         failing.host.reused = true;
         failing.host.failing = 2;
         failing.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert!(failing.http_read(GRAPH).is_err());
+        assert!(failing.http_read_next(GRAPH).is_err());
         assert_eq!(failing.host.writes.len(), 2, "sent again once");
     }
 
@@ -1635,7 +1658,7 @@ mod tests {
             "Transport read failed: java.net.SocketTimeoutException: Read timed out";
 
         client.http_write(GRAPH, GRAPH_PUT).unwrap();
-        assert!(client.http_read(GRAPH).is_err());
+        assert!(client.http_read_next(GRAPH).is_err());
         assert_eq!(client.host.writes, [GRAPH_PUT]);
     }
 
@@ -1646,13 +1669,13 @@ mod tests {
         let mut lost = Client::new(Scripted::new(&[b""], "2026-10-11T08:00:00Z"));
         lost.http_write(GRAPH, GRAPH_POST).unwrap();
         assert!(!lost.sent(), "its answer not awaited yet");
-        assert!(lost.http_read(GRAPH).unwrap().is_empty());
+        assert!(lost.http_read_next(GRAPH).unwrap().is_empty());
         assert!(lost.sent());
 
         let served = answer("500 Internal Server Error", b"{}");
         let mut answered = Client::new(Scripted::new(&[&served], "2026-10-11T08:00:00Z"));
         answered.http_write(GRAPH, GRAPH_POST).unwrap();
-        answered.http_read(GRAPH).unwrap();
+        answered.http_read_next(GRAPH).unwrap();
         assert!(answered.sent(), "its status is the verdict, read beside it");
 
         answered.http_write(GRAPH, GRAPH_POST).unwrap();
@@ -1671,7 +1694,7 @@ mod tests {
             "2026-10-11T08:00:00Z",
         ));
         post.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert_eq!(post.http_read(GRAPH).unwrap(), unavailable);
+        assert_eq!(post.http_read_next(GRAPH).unwrap(), unavailable);
         assert_eq!(post.host.writes, [GRAPH_POST]);
         assert!(post.host.slept.is_empty());
 
@@ -1680,7 +1703,7 @@ mod tests {
             "2026-10-11T08:00:00Z",
         ));
         get.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(get.http_read(GRAPH).unwrap(), served);
+        assert_eq!(get.http_read_next(GRAPH).unwrap(), served);
         assert_eq!(get.host.writes, [GRAPH_GET, GRAPH_GET]);
     }
 
@@ -1693,7 +1716,7 @@ mod tests {
         client.host.stops = true;
 
         client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), refused);
+        assert_eq!(client.http_read_next(GRAPH).unwrap(), refused);
         assert_eq!(client.host.writes, [GRAPH_GET], "not sent again");
         assert_eq!(client.waited, Duration::ZERO);
     }
@@ -1706,7 +1729,7 @@ mod tests {
         let mut post = Client::new(Scripted::new(&[&refused, &served], "2026-10-11T08:00:00Z"));
 
         post.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert_eq!(post.http_read(GRAPH).unwrap(), served);
+        assert_eq!(post.http_read_next(GRAPH).unwrap(), served);
         assert_eq!(post.host.writes, [GRAPH_POST, GRAPH_POST]);
     }
 
@@ -1718,9 +1741,9 @@ mod tests {
 
         client.http_write(GRAPH, GRAPH_GET).unwrap();
         assert_eq!(client.host.begun, 1, "a new request begins on its origin");
-        client.http_read(GRAPH).unwrap();
+        client.http_read_next(GRAPH).unwrap();
         assert_eq!(client.host.settled, 0, "four octets still to come");
-        client.http_read(GRAPH).unwrap();
+        client.http_read_next(GRAPH).unwrap();
         assert_eq!(client.host.settled, 1);
 
         client.http_write(GRAPH, GRAPH_GET).unwrap();
@@ -1740,10 +1763,10 @@ mod tests {
         ));
         client.http_write(GRAPH, GRAPH_GET).unwrap();
         for _ in 0..3 {
-            client.http_read(GRAPH).unwrap();
+            client.http_read_next(GRAPH).unwrap();
             assert_eq!(client.host.settled, 0);
         }
-        client.http_read(GRAPH).unwrap();
+        client.http_read_next(GRAPH).unwrap();
         assert_eq!(client.host.settled, 1);
     }
 
@@ -1754,7 +1777,7 @@ mod tests {
         for answer in [&closing[..], &unframed[..]] {
             let mut client = Client::new(Scripted::new(&[answer], "2026-10-11T08:00:00Z"));
             client.http_write(GRAPH, GRAPH_GET).unwrap();
-            client.http_read(GRAPH).unwrap();
+            client.http_read_next(GRAPH).unwrap();
             assert_eq!(client.host.settled, 0);
         }
 
@@ -1764,7 +1787,7 @@ mod tests {
             "2026-10-11T08:00:00Z",
         ));
         excess.http_write(GRAPH, GRAPH_GET).unwrap();
-        excess.http_read(GRAPH).unwrap();
+        excess.http_read_next(GRAPH).unwrap();
         assert_eq!(excess.host.settled, 0);
         assert_eq!(excess.host.resets, 1);
     }
@@ -1775,7 +1798,7 @@ mod tests {
         let answers: Vec<&[u8]> = vec![&refused; MAX_RETRIES as usize + 1];
         let mut client = Client::new(Scripted::new(&answers, "2026-10-11T08:00:00Z"));
         client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), refused);
+        assert_eq!(client.http_read_next(GRAPH).unwrap(), refused);
         assert_eq!(client.host.settled, 1);
     }
 
@@ -1787,7 +1810,7 @@ mod tests {
         let served = answer("200 OK", b"{}");
         let mut client = Client::new(Scripted::new(&[&served], "2026-10-11T08:00:00Z"));
         client.http_write(URL, REQUEST).unwrap();
-        client.http_read(URL).unwrap();
+        client.http_read_next(URL).unwrap();
         assert!(client.sent());
 
         client.pace_gmail(key, GMAIL_UNITS_PER_MINUTE).unwrap();

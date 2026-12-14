@@ -11,7 +11,7 @@
 # reset, the connection eviction silently stops working; for pause, a
 # throttled wait falls back to one no stop cuts).
 -keep class org.pimalaya.client.Transport {
-    byte[] read(java.lang.String);
+    int read(java.lang.String, byte[], int);
     void write(java.lang.String, byte[]);
     void starttls(java.lang.String);
     boolean begin(java.lang.String);

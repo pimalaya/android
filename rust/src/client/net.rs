@@ -7,20 +7,24 @@
 //! A stream opens by URL ([`NetUrlOpen`], or [`NetStreams::open`]), one per
 //! origin as the transport keeps one connection per origin, the
 //! transport connecting on its first byte; a `NetConnect` opens a plain TCP
-//! stream alone, a DNS resolver's. A read takes the chunk the transport
-//! hands, however large, spread over as many fills of the read buffer as it
-//! needs; its deadline is the transport's, so a read asking one of its own,
-//! a zero one included, is refused rather than blocking past it. A TLS
-//! upgrade offers no application protocol, so one asking any is refused. A
-//! failure of the transport reaches the coroutine as a failed request whose
-//! source is the [`BridgeError`] itself.
+//! stream alone, a DNS resolver's. A read asks the transport for at most
+//! the free space of the stream's read buffer, read straight into it; the
+//! first octets of an HTTP answer, which the throttling reads whole, go in
+//! as far as they fit, the rest carried by the stream and served first by
+//! its next reads. Its deadline is the transport's, so a read asking one of
+//! its own, a zero one included, is refused rather than blocking past it.
+//! A TLS upgrade offers no application protocol, so one asking any is
+//! refused. A failure of the transport reaches the coroutine as a failed
+//! request whose source is the [`BridgeError`] itself.
 //!
-//! A close drops the transport's connection alone: the pump forgets the
-//! stream's read buffer as it hands the close out. A stream opened again on
-//! an origin takes its handle back, so the open forgets the bytes left
-//! unread on it.
+//! A close drops the transport's connection and what the stream carried:
+//! the pump forgets the stream's read buffer as it hands the close out. A
+//! stream opened again on an origin takes its handle back, so the open
+//! forgets the bytes left unread on it; a stream a stopped run left out of
+//! step has its connection dropped first, as its reply may still come.
 
 use core::cell::RefCell;
+use std::collections::VecDeque;
 
 use io_free::{
     app::{self, Serve},
@@ -40,7 +44,7 @@ use io_net::{
 use url::Url;
 
 use crate::{
-    client::{Client, Host},
+    client::{Client, Host, StreamRead},
     error::BridgeError,
 };
 
@@ -86,8 +90,13 @@ vocab! {
 
 /// The native call's transport, as the net module reaches it.
 pub trait Transport {
-    /// Reads the next chunk from `stream`, empty at its end.
-    fn stream_read(&mut self, stream: &NetStream) -> Result<Vec<u8>, BridgeError>;
+    /// Reads the next octets from `stream` into `into`, at most its length,
+    /// or the first octets of an HTTP answer whole.
+    fn stream_read(
+        &mut self,
+        stream: &NetStream,
+        into: &mut [u8],
+    ) -> Result<StreamRead, BridgeError>;
 
     /// Writes and flushes `bytes` to `stream`.
     fn stream_write(&mut self, stream: &NetStream, bytes: &[u8]) -> Result<(), BridgeError>;
@@ -102,10 +111,14 @@ pub trait Transport {
 /// Every byte through the client's transport policy: throttled streams by
 /// HTTP's exchange, the others as they are.
 impl<H: Host> Transport for Client<H> {
-    fn stream_read(&mut self, stream: &NetStream) -> Result<Vec<u8>, BridgeError> {
+    fn stream_read(
+        &mut self,
+        stream: &NetStream,
+        into: &mut [u8],
+    ) -> Result<StreamRead, BridgeError> {
         match stream.throttled {
-            true => self.http_read(&stream.url),
-            false => self.read(&stream.url),
+            true => self.http_read(&stream.url, into),
+            false => self.read(&stream.url, into).map(StreamRead::Into),
         }
     }
 
@@ -159,7 +172,16 @@ pub struct NetStream {
 /// handle per origin.
 pub struct NetStreams<'a> {
     wire: &'a Wire<'a>,
-    streams: Vec<(String, NetStream)>,
+    streams: Vec<Opened>,
+}
+
+/// A stream of the module, by the origin it is keyed by.
+struct Opened {
+    origin: String,
+    stream: NetStream,
+    /// The octets of an answer read whole that the stream's reads did not
+    /// hand yet.
+    carry: VecDeque<u8>,
 }
 
 impl NetStreams<'_> {
@@ -170,7 +192,10 @@ impl NetStreams<'_> {
     /// origin: a run walking many URLs of a server touches one stream.
     pub fn open(&mut self, url: &str, throttled: bool) -> Handle {
         let origin = origin(url);
-        let at = self.streams.iter().position(|(o, _)| *o == origin);
+        let at = self
+            .streams
+            .iter()
+            .position(|opened| opened.origin == origin);
         let stream = NetStream {
             url: url.into(),
             throttled,
@@ -178,11 +203,15 @@ impl NetStreams<'_> {
 
         let at = match at {
             Some(at) => {
-                self.streams[at].1 = stream;
+                self.streams[at].stream = stream;
                 at
             }
             None => {
-                self.streams.push((origin, stream));
+                self.streams.push(Opened {
+                    origin,
+                    stream,
+                    carry: VecDeque::new(),
+                });
                 self.streams.len() - 1
             }
         };
@@ -190,24 +219,76 @@ impl NetStreams<'_> {
         Handle(at as u32)
     }
 
+    /// Opens the stream on `url` as [`Self::open`] does, forgetting what it
+    /// held: its read buffer, its out-of-step mark and what it carried.
+    ///
+    /// A stream a stopped run left out of step has its connection dropped
+    /// first, so the reply it may still get is never read as another's.
+    fn reopen<B: HostBuffers>(&mut self, url: &str, throttled: bool, buffers: &mut B) -> Handle {
+        let origin = origin(url);
+        let at = self
+            .streams
+            .iter()
+            .position(|opened| opened.origin == origin);
+
+        if let Some(at) = at
+            && buffers.out_of_step(Handle(at as u32))
+        {
+            log::debug!("stream {at} out of step, its connection dropped");
+            let _ = self.close(Handle(at as u32));
+        }
+
+        let handle = self.open(url, throttled);
+        self.streams[handle.0 as usize].carry.clear();
+        buffers.remove(handle);
+        handle
+    }
+
+    /// The stream behind `handle`.
+    fn opened(&mut self, handle: Handle) -> Result<&mut Opened, NetError> {
+        let opened = self.streams.get_mut(handle.0 as usize);
+        opened.ok_or_else(|| failed(format!("No stream open as {}", handle.0)))
+    }
+
     /// The stream behind `handle`.
     fn stream(&self, handle: Handle) -> Result<&NetStream, NetError> {
         let stream = self
             .streams
             .get(handle.0 as usize)
-            .map(|(_, stream)| stream);
+            .map(|opened| &opened.stream);
         stream.ok_or_else(|| failed(format!("No stream open as {}", handle.0)))
     }
 
-    /// Reads the next chunk of `handle`'s stream, refusing a deadline.
-    fn read(&self, handle: Handle, timeout: bool) -> Result<Vec<u8>, NetError> {
-        if timeout {
-            return Err(failed("The transport reads under its own deadline only"));
+    /// Reads the next octets of `handle`'s stream into `into`, those it
+    /// carries first: how many, zero at its end.
+    ///
+    /// The first octets of an HTTP answer come whole: what does not fit is
+    /// carried.
+    fn read(&mut self, handle: Handle, into: &mut [u8]) -> Result<usize, NetError> {
+        let wire = self.wire;
+        let opened = self.opened(handle)?;
+
+        if !opened.carry.is_empty() {
+            let n = into.len().min(opened.carry.len());
+            for (to, from) in into.iter_mut().zip(opened.carry.drain(..n)) {
+                *to = from;
+            }
+            return Ok(n);
         }
 
-        let stream = self.stream(handle)?;
-        let read = self.wire.transport.borrow_mut().stream_read(stream);
-        read.map_err(NetError::failed)
+        let read = wire
+            .transport
+            .borrow_mut()
+            .stream_read(&opened.stream, into);
+        match read.map_err(NetError::failed)? {
+            StreamRead::Into(n) => Ok(n),
+            StreamRead::Whole(bytes) => {
+                let n = into.len().min(bytes.len());
+                into[..n].copy_from_slice(&bytes[..n]);
+                opened.carry.extend(&bytes[n..]);
+                Ok(n)
+            }
+        }
     }
 
     /// Writes `bytes` to `handle`'s stream.
@@ -242,10 +323,12 @@ impl NetStreams<'_> {
         upgraded.map_err(NetError::failed)
     }
 
-    /// Drops `handle`'s connection.
-    fn close(&self, handle: Handle) -> Result<(), NetError> {
-        let url = &self.stream(handle)?.url;
-        self.wire.transport.borrow_mut().stream_close(url);
+    /// Drops `handle`'s connection and what the stream carried.
+    fn close(&mut self, handle: Handle) -> Result<(), NetError> {
+        let wire = self.wire;
+        let opened = self.opened(handle)?;
+        opened.carry.clear();
+        wire.transport.borrow_mut().stream_close(&opened.stream.url);
         Ok(())
     }
 }
@@ -265,7 +348,7 @@ impl<'a> app::Module<'a> for NetStreams<'a> {
 /// Serves the network over the transport: a stream by URL, a TCP connect
 /// as a `tcp://` URL; the datagram, accept and wait requests refused. A
 /// close leaves the read buffer to the pump; an open forgets it, the handle
-/// being the origin's own.
+/// being the origin's own ([`NetStreams::reopen`]).
 impl<V> Serve<BridgeNet, V> for NetStreams<'_>
 where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<NetUrlOpen>,
@@ -273,15 +356,13 @@ where
     fn serve<B: HostBuffers>(&mut self, ask: BridgeNetYield, mut answer: Answer<'_, V, B>) {
         match ask {
             BridgeNetYield::UrlOpen(params) => {
-                let handle = self.open(&params.url, params.throttled);
-                answer.buffers().remove(handle);
+                let handle = self.reopen(&params.url, params.throttled, answer.buffers());
                 answer.reply(<V as Yields<NetUrlOpen>>::reply(Ok(handle)));
             }
             BridgeNetYield::Net(NetYield::Connect(NetConnectTo { endpoint, .. })) => match endpoint
             {
                 NetEndpoint::Tcp { host, port } => {
-                    let handle = self.open(&tcp_url(&host, port), false);
-                    answer.buffers().remove(handle);
+                    let handle = self.reopen(&tcp_url(&host, port), false, answer.buffers());
                     answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle)));
                 }
                 _ => {
@@ -290,8 +371,17 @@ where
                 }
             },
             BridgeNetYield::Net(NetYield::Read(params)) => {
-                match self.read(params.handle, params.timeout.is_some()) {
-                    Ok(bytes) => fill(answer, params.handle, &bytes),
+                let handle = params.handle;
+                if params.timeout.is_some() {
+                    let err = failed("The transport reads under its own deadline only");
+                    return answer.fail::<NetRead>(err);
+                }
+                let spare = match answer.spare(handle) {
+                    Ok(spare) => spare,
+                    Err(err) => return answer.fail::<NetRead>(err.into()),
+                };
+                match self.read(handle, spare) {
+                    Ok(n) => answer.filled(handle, n),
                     Err(err) => answer.fail::<NetRead>(err),
                 }
             }
@@ -321,29 +411,6 @@ pub type Module<'a> = NetStreams<'a>;
 
 /// Its slot: the network, which [`NetUrlOpen`] joins.
 pub type Slot = NetSlot;
-
-/// Answers `handle`'s read with `bytes`, an empty chunk being the end of
-/// the stream.
-fn fill<V: Yields<NetRead>, B: HostBuffers>(
-    mut answer: Answer<'_, V, B>,
-    handle: Handle,
-    mut bytes: &[u8],
-) {
-    loop {
-        let spare = match answer.spare(handle) {
-            Ok(spare) => spare,
-            Err(err) => return answer.fail::<NetRead>(err.into()),
-        };
-        let n = spare.len().min(bytes.len());
-        spare[..n].copy_from_slice(&bytes[..n]);
-        bytes = &bytes[n..];
-
-        if bytes.is_empty() {
-            return answer.filled(handle, n);
-        }
-        answer.buffers().filled(handle, n);
-    }
-}
 
 /// The origin the transport keys `url`'s connection by: its scheme, host
 /// and port, any userinfo, path or query left out; `url` itself when it
@@ -383,18 +450,33 @@ fn unserved() -> NetError {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, time::Duration};
+    use std::{
+        collections::VecDeque,
+        panic::{AssertUnwindSafe, catch_unwind},
+        time::Duration,
+    };
 
-    use io_free::{buffer::ReadBuffers, run::Run};
+    use io_free::{
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        run::Run,
+    };
     use io_net::{NetAsk, NetError, tls::NetTlsUpgradeParams};
     use io_random::RandomAsk;
 
     use crate::{
-        client::{Client, Host},
+        app::AppVocab,
+        client::{
+            Client, Host,
+            fake::hand,
+            net::{NetUrlOpen, NetUrlOpenParams},
+        },
         error::{BridgeError, host_failure},
     };
 
     const URL: &str = "imaps://example.org";
+
+    const HTTPS: &str = "https://example.org/";
 
     /// A transport handing scripted chunks, keeping what it was written.
     #[derive(Default)]
@@ -405,8 +487,18 @@ mod tests {
     }
 
     impl Host for Chunks {
-        fn read(&mut self, _: &str) -> Result<Vec<u8>, BridgeError> {
-            self.reads.pop_front().unwrap_or(Ok(Vec::new()))
+        fn read(&mut self, _: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
+            if let Some(Err(_)) = self.reads.front() {
+                return Err(self.reads.pop_front().unwrap().unwrap_err());
+            }
+            let Some(Ok(chunk)) = self.reads.front_mut() else {
+                return Ok(0);
+            };
+            let n = hand(chunk, into);
+            if chunk.is_empty() {
+                self.reads.pop_front();
+            }
+            Ok(n)
         }
 
         fn write(&mut self, _: &str, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -528,6 +620,188 @@ mod tests {
 
         assert_eq!(failed.message, "Connection reset");
         assert_eq!(failed.status, Some(503));
+    }
+
+    /// A transport keeping one connection, each request written queuing its
+    /// reply line: a reset drops the connection with what it still holds.
+    #[derive(Default)]
+    struct Pooled {
+        pending: Vec<u8>,
+        resets: usize,
+    }
+
+    impl Host for Pooled {
+        fn read(&mut self, _: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
+            Ok(hand(&mut self.pending, into))
+        }
+
+        fn write(&mut self, _: &str, bytes: &[u8]) -> Result<(), BridgeError> {
+            self.pending.extend_from_slice(b"reply to ");
+            self.pending.extend_from_slice(bytes);
+            self.pending.push(b'\n');
+            Ok(())
+        }
+
+        fn begin(&mut self, _: &str) -> bool {
+            false
+        }
+
+        fn settle(&mut self, _: &str) {}
+
+        fn reset(&mut self, _: &str) {
+            self.pending.clear();
+            self.resets += 1;
+        }
+
+        fn starttls(&mut self, _: &str) -> Result<(), BridgeError> {
+            Ok(())
+        }
+
+        fn serve(&mut self, _: &str) -> Result<String, BridgeError> {
+            Err("no store".into())
+        }
+    }
+
+    /// Opens the stream on `url` as a coroutine does.
+    async fn url_open(io: Io<AppVocab>, url: &str, throttled: bool) -> Handle {
+        let params = NetUrlOpenParams {
+            url: url.into(),
+            throttled,
+        };
+        let opened = io.r#yield::<NetUrlOpen, _, _>(params, |opened| opened);
+        opened.await.expect("the stream opened")
+    }
+
+    /// Reads the next line of `handle`'s stream, without its newline.
+    async fn line(io: Io<AppVocab>, handle: Handle) -> Result<Vec<u8>, NetError> {
+        io.read_until(handle, |mut view| {
+            let at = view.data().iter().position(|byte| *byte == b'\n')?;
+            let line = view.data()[..at].to_vec();
+            view.consume(at + 1);
+            Some(line)
+        })
+        .await
+    }
+
+    /// A run stopped before its reply leaves the stream out of step and
+    /// the transport's connection holding the late reply: opening the
+    /// origin again drops that connection, so the next request never
+    /// reads the reply as its own.
+    #[test]
+    fn a_stream_left_out_of_step_is_reset_before_it_opens_again() {
+        let mut client = Client::new(Pooled::default());
+
+        let read = client.app(|app| {
+            let stopped = catch_unwind(AssertUnwindSafe(|| {
+                app.run(|io| async move {
+                    let handle = url_open(io, URL, false).await;
+                    io.write(handle, &[b"first"]).await.unwrap();
+                    panic!("the run stops before its reply");
+                })
+            }));
+            assert!(stopped.is_err());
+
+            app.run(|io| async move {
+                let handle = url_open(io, URL, false).await;
+                io.write(handle, &[b"second"]).await?;
+                line(io, handle).await
+            })
+        });
+
+        assert_eq!(read.unwrap(), b"reply to second");
+        assert_eq!(client.host.resets, 1);
+    }
+
+    /// A stream opened again in step keeps the transport's connection.
+    #[test]
+    fn a_stream_in_step_opens_again_on_its_connection() {
+        let mut client = Client::new(Pooled::default());
+
+        let read = client.app(|app| {
+            app.run(|io| async move {
+                let handle = url_open(io, URL, false).await;
+                io.write(handle, &[b"first"]).await?;
+                line(io, handle).await?;
+                let handle = url_open(io, URL, false).await;
+                io.write(handle, &[b"second"]).await?;
+                line(io, handle).await
+            })
+        });
+
+        assert_eq!(read.unwrap(), b"reply to second");
+        assert_eq!(client.host.resets, 0);
+    }
+
+    /// An HTTP answer the throttling reads whole, its body past the read
+    /// buffer's limit, reaches a coroutine consuming it as it comes.
+    #[test]
+    fn a_whole_answer_past_the_read_limit_is_read_through() {
+        let body = vec![b'x'; 200 * 1024];
+        let mut answer = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(&body);
+        let len = answer.len();
+
+        let mut host = Chunks::default();
+        host.reads.push_back(Ok(answer));
+        let mut client = Client::new(host);
+
+        let read = client.app(|app| {
+            app.buffers = ReadBuffers::new(16 * 1024, 64 * 1024);
+            app.run(|io| async move {
+                let handle = url_open(io, HTTPS, true).await;
+                io.write(handle, &[b"GET / HTTP/1.1\r\n\r\n"]).await?;
+                let mut total = 0;
+                io.read_until(handle, |mut view| {
+                    let n = view.data().len();
+                    view.consume(n);
+                    total += n;
+                    (total >= len).then_some(total)
+                })
+                .await
+            })
+        });
+
+        assert_eq!(read.unwrap(), len);
+        assert!(client.host.reads.is_empty());
+    }
+
+    /// The bytes of a whole answer a stream did not read yet are dropped
+    /// when its origin opens again: the next request reads its own answer.
+    #[test]
+    fn a_stream_opened_again_drops_what_it_carried() {
+        let first = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
+        let second = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+        let mut host = Chunks::default();
+        host.reads.push_back(Ok(first.to_vec()));
+        host.reads.push_back(Ok(second.to_vec()));
+        let mut client = Client::new(host);
+
+        let read = client.app(|app| {
+            app.buffers = ReadBuffers::new(4, 1024);
+            app.run(|io| async move {
+                let handle = url_open(io, HTTPS, true).await;
+                io.write(handle, &[b"GET /1 HTTP/1.1\r\n\r\n"]).await?;
+                io.read(handle, |mut view| view.consume(4)).await?;
+                let handle = url_open(io, HTTPS, true).await;
+                io.write(handle, &[b"GET /2 HTTP/1.1\r\n\r\n"]).await?;
+                io.read_until(handle, |mut view| {
+                    let data = view.data();
+                    (data.len() >= second.len()).then(|| {
+                        let data = data[..second.len()].to_vec();
+                        view.consume(second.len());
+                        data
+                    })
+                })
+                .await
+            })
+        });
+
+        assert_eq!(read.unwrap(), second);
     }
 
     /// The catalogue answers the random bytes a SCRAM client nonce asks,

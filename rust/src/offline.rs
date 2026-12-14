@@ -1143,7 +1143,7 @@ pub(crate) mod tests {
     struct Holding(Value);
 
     impl crate::client::Host for Holding {
-        fn read(&mut self, _: &str) -> Result<Vec<u8>, crate::error::BridgeError> {
+        fn read(&mut self, _: &str, _: &mut [u8]) -> Result<usize, crate::error::BridgeError> {
             unreachable!("a mutation reads no stream")
         }
 

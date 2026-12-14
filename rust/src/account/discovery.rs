@@ -538,7 +538,7 @@ fn search_domain(input: &str) -> Result<(String, String), BridgeError> {
 mod tests {
     use crate::{
         account::discovery::*,
-        client::{Client, Host},
+        client::{Client, Host, fake::hand},
         error::BridgeError,
     };
 
@@ -550,26 +550,27 @@ mod tests {
         written: Vec<String>,
         resets: Vec<String>,
         query: Vec<u8>,
+        /// The framed answer not read yet.
+        answer: Vec<u8>,
         lose: bool,
     }
 
     impl Host for TcpResolver {
-        fn read(&mut self, _: &str) -> Result<Vec<u8>, BridgeError> {
+        fn read(&mut self, _: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
             if self.lose {
                 self.lose = false;
                 self.query.clear();
                 return Err("Connection reset".into());
             }
-            if self.query.len() < 14 {
-                return Ok(Vec::new());
+            if self.answer.is_empty() && self.query.len() >= 14 {
+                let mut reply = self.query.split_off(2);
+                self.query.clear();
+                reply[2] |= 0x80;
+                reply[3] = 0x80;
+                self.answer = (reply.len() as u16).to_be_bytes().to_vec();
+                self.answer.extend_from_slice(&reply);
             }
-            let mut reply = self.query.split_off(2);
-            self.query.clear();
-            reply[2] |= 0x80;
-            reply[3] = 0x80;
-            let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
-            framed.extend_from_slice(&reply);
-            Ok(framed)
+            Ok(hand(&mut self.answer, into))
         }
 
         fn write(&mut self, url: &str, bytes: &[u8]) -> Result<(), BridgeError> {

@@ -465,7 +465,7 @@ mod tests {
     use crate::{
         client::{
             Auth, Client, Host,
-            fake::{FakeRequest, FakeResponse, FakeServer},
+            fake::{FakeRequest, FakeResponse, FakeServer, hand_queue},
         },
         error::BridgeError,
         mail::{
@@ -733,7 +733,7 @@ mod tests {
     }
 
     impl Host for Scripted {
-        fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
+        fn read(&mut self, _url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
             if self.lost {
                 self.lost = false;
                 return Err("Connection reset".into());
@@ -747,11 +747,11 @@ mod tests {
             if self.pending.is_empty() {
                 if self.ended {
                     self.open = false;
-                    return Ok(Vec::new());
+                    return Ok(0);
                 }
                 return Err("Read timed out".into());
             }
-            Ok(self.pending.drain(..).collect())
+            Ok(hand_queue(&mut self.pending, into))
         }
 
         fn write(&mut self, _url: &str, bytes: &[u8]) -> Result<(), BridgeError> {

@@ -63,3 +63,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed an autoconfig or PACC document fetched from another server to be marked unauthenticated.
 - Changed the debug logs to leave request bodies out.
 - Changed the minimum Rust version to 1.92.
+
+### Fixed
+
+- Fixed a connection a stopped request left waiting for its reply being reused, its late reply read as the next request's.

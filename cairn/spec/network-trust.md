@@ -50,6 +50,22 @@ An HTTP answer the bridge reads whole (a JSON reply, a multistatus, a card, an e
 - WHEN the book syncs
 - THEN the read stops at 256 MiB and the pass fails on that book, the app's memory never holding the rest
 
+### Requirement: A read asks for what the read buffer holds
+The bridge SHALL ask the transport for at most the free space of the stream's read buffer, 16 KiB at most per upcall, and SHALL copy the bytes once into it. An HTTP answer the bridge read whole to tell whether it is throttled SHALL be handed over in as many reads as it needs, the bytes past the free space carried by the stream, served before the transport is read again and dropped when the stream is closed or opened again; such an answer SHALL NOT fail for outgrowing the read buffer when its reader consumes it as it comes.
+
+#### Scenario: A large refusal read whole
+- GIVEN a 403 answer with a 200 KiB body, read through a read buffer of 64 KiB at most
+- WHEN its reader consumes the bytes as they come
+- THEN the answer is read to its end, no octet lost and the read buffer never full
+
+### Requirement: A read waits on the transport's deadlines alone
+The transport SHALL give up connecting after 10 s and reading after 30 s of silence, and the bridge SHALL refuse a read asking a deadline of its own, a zero one included, without reading the transport. A coroutine needing a bounded or a zero-timeout read (IMAP IDLE, a push channel, a peek at bytes not yet sent) SHALL NOT be run on Android until the transport offers one.
+
+#### Scenario: A coroutine asks for a read deadline
+- GIVEN a coroutine reading with a timeout of its own
+- WHEN the bridge serves the read
+- THEN the read fails at once and the transport is not read
+
 ### Requirement: A server-named href stays on the server
 A principal or home set a DAV server names SHALL be used only on the origin that named it, or over https on a sibling host under the same site, a generic second level (`co.uk`) being no site.
 

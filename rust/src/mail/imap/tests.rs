@@ -22,7 +22,7 @@ use tempfile::tempdir;
 use url::Url;
 
 use crate::{
-    client::{Auth, Client, Host},
+    client::{Auth, Client, Host, fake::hand_queue},
     error::BridgeError,
     mail::{
         imap::{
@@ -383,13 +383,13 @@ impl Scripted {
 }
 
 impl Host for Scripted {
-    fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
+    fn read(&mut self, _url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
         if self.dead {
             self.dead = false;
             return Err("Transport read failed: SocketException: Connection reset".into());
         }
-        let take = self.chunk.min(self.pending.len());
-        Ok(self.pending.drain(..take).collect())
+        let most = self.chunk.min(into.len());
+        Ok(hand_queue(&mut self.pending, &mut into[..most]))
     }
 
     fn write(&mut self, _url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -1409,11 +1409,11 @@ impl Boxes {
 }
 
 impl Host for Boxes {
-    fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
+    fn read(&mut self, _url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
         if self.dead {
             return Err("Transport read failed: SocketException: Connection reset".into());
         }
-        Ok(self.pending.drain(..).collect())
+        Ok(hand_queue(&mut self.pending, into))
     }
 
     fn write(&mut self, _url: &str, bytes: &[u8]) -> Result<(), BridgeError> {

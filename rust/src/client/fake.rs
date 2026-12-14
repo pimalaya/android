@@ -14,7 +14,7 @@
 //! [`Client`]: crate::client::Client
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 
@@ -241,11 +241,18 @@ pub fn jmap_session(capabilities: Value, primary: Value) -> JmapSession {
 }
 
 impl<F: FnMut(&FakeRequest) -> FakeResponse> Host for FakeServer<F> {
-    fn read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError> {
+    fn read(&mut self, url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
         if self.lost.remove(url) {
             return Err("Connection reset".into());
         }
-        Ok(self.answers.remove(url).unwrap_or_default())
+        let Some(answer) = self.answers.get_mut(url) else {
+            return Ok(0);
+        };
+        let n = hand(answer, into);
+        if answer.is_empty() {
+            self.answers.remove(url);
+        }
+        Ok(n)
     }
 
     fn write(&mut self, url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -356,6 +363,39 @@ fn unchunk(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
 }
 
+/// Hands the front of `bytes` into `into`, as much as fits: how many
+/// octets, as a transport reads at most what it is asked.
+pub fn hand(bytes: &mut Vec<u8>, into: &mut [u8]) -> usize {
+    let n = into.len().min(bytes.len());
+    into[..n].copy_from_slice(&bytes[..n]);
+    bytes.drain(..n);
+    n
+}
+
+/// Hands the front of `queue` into `into`, as much as fits: how many
+/// octets.
+pub fn hand_queue(queue: &mut VecDeque<u8>, into: &mut [u8]) -> usize {
+    let n = into.len().min(queue.len());
+    for (to, from) in into.iter_mut().zip(queue.drain(..n)) {
+        *to = from;
+    }
+    n
+}
+
+/// Hands the first chunk of `chunks` into `into`, as much as fits, the
+/// chunk popped once handed whole: how many octets, zero for an empty
+/// chunk or none left.
+pub fn hand_front(chunks: &mut VecDeque<Vec<u8>>, into: &mut [u8]) -> usize {
+    let Some(chunk) = chunks.front_mut() else {
+        return 0;
+    };
+    let n = hand(chunk, into);
+    if chunk.is_empty() {
+        chunks.pop_front();
+    }
+    n
+}
+
 /// The reason phrase of a status (RFC 9110 section 15).
 fn reason(status: u16) -> &'static str {
     match status {
@@ -394,8 +434,8 @@ impl FakeOnce {
 }
 
 impl Host for FakeOnce {
-    fn read(&mut self, _: &str) -> Result<Vec<u8>, BridgeError> {
-        Ok(self.reply.take().unwrap_or_default())
+    fn read(&mut self, _: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
+        Ok(self.reply.as_mut().map_or(0, |reply| hand(reply, into)))
     }
 
     fn write(&mut self, _: &str, bytes: &[u8]) -> Result<(), BridgeError> {
