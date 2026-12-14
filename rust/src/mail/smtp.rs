@@ -12,10 +12,7 @@
 //! the plain socket carries the greeting, `EHLO` and `STARTTLS` and nothing
 //! else, the transport upgrading it before anything is authenticated.
 
-use core::{
-    fmt::{Display, Formatter, Result as FmtResult},
-    mem,
-};
+use core::fmt::{Display, Formatter, Result as FmtResult};
 
 use io_free::{
     buffer::{Handle, ReadBuffers},
@@ -40,7 +37,7 @@ use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    app::App,
+    app::AppWithBuffers,
     client::{Auth, Client, Host, url_user},
     error::{BridgeError, chain, host_failure},
     mail::compose::Composed,
@@ -81,8 +78,11 @@ impl<'a, H: Host> SmtpSession<'a, H> {
     }
 
     /// Runs `command` on the catalogue over the client's stream for the
-    /// URL, with the session's read buffers.
-    fn on_app<T>(&mut self, command: impl FnOnce(&mut App<'_>, &mut SmtpCommands) -> T) -> T {
+    /// URL and the session's read buffers, borrowed.
+    fn on_app<T>(
+        &mut self,
+        command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut SmtpCommands) -> T,
+    ) -> T {
         let Self {
             client,
             url,
@@ -91,11 +91,8 @@ impl<'a, H: Host> SmtpSession<'a, H> {
         } = self;
 
         client.app(|app| {
-            app.buffers = mem::replace(buffers, ReadBuffers::new(0, 0));
             commands.handle = app.modules.net.open(url, false);
-            let output = command(app, commands);
-            *buffers = mem::replace(&mut app.buffers, ReadBuffers::new(0, 0));
-            output
+            command(&mut app.with_buffers(buffers), commands)
         })
     }
 
@@ -103,7 +100,7 @@ impl<'a, H: Host> SmtpSession<'a, H> {
     /// and the command's read as its chain of messages.
     fn run<T, E>(
         &mut self,
-        command: impl FnOnce(&mut App<'_>, &mut SmtpCommands) -> Result<T, E>,
+        command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut SmtpCommands) -> Result<T, E>,
     ) -> Result<T, BridgeError>
     where
         E: core::error::Error + 'static,

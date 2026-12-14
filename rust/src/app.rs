@@ -11,7 +11,8 @@
 //! An `App` lives for one run on a native call's [`Client`], built by
 //! [`Client::app`] from the client itself, the only thing its net module
 //! is configured with. A session spanning calls keeps its read buffers and
-//! hands them to the `App` of each call.
+//! runs the `App` of each call over them ([`App::with_buffers`]), so a
+//! command cut off marks them where the session's next command looks.
 //!
 //! [`net`]: crate::client::net
 //! [`body`]: crate::mail::imap::body

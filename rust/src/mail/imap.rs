@@ -30,7 +30,7 @@ use std::{
 };
 
 use io_free::{
-    buffer::{Handle, ReadBuffers},
+    buffer::{Handle, HostBuffers, ReadBuffers},
     run::Run,
 };
 use io_imap::{
@@ -79,7 +79,7 @@ use jiff::{SignedDuration, Timestamp};
 use url::Url;
 
 use crate::{
-    app::App,
+    app::AppWithBuffers,
     client::{Auth, Client, Host, trust::require_tls, url_user},
     error::{BridgeError, chain, host_failure},
     mail::{
@@ -144,9 +144,13 @@ const HEADER_FIELDS: [&str; 9] = [
 /// without it would replay a greeting already answered, blocking until the
 /// read times out. No JNI reference: the JVM invalidates those on return.
 pub struct ImapState {
-    /// The octets read past the last answer, the next command's.
+    /// The octets read past the last answer, the next command's, and the
+    /// mark io-free sets on the stream when a command is cut off.
     buffers: ReadBuffers,
     /// The stream the commands run on, lost once one lost it.
+    ///
+    /// Its handle is the first stream each call's net module opens, so
+    /// every call finds it at `Handle(0)`, its mark included.
     commands: ImapCommands,
     url: String,
     /// What the server says it can do, read once at authentication.
@@ -163,8 +167,9 @@ pub struct ImapState {
     /// What was read of the mailbox last examined, while it has not
     /// moved ([`Cache`]).
     cache: Option<Cache>,
-    /// Whether an answer was left part unread on the connection, which is
-    /// then dropped and opened again before its next command.
+    /// Whether an answer was left part unread on the connection, or the
+    /// wire failed under it, which is then dropped and opened again before
+    /// its next command ([`Self::stale`]).
     out_of_step: bool,
     /// Whether the server names no UID on a batched body's FETCH line, so
     /// bodies are read one message after another.
@@ -218,6 +223,13 @@ impl ImapState {
             out_of_step: false,
             alone: false,
         }
+    }
+
+    /// Whether the connection must open again before its next command: an
+    /// answer left part unread or a failed wire ([`Self::out_of_step`]), or
+    /// a command cut off on it, its stream marked in the read buffers.
+    fn stale(&self) -> bool {
+        self.out_of_step || self.buffers.out_of_step(self.commands.handle)
     }
 
     /// Whether the server expunges one message alone ([`disposal`]).
@@ -300,7 +312,8 @@ impl<'a, H: Host> ImapSession<'a, H> {
 
     /// [`Self::bind`], signing in with `auth` whenever the connection
     /// opens again: first of all when an answer was left part unread on
-    /// it, so no command reads another's lines.
+    /// it or a command cut off ([`ImapState::stale`]), so no command reads
+    /// another's lines.
     pub fn signed(
         client: &'a mut Client<H>,
         state: &'a mut ImapState,
@@ -311,17 +324,17 @@ impl<'a, H: Host> ImapSession<'a, H> {
             state,
             auth: Some(auth),
         };
-        if session.state.out_of_step {
+        if session.state.stale() {
             session.reopen()?;
         }
         Ok(session)
     }
 
     /// Drops the connection, an answer left part unread on it, and opens
-    /// it again signed in, nothing selected; with no credential to sign in
-    /// with, the next [`Self::signed`] does.
+    /// it again signed in, nothing selected, its read buffers built anew;
+    /// with no credential to sign in with, the next [`Self::signed`] does.
     fn reopen(&mut self) -> Result<(), BridgeError> {
-        log::debug!("imap answer left unread, opening the connection again");
+        log::debug!("imap connection out of step, opening it again");
         self.client.reset(&self.state.url);
         let url = Url::parse(&self.state.url).map_err(|err| err.to_string())?;
         let alone = self.state.alone;
@@ -343,7 +356,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// stream for this URL, its failure read as its chain of messages.
     fn run<T, E>(
         &mut self,
-        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> Result<T, E>,
+        command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut ImapCommands) -> Result<T, E>,
     ) -> Result<T, BridgeError>
     where
         E: Error + AnswerFailure + 'static,
@@ -355,16 +368,17 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// failure, so a refusal can be told from a dead connection.
     ///
     /// A connection an earlier command left out of step opens again
-    /// first; this one leaves it so when it fails before its answer was
-    /// read to its end ([`AnswerFailure::left_unread`]) or the wire fails.
+    /// first ([`ImapState::stale`]); this one leaves it so when it fails
+    /// before its answer was read to its end ([`AnswerFailure::left_unread`])
+    /// or the wire fails, and io-free marks it so when it is cut off.
     fn attempt<T, E>(
         &mut self,
-        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> Result<T, E>,
+        command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut ImapCommands) -> Result<T, E>,
     ) -> Result<Result<T, E>, BridgeError>
     where
         E: Error + AnswerFailure + 'static,
     {
-        if self.state.out_of_step {
+        if self.state.stale() {
             self.reopen()?;
         }
 
@@ -386,7 +400,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// ([`refuses_as_it_stands`]) fails it [`BridgeError::refused`].
     fn write<T, E>(
         &mut self,
-        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> Result<T, E>,
+        command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut ImapCommands) -> Result<T, E>,
     ) -> Result<T, BridgeError>
     where
         E: Error + WriteFailure + AnswerFailure + 'static,
@@ -398,46 +412,39 @@ impl<'a, H: Host> ImapSession<'a, H> {
         })
     }
 
-    /// Runs `command` on a catalogue over the [`Client`], lent the state
-    /// that outlives the call: the read buffers and the session's stream,
-    /// opened on its URL; bodies written into `files`, which a batch alone
-    /// hands.
+    /// Runs `command` on a catalogue over the [`Client`] and the state that
+    /// outlives the call: the session's read buffers, borrowed, and its
+    /// stream, opened on its URL; bodies written into `files`, which a
+    /// batch alone hands.
     ///
-    /// The connection counts as out of step while the command runs: a
-    /// panic cutting it off leaves its answer on the connection and the
-    /// buffers with the `App`, so the next command opens it again.
+    /// Nothing of the session moves into the `App`: a panic cutting the
+    /// command off marks the stream out of step in the session's buffers,
+    /// where the next command finds it ([`ImapState::stale`]).
     fn on_app<T>(
         &mut self,
         files: Option<&mut BodyFiles>,
-        command: impl FnOnce(&mut App<'_>, &mut ImapCommands) -> T,
+        command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut ImapCommands) -> T,
     ) -> T {
         let ImapState {
             buffers,
             commands,
             url,
-            out_of_step,
             ..
         } = &mut *self.state;
-        let was_out_of_step = mem::replace(out_of_step, true);
 
-        let output = self.client.app(|app| {
-            app.buffers = mem::replace(buffers, ReadBuffers::new(0, 0));
+        self.client.app(|app| {
             if let Some(files) = &files {
                 app.modules.body.sink.dir = files.dir.clone();
             }
             commands.handle = app.modules.net.open(url, false);
 
-            let output = command(app, commands);
+            let output = command(&mut app.with_buffers(buffers), commands);
 
-            *buffers = mem::replace(&mut app.buffers, ReadBuffers::new(0, 0));
             if let Some(files) = files {
                 *files = mem::take(&mut app.modules.body.sink);
             }
             output
-        });
-
-        *out_of_step = was_out_of_step;
-        output
+        })
     }
 
     /// Consumes the greeting, then authenticates.

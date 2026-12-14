@@ -1681,8 +1681,9 @@ fn a_list_left_part_unread_opens_the_connection_again() {
 }
 
 /// A command a panic cut off leaves its answer on the connection and its
-/// read buffers out of the session: the next command runs on a connection
-/// opened again and signed in, its buffers whole.
+/// stream marked out of step in the session's read buffers: the next
+/// command runs on a connection opened again and signed in, its buffers
+/// built anew.
 #[test]
 fn a_command_a_panic_cut_off_opens_the_connection_again() {
     let mut client = Client::new(Scripted::new(daily(3)));
