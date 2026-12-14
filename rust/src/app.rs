@@ -17,20 +17,18 @@
 //! [`net`]: crate::client::net
 //! [`body`]: crate::mail::imap::body
 
+use io_free::app;
+
 use crate::client::{Client, Host, net::Wire};
 
-io_free::app! {
+app! {
     net: crate::client::net;
     body: crate::mail::imap::body;
     random: crate::app::random;
 }
 
-/// The random module: io-random-std's, a counting one in the tests.
-#[cfg(not(test))]
+/// The random module: io-random-std's.
 pub use io_random_std as random;
-
-#[cfg(test)]
-pub mod random;
 
 impl<H: Host> Client<H> {
     /// Runs `f` on a catalogue whose net module is this client.

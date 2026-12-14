@@ -9,6 +9,7 @@
 //!
 //! [`Client::write`]: crate::client::Client::write
 
+use log::debug;
 use url::{Host, Origin, Url};
 
 use crate::error::BridgeError;
@@ -85,7 +86,7 @@ impl Redirects {
                     .into());
                 }
                 CrossOrigin::Anonymous => {
-                    log::debug!(
+                    debug!(
                         "redirected to {}, following without credentials",
                         to.origin().ascii_serialization()
                     );

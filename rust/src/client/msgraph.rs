@@ -139,3 +139,99 @@ pub fn alone<T>(read: Result<T, BridgeError>) -> Result<Option<T>, BridgeError> 
         Err(err) => Err(err),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use io_msgraph::v1::rest::batch::MsgraphBatchResponse;
+    use serde_json::json;
+    use url::Url;
+
+    use crate::{
+        client::msgraph::{alone, batched, graph_url},
+        error::BridgeError,
+    };
+
+    /// `count` URLs under the API, one per contact.
+    fn urls(count: usize) -> Vec<Url> {
+        (0..count)
+            .map(|at| graph_url(&format!("me/contacts/c{at}")).unwrap())
+            .collect()
+    }
+
+    /// A hundred and twenty GETs ride six batches of twenty, each request
+    /// named by its URL relative to the API version.
+    #[test]
+    fn a_hundred_and_twenty_reads_ride_six_batches_of_twenty() {
+        let mut sizes = Vec::new();
+        let urls = urls(120);
+
+        let replies = batched(
+            |requests| {
+                sizes.push(requests.len());
+                assert!(requests.iter().all(|request| request.method == "GET"));
+                assert!(requests[0].url.starts_with("/me/contacts/c"));
+                Ok(Vec::new())
+            },
+            &urls,
+        )
+        .unwrap();
+
+        assert_eq!(sizes, [20; 6]);
+        assert_eq!(replies.len(), 120);
+    }
+
+    /// Replies coming out of order land on the URLs they answer; a reply
+    /// the batch left out, or naming no request of its batch, is none.
+    #[test]
+    fn replies_out_of_order_land_on_their_urls() {
+        let urls = urls(22);
+        let mut batch = 0;
+
+        let replies = batched(
+            |requests| {
+                batch += 1;
+                let reply = |id: &str| MsgraphBatchResponse {
+                    id: id.into(),
+                    status: 200,
+                    body: Some(json!({ "batch": batch, "id": id })),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    requests[1].url,
+                    format!("/me/contacts/c{}", 20 * (batch - 1) + 1)
+                );
+                Ok(match batch {
+                    1 => vec![reply("3"), reply("0"), reply("99"), reply("x")],
+                    _ => vec![reply("1")],
+                })
+            },
+            &urls,
+        )
+        .unwrap();
+
+        let answered: Vec<usize> = (0..urls.len())
+            .filter(|at| replies[*at].is_some())
+            .collect();
+        assert_eq!(answered, [0, 3, 21]);
+        let last = replies[21].as_ref().unwrap();
+        assert_eq!(last.body, Some(json!({ "batch": 2, "id": "1" })));
+    }
+
+    /// A lone read answering 404 is what Graph no longer holds; any other
+    /// failure fails the read with its status.
+    #[test]
+    fn a_lone_read_gone_is_none_and_any_other_failure_fails() {
+        let gone = BridgeError {
+            status: Some(404),
+            ..BridgeError::from("Not found")
+        };
+        let busy = BridgeError {
+            status: Some(503),
+            ..BridgeError::from("Unavailable")
+        };
+
+        assert_eq!(alone(Ok::<_, BridgeError>(7)).unwrap(), Some(7));
+        assert_eq!(alone::<u8>(Err(gone)).unwrap(), None);
+        assert_eq!(alone::<u8>(Err(busy)).unwrap_err().status, Some(503));
+    }
+}

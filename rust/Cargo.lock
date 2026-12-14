@@ -1049,7 +1049,6 @@ dependencies = [
  "io-oauth",
  "io-pim-discovery",
  "io-pimdir",
- "io-random",
  "io-random-std",
  "io-smtp",
  "io-webdav",

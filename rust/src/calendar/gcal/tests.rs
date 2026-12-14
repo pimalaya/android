@@ -1,14 +1,23 @@
 //! # Google calendar tests
 //!
-//! The [`Gcal`] backend over `FakeCalendar`, a model of one Google
-//! calendar: listings and sync tokens, series and their instances, and
-//! each write with who it has Google notify.
+//! The [`Gcal`] backend's own decisions over hand-built io-gcal values:
+//! listings and sync tokens, series and their instances, and each write
+//! with who it has Google notify. The writes whose order matters are
+//! driven by hand in the tests of [`write`](crate::calendar::gcal::write).
 
+use std::{slice, time::Duration};
+
+use io_gcal::v3::send::GcalApiError;
 use serde_json::{Value, from_value, json, to_value};
 
 use crate::{
-    calendar::{edit::write, gcal::*, series::remove},
-    client::fake::{BoxedServer, FakeRequest, FakeResponse, FakeServer},
+    calendar::{
+        edit::write,
+        gcal::*,
+        occurrence::{OccurrenceWrite, occurrence_changes},
+        series::remove,
+    },
+    error::{REFUSED, parts_failure},
 };
 
 fn listed(entry: Value) -> Option<Calendar> {
@@ -107,70 +116,6 @@ fn a_listing_names_each_entry_with_its_body() {
     );
 }
 
-/// A subscribed calendar's `#` and an id's `@` go out encoded once.
-#[test]
-fn an_id_reaches_google_encoded_once() {
-    let mut paths = Vec::new();
-    {
-        let mut client = Client::new(FakeServer::boxed(|request| {
-            paths.push(request.path.clone());
-            FakeResponse::json(200, &event("e#1@google.com", "\"1\"", None))
-        }));
-        let mut gcal = Gcal {
-            client: &mut client,
-            token: "token",
-        };
-        let calendar = "fr.french#holiday@group.v.calendar.google.com";
-        gcal.event(calendar, "e#1@google.com").unwrap();
-    }
-
-    assert_eq!(
-        paths,
-        [
-            "/calendar/v3/calendars/fr.french%23holiday@group.v.calendar.google.com\
-          /events/e%231@google.com"
-        ]
-    );
-}
-
-/// A Google calendar, and what was asked of it.
-#[derive(Default)]
-struct FakeCalendar {
-    /// Every event as a full listing answers it: lone events, series
-    /// masters and their instances, cancelled ones included.
-    events: Vec<GcalEvent>,
-    /// The ids a listing from the sync token answers.
-    changed: Vec<String>,
-    /// Whether the sync token expired.
-    expired: bool,
-    /// Every listing sent: its iCalUID and its sync token.
-    listings: Vec<(Option<String>, Option<String>)>,
-    /// Events read alone.
-    gets: usize,
-    /// The instances a window listing answers, every occurrence of the
-    /// series as it would be were none changed.
-    occurrences: Vec<GcalEvent>,
-    /// Every write, in order.
-    sent: Vec<Sent>,
-    /// The event whose write Google refuses, with the status and the
-    /// message it answers.
-    failing: Option<(String, u16, &'static str)>,
-    /// The id the next created event is filed under, `new` when none.
-    created_id: Option<String>,
-    /// What a read of an event the calendar lacks answers, 404 when none.
-    gone: Option<u16>,
-}
-
-/// One write asked of a [`FakeCalendar`]: its method, the event it
-/// names, its body, its ETag and who it has Google notify.
-struct Sent {
-    method: &'static str,
-    id: String,
-    body: Value,
-    if_match: Option<String>,
-    send_updates: Option<GcalSendUpdates>,
-}
-
 fn series_event(id: &str, etag: &str) -> GcalEvent {
     GcalEvent {
         recurrence: vec!["RRULE:FREQ=WEEKLY".into()],
@@ -193,453 +138,137 @@ fn cancelled(event: GcalEvent) -> GcalEvent {
     }
 }
 
-/// A lone event, a series with two changed instances, another lone
-/// event.
-fn calendar() -> FakeCalendar {
-    FakeCalendar {
-        events: vec![
-            event("lone", "\"1\"", None),
-            series_event("m", "\"1\""),
-            instance("m", "20261012", "\"1\""),
-            instance("m", "20261019", "\"1\""),
-            event("other", "\"1\"", None),
-        ],
-        ..Default::default()
-    }
+/// The ids of the entries a round reads again.
+fn reread(plan: &ChangesPlan) -> Vec<&str> {
+    plan.series.keys().map(String::as_str).collect()
 }
 
-impl FakeCalendar {
-    /// Runs `verb` over a Calendar API this calendar serves.
-    fn serve<T>(&mut self, verb: impl FnOnce(Gcal<'_, BoxedServer<'_>>) -> T) -> T {
-        let mut client = Client::new(FakeServer::boxed(|request| self.answer(request)));
-        verb(Gcal {
-            client: &mut client,
-            token: "token",
-        })
-    }
-
-    /// Runs `write` on the entry `m` of this calendar.
-    fn entry<T>(&mut self, write: impl FnOnce(&mut GcalEntry<'_, BoxedServer<'_>>) -> T) -> T {
-        self.serve(|gcal| {
-            write(&mut GcalEntry {
-                gcal,
-                calendar: "jane@example.com",
-                id: "m",
-            })
-        })
-    }
-
-    /// Answers one Calendar API request, routed on its method and path.
-    fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-        assert_eq!(request.header("Authorization"), Some("Bearer token"));
-        let path = request
-            .path
-            .strip_prefix("/calendar/v3/calendars/")
-            .unwrap();
-        let segments: Vec<&str> = path.split('/').collect();
-        let (calendar, segments) = segments.split_first().unwrap();
-        assert_eq!(*calendar, "jane@example.com");
-
-        match (request.method.as_str(), segments) {
-            ("GET", ["events"]) => self.listing(request),
-            ("GET", ["events", id]) => self.get(id),
-            ("GET", ["events", id, "instances"]) => self.window(id, request),
-            ("POST", ["events"]) => self.created("INSERT", request),
-            ("POST", ["events", "import"]) => self.created("IMPORT", request),
-            ("PUT", ["events", id]) => self.replaced(id, request),
-            ("DELETE", ["events", id]) => self.deleted(id, request),
-            other => panic!("unexpected request {other:?}: {}", request.text),
-        }
-    }
-
-    /// Answers one page of `events.list`, the whole listing in one.
-    fn listing(&mut self, request: &FakeRequest) -> FakeResponse {
-        assert_eq!(
-            request.param("showDeleted"),
-            Some("true"),
-            "the same parameters every time"
-        );
-        assert_eq!(request.param("maxResults"), Some("2500"));
-        assert!(request.param("timeMin").is_none() && request.param("updatedMin").is_none());
-        assert!(request.param("pageToken").is_none());
-        let uid = request.param("iCalUID");
-        let token = request.param("syncToken");
-        self.listings
-            .push((uid.map(str::to_string), token.map(str::to_string)));
-
-        let items = match (uid, token) {
-            (Some(_), Some(_)) => panic!("a sync token beside an iCalUID"),
-            (None, Some(token)) => {
-                assert_eq!(token, "token-1");
-                if self.expired {
-                    let gone =
-                        json!({"error": {"code": 410, "message": "Sync token is no longer valid"}});
-                    return FakeResponse::json(410, &gone);
-                }
-                self.events
-                    .iter()
-                    .filter(|event| self.changed.contains(event.id.as_ref().unwrap()))
-                    .cloned()
-                    .collect()
-            }
-            (Some(uid), None) => self
-                .events
-                .iter()
-                .filter(|event| event.ical_uid.as_deref() == Some(uid))
-                .cloned()
-                .collect(),
-            (None, None) => self.events.clone(),
-        };
-
-        let page = GcalEvents {
-            items,
-            next_sync_token: uid.is_none().then(|| "token-2".into()),
-            ..Default::default()
-        };
-        FakeResponse::json(200, &page)
-    }
-
-    /// Answers `events.get`.
-    fn get(&mut self, id: &str) -> FakeResponse {
-        self.gets += 1;
-        match self
-            .events
-            .iter()
-            .find(|event| event.id.as_deref() == Some(id))
-        {
-            Some(event) => FakeResponse::json(200, event),
-            None => {
-                let status = self.gone.unwrap_or(404);
-                let body =
-                    json!({"error": {"code": status, "message": "Resource has been deleted"}});
-                FakeResponse::json(status, &body)
-            }
-        }
-    }
-
-    /// Answers `events.instances` over its window: every occurrence of the
-    /// series, changed where a changed instance stands in for it.
-    fn window(&self, id: &str, request: &FakeRequest) -> FakeResponse {
-        assert_eq!(id, "m");
-        let start = request.param("timeMin").unwrap();
-        let end = request.param("timeMax").unwrap();
-
-        let items = self
-            .occurrences
-            .iter()
-            .map(|plain| {
-                self.events
-                    .iter()
-                    .find(|event| event.id == plain.id)
-                    .unwrap_or(plain)
-                    .clone()
-            })
-            .filter(|instance| {
-                let original = instance.original_start_time.as_ref().unwrap();
-                let original = original.date_time.as_deref().unwrap();
-                original >= start && original < end
-            })
-            .collect();
-        FakeResponse::json(
-            200,
-            &GcalEvents {
-                items,
-                ..Default::default()
-            },
-        )
-    }
-}
-
-/// What a full listing makes of the calendar, by entry id.
-fn whole(calendar: &mut FakeCalendar) -> BTreeMap<String, (Option<String>, String)> {
-    calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", None))
-        .unwrap()
-        .unwrap()
-        .bodies
-        .into_iter()
-        .map(|event| (event.id, (event.etag, event.ical)))
-        .collect()
-}
-
-#[test]
-fn a_first_round_lists_in_full_and_keeps_the_token() {
-    let mut calendar = calendar();
-
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", None))
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(calendar.listings, [(None, None)]);
-    assert!(delta.complete);
-    assert_eq!(delta.token.as_deref(), Some("token-2"));
-    let ids: Vec<&str> = delta
-        .changed
-        .iter()
-        .map(|event| event.id.as_str())
-        .collect();
-    assert_eq!(ids, ["lone", "m", "other"]);
-    assert_eq!(delta.bodies.len(), 3);
-}
-
+/// A round listing no change reads nothing, is not complete and keeps
+/// the token Google issued.
 #[test]
 fn a_quiet_calendar_costs_one_listing() {
-    let mut calendar = calendar();
+    let plan = changes_plan(Vec::new());
 
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-        .unwrap()
-        .unwrap();
+    assert!(plan.bodies.is_empty() && plan.vanished.is_empty() && plan.series.is_empty());
 
-    assert_eq!(calendar.listings, [(None, Some("token-1".into()))]);
+    let delta = delta(plan.bodies, plan.vanished, Some("token-2".into()), false);
     assert!(!delta.complete);
-    assert!(delta.changed.is_empty() && delta.bodies.is_empty() && delta.vanished.is_empty());
+    assert!(delta.changed.is_empty());
     assert_eq!(delta.token.as_deref(), Some("token-2"));
 }
 
 #[test]
 fn a_changed_lone_event_comes_whole_with_the_changes() {
-    let mut calendar = calendar();
-    calendar.events[0] = event("lone", "\"2\"", None);
-    calendar.changed = vec!["lone".into()];
-    let expected = whole(&mut calendar)["lone"].clone();
-    calendar.listings.clear();
+    let lone = event("lone", "\"2\"", None);
+    let expected = entry(lone.clone(), &[]);
 
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-        .unwrap()
-        .unwrap();
+    let plan = changes_plan(vec![lone]);
 
-    assert_eq!(calendar.listings.len(), 1);
-    assert_eq!(calendar.gets, 0);
-    assert_eq!(delta.bodies.len(), 1);
-    assert_eq!(delta.bodies[0].id, "lone");
+    assert!(plan.series.is_empty(), "no extra read");
+    assert_eq!(plan.bodies.len(), 1);
+    assert_eq!(plan.bodies[0].id, "lone");
     assert_eq!(
-        (delta.bodies[0].etag.clone(), delta.bodies[0].ical.clone()),
-        expected
+        (&plan.bodies[0].etag, &plan.bodies[0].ical),
+        (&expected.etag, &expected.ical)
     );
 }
 
+/// A changed instance names its series to read again by its `iCalUID`,
+/// and the listing by that `iCalUID` splits into the master and the
+/// instances that belong to it.
 #[test]
 fn an_instance_edit_reads_its_series_whole_by_its_uid() {
-    let mut calendar = calendar();
-    calendar.events[2] = instance("m", "20261012", "\"2\"");
-    calendar.changed = vec!["m_20261012".into()];
-    let expected = whole(&mut calendar)["m"].clone();
-    calendar.listings.clear();
+    let plan = changes_plan(vec![instance("m", "20261012", "\"2\"")]);
 
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-        .unwrap()
-        .unwrap();
+    assert!(plan.bodies.is_empty());
+    assert_eq!(plan.series.get("m"), Some(&Some("uid-m".to_string())));
 
-    assert_eq!(
-        calendar.listings,
-        [(None, Some("token-1".into())), (Some("uid-m".into()), None)]
-    );
-    assert_eq!(calendar.gets, 0);
-    let ids: Vec<&str> = delta
-        .changed
-        .iter()
-        .map(|event| event.id.as_str())
-        .collect();
-    assert_eq!(ids, ["m"]);
-    assert_eq!(
-        (delta.bodies[0].etag.clone(), delta.bodies[0].ical.clone()),
-        expected
-    );
-    assert_eq!(delta.changed[0].etag, expected.0);
+    let listing = vec![
+        series_event("m", "\"1\""),
+        instance("m", "20261012", "\"2\""),
+        instance("m", "20261019", "\"1\""),
+        instance("other", "20261012", "\"1\""),
+    ];
+    let (master, instances) = split_series(listing, "m");
+    assert_eq!(master.unwrap().id.as_deref(), Some("m"));
+    let ids: Vec<_> = instances.iter().map(|i| i.id.clone().unwrap()).collect();
+    assert_eq!(ids, ["m_20261012", "m_20261019"]);
 }
 
 #[test]
 fn a_series_changed_in_several_parts_is_read_once() {
-    let mut calendar = calendar();
-    calendar.changed = vec!["m".into(), "m_20261012".into(), "m_20261019".into()];
+    let plan = changes_plan(vec![
+        series_event("m", "\"2\""),
+        instance("m", "20261012", "\"2\""),
+        instance("m", "20261019", "\"2\""),
+    ]);
 
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(calendar.listings.len(), 2);
-    assert_eq!(delta.bodies.len(), 1);
+    assert!(plan.bodies.is_empty());
+    assert_eq!(reread(&plan), ["m"]);
 }
 
 #[test]
 fn a_cancelled_event_or_series_is_gone_unread() {
-    let mut calendar = calendar();
-    calendar.events[0] = cancelled(event("lone", "\"2\"", None));
-    calendar.events[1] = cancelled(series_event("m", "\"2\""));
-    calendar.events[2] = cancelled(instance("m", "20261012", "\"2\""));
-    calendar.changed = vec!["lone".into(), "m".into(), "m_20261012".into()];
+    let plan = changes_plan(vec![
+        cancelled(event("lone", "\"2\"", None)),
+        cancelled(series_event("m", "\"2\"")),
+        cancelled(instance("m", "20261012", "\"2\"")),
+    ]);
 
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(calendar.listings.len(), 1);
-    assert!(delta.bodies.is_empty());
-    assert_eq!(delta.vanished, ["lone", "m"]);
+    assert!(plan.bodies.is_empty());
+    assert_eq!(plan.vanished, ["lone", "m"]);
+    assert!(plan.series.is_empty(), "a cancelled series is never read");
 }
 
 #[test]
 fn a_cancelled_occurrence_moves_its_series() {
-    let mut calendar = calendar();
-    calendar.events[3] = cancelled(instance("m", "20261019", "\"2\""));
-    calendar.changed = vec!["m_20261019".into()];
-    let expected = whole(&mut calendar)["m"].clone();
+    let plan = changes_plan(vec![cancelled(instance("m", "20261019", "\"2\""))]);
 
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-        .unwrap()
-        .unwrap();
-
-    assert!(delta.vanished.is_empty());
-    assert_eq!(delta.bodies[0].id, "m");
-    assert_eq!(
-        (delta.bodies[0].etag.clone(), delta.bodies[0].ical.clone()),
-        expected
-    );
+    assert!(plan.vanished.is_empty());
+    assert_eq!(reread(&plan), ["m"]);
 }
 
+/// A master carrying another `iCalUID` than its instances is not in their
+/// listing: the series is then read by its id.
 #[test]
 fn a_series_whose_listing_lacks_its_master_reads_it_alone() {
-    let mut calendar = calendar();
-    // NOTE: the master carries another iCalUID than its instances,
-    // so the listing by theirs answers the instances alone.
-    calendar.events[1].ical_uid = Some("uid-elsewhere".into());
-    calendar.changed = vec!["m_20261012".into()];
+    let listing = vec![
+        instance("m", "20261012", "\"1\""),
+        instance("m", "20261019", "\"1\""),
+    ];
 
-    let delta = calendar
-        .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-        .unwrap()
-        .unwrap();
+    let (master, instances) = split_series(listing, "m");
 
-    assert_eq!(calendar.gets, 1);
-    assert_eq!(delta.bodies[0].id, "m");
+    assert!(master.is_none());
+    assert_eq!(instances.len(), 2);
 }
 
+/// What Google answers a listing from `status`.
+fn api_error(status: u16, reasons: &[&str]) -> GcalSendError {
+    GcalSendError::Api(Box::new(GcalApiError {
+        status,
+        message: "refused".into(),
+        reasons: reasons.iter().map(|reason| reason.to_string()).collect(),
+        google_status: None,
+        detail_reasons: Vec::new(),
+        retry_after: None::<Duration>,
+        method: "GET".into(),
+    }))
+}
+
+/// A token Google expired (410) starts the calendar over in full; a
+/// calendar deleted (410 `deleted`) or any other refusal fails the round.
 #[test]
 fn an_expired_token_starts_over() {
-    let mut calendar = calendar();
-    calendar.expired = true;
+    assert!(token_listing(Err(api_error(410, &[]))).unwrap().is_none());
 
-    assert!(
-        calendar
-            .serve(|mut gcal| gcal.sync_events("jane@example.com", Some("token-1")))
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(calendar.listings.len(), 1);
-}
+    let listed = token_listing(Ok((Vec::new(), Some("token-2".into())))).unwrap();
+    assert_eq!(listed.unwrap().1.as_deref(), Some("token-2"));
 
-impl FakeCalendar {
-    /// Records one write; the refusal it answers when it names the
-    /// failing event, with a `Retry-After` longer than a call waits, so
-    /// the client hands it over at once.
-    fn written(
-        &mut self,
-        method: &'static str,
-        id: &str,
-        request: &FakeRequest,
-    ) -> Result<(), FakeResponse> {
-        self.sent.push(Sent {
-            method,
-            id: id.to_string(),
-            body: match request.body.is_empty() {
-                true => Value::Null,
-                false => request.json(),
-            },
-            if_match: request.header("If-Match").map(str::to_string),
-            send_updates: request
-                .param("sendUpdates")
-                .map(|value| from_value(json!(value)).unwrap()),
-        });
-        match &self.failing {
-            Some((failing, status, message)) if failing == id => {
-                let body = json!({"error": {"code": status, "message": message}});
-                Err(FakeResponse {
-                    headers: vec![("Retry-After".into(), "3600".into())],
-                    ..FakeResponse::json(*status, &body)
-                })
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Answers `events.insert` or `events.import`.
-    fn created(&mut self, method: &'static str, request: &FakeRequest) -> FakeResponse {
-        let id = self.created_id.clone().unwrap_or_else(|| "new".into());
-        if let Err(refused) = self.written(method, &id, request) {
-            return refused;
-        }
-        let event: GcalEvent = request.json();
-        let created = GcalEvent {
-            id: Some(id),
-            etag: Some("\"1\"".into()),
-            ..event
-        };
-        self.events.push(created.clone());
-        FakeResponse::json(200, &created)
-    }
-
-    /// Answers `events.update`.
-    fn replaced(&mut self, id: &str, request: &FakeRequest) -> FakeResponse {
-        if let Err(refused) = self.written("PUT", id, request) {
-            return refused;
-        }
-        let event: GcalEvent = request.json();
-        let updated = GcalEvent {
-            etag: Some(format!("\"{}\"", self.sent.len() + 1)),
-            ..event
-        };
-        FakeResponse::json(200, &updated)
-    }
-
-    /// Answers `events.delete`: 410 for an event cancelled already, as
-    /// Google answers.
-    fn deleted(&mut self, id: &str, request: &FakeRequest) -> FakeResponse {
-        let cancelled = self.events.iter().any(|event| {
-            event.id.as_deref() == Some(id) && event.status == Some(GcalEventStatus::Cancelled)
-        });
-        if cancelled {
-            self.sent.push(Sent {
-                method: "DELETE",
-                id: id.to_string(),
-                body: Value::Null,
-                if_match: request.header("If-Match").map(str::to_string),
-                send_updates: None,
-            });
-            let body = json!({"error": {"code": 410, "message": "Resource has been deleted"}});
-            return FakeResponse::json(410, &body);
-        }
-        match self.written("DELETE", id, request) {
-            Ok(()) => FakeResponse::empty(204),
-            Err(refused) => refused,
-        }
-    }
-
-    fn writes(&self) -> Vec<(&'static str, &str)> {
-        self.sent
-            .iter()
-            .map(|sent| (sent.method, sent.id.as_str()))
-            .collect()
-    }
-
-    /// Who each write had Google notify, in order.
-    fn notified(&self) -> Vec<Option<GcalSendUpdates>> {
-        self.sent.iter().map(|sent| sent.send_updates).collect()
-    }
-
-    /// The entry as a read hands it over.
-    fn ical(&mut self) -> String {
-        let mut read = self
-            .serve(|mut gcal| gcal.read_events("jane@example.com", &["m"]))
-            .unwrap();
-        read.remove(0).ical
-    }
+    let err = token_listing(Err(api_error(410, &["deleted"]))).unwrap_err();
+    assert_eq!(err.status, Some(410));
+    let err = token_listing(Err(api_error(403, &[]))).unwrap_err();
+    assert_eq!(err.status, Some(403));
 }
 
 const MONDAYS: [&str; 6] = [
@@ -668,10 +297,9 @@ fn occurrence(day: &str, hour: &str, summary: &str) -> GcalEvent {
     .unwrap()
 }
 
-/// A weekly series of six Mondays at 09:00 UTC, from 5 October 2026,
-/// with `exceptions` among its instances.
-fn weekly(exceptions: Vec<GcalEvent>) -> FakeCalendar {
-    let master = from_value(json!({
+/// A weekly series of six Mondays at 09:00 UTC, from 5 October 2026.
+fn weekly_master() -> GcalEvent {
+    from_value(json!({
         "id": "m",
         "etag": "\"1\"",
         "iCalUID": "uid-m",
@@ -680,18 +308,24 @@ fn weekly(exceptions: Vec<GcalEvent>) -> FakeCalendar {
         "end": {"dateTime": "2026-10-05T09:30:00Z", "timeZone": "UTC"},
         "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=6"],
     }))
-    .unwrap();
+    .unwrap()
+}
 
-    let mut events = vec![master];
-    events.extend(exceptions);
-    FakeCalendar {
-        events,
-        occurrences: MONDAYS
-            .iter()
-            .map(|day| occurrence(day, "09", "Series"))
-            .collect(),
-        ..Default::default()
-    }
+/// The weekly series, organized by `organizer`, with `attendees`.
+fn meeting_master(organizer: &str, attendees: Value) -> GcalEvent {
+    let mut master = to_value(weekly_master()).unwrap();
+    master["organizer"] = json!({ "email": organizer });
+    master["attendees"] = attendees;
+    from_value(master).unwrap()
+}
+
+/// Every instance a window listing of the weekly series answers, as it
+/// would be were none changed.
+fn plain_window() -> Vec<GcalEvent> {
+    MONDAYS
+        .iter()
+        .map(|day| occurrence(day, "09", "Series"))
+        .collect()
 }
 
 fn this(day: &str, edit: Value) -> String {
@@ -712,18 +346,45 @@ fn moved(day: &str, hour: &str) -> String {
     )
 }
 
+/// The one occurrence `staged` holds otherwise than the series `master`
+/// with `instances`, as an update writes it: what it sends that
+/// occurrence's instance, found among `instances` or in `window`.
+fn one_occurrence(
+    master: &GcalEvent,
+    instances: &[GcalEvent],
+    window: &[GcalEvent],
+    staged: &str,
+) -> OccurrenceAction {
+    let base = entry(master.clone(), instances).ical;
+    let changes = occurrence_changes(staged, &base).unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let change = &changes[0];
+    let instance =
+        held_instance(master, instances, change).or_else(|| held_instance(master, window, change));
+    occurrence_action("m", instance, change).unwrap()
+}
+
+/// An occurrence moved alone leaves the master as it is and replaces the
+/// instance its window lists, merged onto it, on its own ETag.
 #[test]
 fn an_occurrence_moved_alone_replaces_its_instance_alone() {
-    let mut calendar = weekly(Vec::new());
-    let staged = write(&calendar.ical(), &moved("2026-10-19", "10")).unwrap();
+    let master = weekly_master();
+    let base = entry(master.clone(), &[]).ical;
+    let staged = write(&base, &moved("2026-10-19", "10")).unwrap();
 
-    let revision = calendar
-        .entry(|entry| entry.update(&staged, Some("\"1\""), &[]))
-        .unwrap();
+    assert!(master_write(&staged, &base, &master).unwrap().is_none());
+    let OccurrenceAction::Replace {
+        handle,
+        event,
+        etag,
+    } = one_occurrence(&master, &[], &plain_window(), &staged)
+    else {
+        panic!("the instance is not replaced");
+    };
 
-    assert_eq!(calendar.writes(), [("PUT", "m_20261019T090000Z")]);
-    let Sent { body, if_match, .. } = &calendar.sent[0];
-    assert_eq!(if_match.as_deref(), Some("\"20261019\""));
+    assert_eq!(handle, "m_20261019T090000Z");
+    assert_eq!(etag.as_deref(), Some("\"20261019\""));
+    let body = to_value(&event).unwrap();
     assert_eq!(body["start"]["dateTime"], "2026-10-19T10:00:00Z");
     assert_eq!(body["recurringEventId"], "m");
     assert_eq!(
@@ -732,89 +393,85 @@ fn an_occurrence_moved_alone_replaces_its_instance_alone() {
     );
     assert_eq!(body["summary"], "Series");
     assert!(body.get("recurrence").is_none(), "{body}");
-    assert!(revision.is_some());
-}
-
-/// Google takes the `EXDATE` in the master's recurrence, and the
-/// instance a listing still shows is deleted besides: a removal
-/// Google already made answers 410, which counts as done.
-#[test]
-fn an_occurrence_deleted_alone_deletes_its_instance() {
-    let mut calendar = weekly(Vec::new());
-    let staged = remove(&calendar.ical(), &this("2026-10-26", json!({})))
-        .unwrap()
-        .unwrap();
-
-    calendar
-        .entry(|entry| entry.update(&staged, Some("\"1\""), &[]))
-        .unwrap();
-
-    assert_eq!(
-        calendar.writes(),
-        [("PUT", "m"), ("DELETE", "m_20261026T090000Z")]
-    );
-    assert!(
-        calendar.sent[0].body["recurrence"][1]
-            .as_str()
-            .unwrap()
-            .starts_with("EXDATE")
-    );
 }
 
 #[test]
 fn an_exception_reverted_is_replaced_back_with_the_series() {
+    let master = weekly_master();
     let moved = occurrence("2026-10-12", "10", "Moved");
-    let mut calendar = weekly(vec![moved.clone()]);
-    let base = calendar.ical();
-    let revision = revision(&calendar.events[0], &[moved]);
-    let staged = calendar.events[0].to_ical();
+    let base = entry(master.clone(), slice::from_ref(&moved)).ical;
+    let staged = master.to_ical();
     assert_ne!(staged, base);
 
-    calendar
-        .entry(|entry| entry.update(&staged, revision.as_deref(), &[]))
-        .unwrap();
+    assert!(master_write(&staged, &base, &master).unwrap().is_none());
+    let OccurrenceAction::Replace { handle, event, .. } =
+        one_occurrence(&master, &[moved], &[], &staged)
+    else {
+        panic!("the exception is not replaced");
+    };
 
-    assert_eq!(calendar.writes(), [("PUT", "m_20261012T090000Z")]);
-    let body = &calendar.sent[0].body;
+    assert_eq!(handle, "m_20261012T090000Z");
+    let body = to_value(&event).unwrap();
     assert_eq!(body["summary"], "Series");
     assert_eq!(body["start"]["dateTime"], "2026-10-12T09:00:00Z");
 }
 
+/// Removing an occurrence whose instance is cancelled already sends
+/// nothing, nor does an object holding what Google holds.
 #[test]
 fn a_cancelled_instance_is_not_deleted_again() {
+    let master = weekly_master();
     let gone = cancelled(occurrence("2026-10-12", "09", "Series"));
-    let mut calendar = weekly(vec![gone.clone()]);
-    let revision = revision(&calendar.events[0], &[gone]);
-    let staged = calendar.ical();
+    let base = entry(master.clone(), slice::from_ref(&gone)).ical;
 
-    calendar
-        .entry(|entry| entry.update(&staged, revision.as_deref(), &[]))
+    assert!(occurrence_changes(&base, &base).unwrap().is_empty());
+    assert!(master_write(&base, &base, &master).unwrap().is_none());
+
+    let plain = entry(master.clone(), &[]).ical;
+    let removed = remove(&plain, &this("2026-10-12", json!({})))
+        .unwrap()
         .unwrap();
-
-    assert!(calendar.sent.is_empty(), "{:?}", calendar.writes());
+    let change = &occurrence_changes(&removed, &plain).unwrap()[0];
+    assert_eq!(change.write, OccurrenceWrite::Delete);
+    let action = occurrence_action("m", Some(gone), change).unwrap();
+    assert!(matches!(action, OccurrenceAction::Nothing));
 }
 
-/// Two occurrences moved, Google answering the first's write with
-/// `status` and `message`: what the write answers, the second
-/// occurrence landed either way.
-fn refused_with(status: u16, message: &'static str) -> BridgeError {
-    let mut calendar = weekly(Vec::new());
-    calendar.failing = Some(("m_20261019T090000Z".into(), status, message));
-    let first = write(&calendar.ical(), &moved("2026-10-19", "10")).unwrap();
-    let staged = write(&first, &moved("2026-11-02", "11")).unwrap();
+/// A removal whose occurrence has no instance is done already; an
+/// override of no occurrence the series has is refused for good.
+#[test]
+fn an_occurrence_without_its_instance_is_gone_or_refused() {
+    let master = weekly_master();
+    let plain = entry(master.clone(), &[]).ical;
+    let removed = remove(&plain, &this("2026-10-12", json!({})))
+        .unwrap()
+        .unwrap();
+    let change = &occurrence_changes(&removed, &plain).unwrap()[0];
+    assert!(matches!(
+        occurrence_action("m", None, change).unwrap(),
+        OccurrenceAction::Nothing
+    ));
 
-    let refused = calendar
-        .entry(|entry| entry.update(&staged, Some("\"1\""), &[]))
-        .unwrap_err();
-
-    assert_eq!(
-        calendar.writes(),
-        [("PUT", "m_20261019T090000Z"), ("PUT", "m_20261102T090000Z")],
-        "the other occurrence still lands"
-    );
-    refused
+    let staged = write(&plain, &moved("2026-10-19", "10")).unwrap();
+    let change = &occurrence_changes(&staged, &plain).unwrap()[0];
+    let refused = occurrence_action("m", None, change)
+        .err()
+        .expect("an override of no instance");
+    assert_eq!(refused.status, Some(REFUSED));
 }
 
+/// An occurrence write Google answered `status` and `message`, beside
+/// one that landed, as the edit answers it.
+fn refused_with(status: u16, message: &str) -> BridgeError {
+    let failure = BridgeError {
+        message: format!("Calendar API returned HTTP {status}: {message}"),
+        status: Some(status),
+        ..Default::default()
+    };
+    occurrence_failure("m", parts_failure(vec![failure]).unwrap())
+}
+
+/// A transient, throttled or moved occurrence leaves the edit staged.
 #[test]
 fn an_occurrence_google_fails_leaves_the_edit_staged() {
     assert_eq!(refused_with(503, "Backend Error").status, Some(412));
@@ -824,18 +481,11 @@ fn an_occurrence_google_fails_leaves_the_edit_staged() {
 
 #[test]
 fn an_occurrence_google_refuses_for_good_refuses_the_edit() {
-    assert_eq!(refused_with(400, "Invalid start time.").status, Some(422));
-    assert_eq!(refused_with(403, "Forbidden").status, Some(422));
-}
+    let refused = refused_with(400, "Invalid start time.");
 
-/// The weekly series, organized by `organizer`, with `attendees`.
-fn meeting(organizer: &str, attendees: Value) -> FakeCalendar {
-    let mut calendar = weekly(Vec::new());
-    let mut master = to_value(&calendar.events[0]).unwrap();
-    master["organizer"] = json!({ "email": organizer });
-    master["attendees"] = attendees;
-    calendar.events[0] = from_value(master).unwrap();
-    calendar
+    assert_eq!(refused.status, Some(REFUSED));
+    assert!(refused.message.contains("for good"), "{}", refused.message);
+    assert_eq!(refused_with(403, "Forbidden").status, Some(REFUSED));
 }
 
 /// Jane's addresses on her primary calendar.
@@ -859,43 +509,37 @@ fn a_new_meeting_is_inserted_with_its_guests_invited() {
         "ATTENDEE:mailto:ada@example.com\r\n",
         "ORGANIZER:mailto:Jane@Example.com\r\nATTENDEE:mailto:ada@example.com\r\n",
     ] {
-        let mut calendar = FakeCalendar::default();
+        let plan = create_plan(&lunch(people), &jane()).unwrap();
 
-        let created = calendar
-            .serve(|mut gcal| gcal.create_entry("jane@example.com", &lunch(people), &jane()))
-            .unwrap();
-
-        assert_eq!(calendar.writes(), [("INSERT", "new")], "{people}");
-        assert_eq!(calendar.notified(), [Some(GcalSendUpdates::All)]);
-        assert_eq!(calendar.sent[0].body["iCalUID"], "lunch", "the UID is kept");
-        assert_eq!(created.id, "new");
+        assert_eq!(plan.insert, Some(GcalSendUpdates::All), "{people}");
+        assert!(!plan.overridden && plan.quiet.is_none());
+        assert_eq!(
+            plan.event.ical_uid.as_deref(),
+            Some("lunch"),
+            "the UID is kept"
+        );
     }
 }
 
 /// A meeting inserted again after a lost answer, which Google refuses as a
-/// duplicate (409, checked live 2026-11-06), is the event already there.
+/// duplicate (409, checked live 2026-11-06), is the live master already
+/// filed under its `iCalUID`.
 #[test]
 fn a_meeting_inserted_twice_is_the_event_already_there() {
-    let mut calendar = FakeCalendar {
-        events: vec![GcalEvent {
-            ical_uid: Some("lunch".into()),
-            ..event("earlier", "\"7\"", None)
-        }],
-        failing: Some((
-            "new".into(),
-            409,
-            "The requested identifier already exists.",
-        )),
-        ..Default::default()
+    let earlier = GcalEvent {
+        ical_uid: Some("lunch".into()),
+        ..event("earlier", "\"7\"", None)
     };
-    let people = "ATTENDEE:mailto:ada@example.com\r\n";
+    let listing = vec![
+        cancelled(event("cancelled", "\"3\"", None)),
+        event("earlier_1", "\"1\"", Some("earlier")),
+        earlier,
+    ];
 
-    let created = calendar
-        .serve(|mut gcal| gcal.create_entry("jane@example.com", &lunch(people), &jane()))
-        .unwrap();
+    let held = held_event(listing).unwrap();
 
-    assert_eq!(created.id, "earlier");
-    assert_eq!(calendar.listings, [(Some("lunch".into()), None)]);
+    assert_eq!(held.id.as_deref(), Some("earlier"));
+    assert!(held_event(Vec::new()).is_none());
 }
 
 #[test]
@@ -905,78 +549,52 @@ fn a_new_event_nobody_is_invited_to_is_imported() {
         "ORGANIZER:mailto:jane@example.com\r\n",
         "ORGANIZER:mailto:boss@example.com\r\nATTENDEE:mailto:jane@example.com\r\n",
     ] {
-        let mut calendar = FakeCalendar::default();
+        let plan = create_plan(&lunch(people), &jane()).unwrap();
 
-        calendar
-            .serve(|mut gcal| gcal.create_entry("jane@example.com", &lunch(people), &jane()))
-            .unwrap();
-
-        assert_eq!(calendar.writes(), [("IMPORT", "new")], "{people}");
-        assert_eq!(calendar.notified(), [None]);
+        assert_eq!(plan.insert, None, "{people}");
     }
 }
 
+/// Master, occurrence and delete writes of a meeting the user organizes
+/// all have Google tell every guest; the delete keeps its ETag.
 #[test]
 fn every_write_of_a_meeting_the_user_organizes_tells_its_guests() {
     let ada = json!([{ "email": "ada@example.com", "responseStatus": "needsAction" }]);
-    let all = Some(GcalSendUpdates::All);
+    let master = meeting_master("jane@example.com", ada);
+    let base = entry(master.clone(), &[]).ical;
+    let all = GcalSendUpdates::All;
 
-    let mut calendar = meeting("jane@example.com", ada.clone());
-    let staged = calendar.ical().replace("SUMMARY:Series", "SUMMARY:Weekly");
-    calendar
-        .entry(|entry| entry.update(&staged, None, &jane()))
-        .unwrap();
-    assert_eq!(calendar.writes(), [("PUT", "m")]);
-    assert_eq!(calendar.notified(), [all]);
+    let renamed = base.replace("SUMMARY:Series", "SUMMARY:Weekly");
+    assert!(master_write(&renamed, &base, &master).unwrap().is_some());
+    assert_eq!(notified(&[&renamed, &base], &jane()), all);
 
-    let mut calendar = meeting("jane@example.com", ada.clone());
-    let staged = write(&calendar.ical(), &moved("2026-10-19", "10")).unwrap();
-    calendar
-        .entry(|entry| entry.update(&staged, None, &jane()))
-        .unwrap();
-    assert_eq!(calendar.writes(), [("PUT", "m_20261019T090000Z")]);
-    assert_eq!(calendar.notified(), [all]);
+    let moved = write(&base, &moved("2026-10-19", "10")).unwrap();
+    assert_eq!(notified(&[&moved, &base], &jane()), all);
 
-    let mut calendar = meeting("jane@example.com", ada.clone());
-    let staged = remove(&calendar.ical(), &this("2026-10-26", json!({})))
+    let removed = remove(&base, &this("2026-10-26", json!({})))
         .unwrap()
         .unwrap();
-    calendar
-        .entry(|entry| entry.update(&staged, None, &jane()))
-        .unwrap();
-    assert_eq!(
-        calendar.writes(),
-        [("PUT", "m"), ("DELETE", "m_20261026T090000Z")]
-    );
-    assert_eq!(calendar.notified(), [all, all]);
+    assert_eq!(notified(&[&removed, &base], &jane()), all);
 
-    let mut calendar = meeting("jane@example.com", ada);
-    calendar
-        .entry(|entry| entry.delete(Some("\"1\""), &jane()))
-        .unwrap();
-    assert_eq!(calendar.writes(), [("DELETE", "m")]);
-    assert_eq!(calendar.sent[0].if_match.as_deref(), Some("\"1\""));
-    assert_eq!(calendar.notified(), [all]);
+    assert_eq!(notified(&[&base], &jane()), all);
+    assert_eq!(delete_etag(Some("\"1\""), &master), Some("\"1\""));
 }
 
 /// The guests taken off a meeting hear of it: the copy the edit
 /// replaces had them.
 #[test]
 fn a_meeting_whose_guests_are_all_taken_off_still_tells_them() {
-    let ada = json!([{ "email": "ada@example.com" }]);
-    let mut calendar = meeting("jane@example.com", ada);
-    let staged: String = calendar
-        .ical()
+    let master = meeting_master("jane@example.com", json!([{ "email": "ada@example.com" }]));
+    let base = entry(master.clone(), &[]).ical;
+    let staged: String = base
         .split_inclusive("\r\n")
         .filter(|line| !line.starts_with("ATTENDEE"))
         .collect();
 
-    calendar
-        .entry(|entry| entry.update(&staged, None, &jane()))
-        .unwrap();
+    let written = master_write(&staged, &base, &master).unwrap().unwrap();
 
-    assert!(calendar.sent[0].body.get("attendees").is_none());
-    assert_eq!(calendar.notified(), [Some(GcalSendUpdates::All)]);
+    assert!(to_value(&written).unwrap().get("attendees").is_none());
+    assert_eq!(notified(&[&staged, &base], &jane()), GcalSendUpdates::All);
 }
 
 /// An event created on a secondary calendar is organized by that
@@ -984,39 +602,32 @@ fn a_meeting_whose_guests_are_all_taken_off_still_tells_them() {
 #[test]
 fn a_meeting_a_secondary_calendar_organizes_tells_its_guests() {
     let team = "team@group.calendar.google.com";
-    let mut calendar = meeting(team, json!([{ "email": "ada@example.com" }]));
-    let staged = calendar.ical().replace("SUMMARY:Series", "SUMMARY:Weekly");
+    let master = meeting_master(team, json!([{ "email": "ada@example.com" }]));
+    let base = entry(master, &[]).ical;
+    let staged = base.replace("SUMMARY:Series", "SUMMARY:Weekly");
 
     let addresses = addresses("jane@example.com", team);
-    calendar
-        .entry(|entry| entry.update(&staged, None, &addresses))
-        .unwrap();
 
-    assert_eq!(calendar.notified(), [Some(GcalSendUpdates::All)]);
+    assert_eq!(
+        notified(&[&staged, &base], &addresses),
+        GcalSendUpdates::All
+    );
+    assert_eq!(notified(&[&staged, &base], &jane()), GcalSendUpdates::None);
 }
 
 #[test]
 fn a_write_of_an_event_without_guests_tells_nobody() {
-    let none = Some(GcalSendUpdates::None);
+    let master = weekly_master();
+    let base = entry(master.clone(), &[]).ical;
+    let renamed = base.replace("SUMMARY:Series", "SUMMARY:Weekly");
+    let moved = write(&base, &moved("2026-10-19", "10")).unwrap();
 
-    let mut calendar = weekly(Vec::new());
-    let staged = calendar.ical().replace("SUMMARY:Series", "SUMMARY:Weekly");
-    calendar
-        .entry(|entry| entry.update(&staged, None, &jane()))
-        .unwrap();
-    let staged = write(&calendar.ical(), &moved("2026-10-19", "10")).unwrap();
-    calendar
-        .entry(|entry| entry.update(&staged, None, &jane()))
-        .unwrap();
-    calendar.entry(|entry| entry.delete(None, &jane())).unwrap();
-
+    assert_eq!(notified(&[&renamed, &base], &jane()), GcalSendUpdates::None);
+    assert_eq!(notified(&[&moved, &base], &jane()), GcalSendUpdates::None);
+    assert_eq!(notified(&[&base], &jane()), GcalSendUpdates::None);
     assert_eq!(
-        calendar.writes(),
-        [("PUT", "m"), ("PUT", "m_20261019T090000Z"), ("DELETE", "m")]
-    );
-    assert_eq!(calendar.notified(), [none, none, none]);
-    assert_eq!(
-        calendar.sent[2].if_match, None,
+        delete_etag(None, &master),
+        None,
         "an unguarded delete names no ETag"
     );
 }
@@ -1029,28 +640,22 @@ fn an_answer_to_someone_elses_invitation_tells_nobody() {
         { "email": "jane@example.com", "responseStatus": "needsAction" },
         { "email": "ada@example.com", "responseStatus": "accepted" },
     ]);
-    let mut calendar = meeting("boss@example.com", people.clone());
-    let ical = calendar.ical();
-    let staged = ical.replace(
+    let master = meeting_master("boss@example.com", people);
+    let base = entry(master.clone(), &[]).ical;
+    let staged = base.replace(
         "PARTSTAT=NEEDS-ACTION;ROLE=REQ-PARTICIPANT:mailto:jane@",
         "PARTSTAT=ACCEPTED;ROLE=REQ-PARTICIPANT:mailto:jane@",
     );
-    assert_ne!(staged, ical);
+    assert_ne!(staged, base);
 
-    calendar
-        .entry(|entry| entry.update(&staged, None, &jane()))
-        .unwrap();
+    let written = master_write(&staged, &base, &master).unwrap().unwrap();
 
-    assert_eq!(calendar.writes(), [("PUT", "m")]);
     assert_eq!(
-        calendar.sent[0].body["attendees"][0]["responseStatus"],
+        to_value(&written).unwrap()["attendees"][0]["responseStatus"],
         "accepted"
     );
-    assert_eq!(calendar.notified(), [Some(GcalSendUpdates::None)]);
-
-    let mut calendar = meeting("boss@example.com", people);
-    calendar.entry(|entry| entry.delete(None, &jane())).unwrap();
-    assert_eq!(calendar.notified(), [Some(GcalSendUpdates::None)]);
+    assert_eq!(notified(&[&staged, &base], &jane()), GcalSendUpdates::None);
+    assert_eq!(notified(&[&base], &jane()), GcalSendUpdates::None);
 }
 
 /// The weekly series as a new object Jane organizes, Ada invited: the 26
@@ -1071,107 +676,86 @@ fn new_series(recurrence_id: &str) -> String {
     )
 }
 
-/// An empty calendar whose next event is filed as the series `m`.
-fn filing_m() -> FakeCalendar {
-    FakeCalendar {
-        created_id: Some("m".into()),
-        ..weekly(Vec::new())
-    }
-}
-
-/// A series is created whole: inserted without its guests and telling
-/// nobody, its moved occurrence written, then its guests invited once.
+/// A series overriding an occurrence, which the user organizes, is
+/// inserted quietly without its guests, its exclusions in its recurrence.
 #[test]
-fn a_new_series_is_created_whole_its_guests_invited_last() {
-    let mut calendar = filing_m();
-    calendar.events.clear();
-    let ical = new_series("RECURRENCE-ID:20261019T090000Z");
+fn a_new_series_is_filed_quietly_without_its_guests() {
+    let plan = create_plan(&new_series("RECURRENCE-ID:20261019T090000Z"), &jane()).unwrap();
 
-    let created = calendar
-        .serve(|mut gcal| gcal.create_entry("jane@example.com", &ical, &jane()))
-        .unwrap();
-
-    assert_eq!(created.id, "m");
-    assert_eq!(
-        calendar.writes(),
-        [("INSERT", "m"), ("PUT", "m_20261019T090000Z"), ("PUT", "m")]
-    );
-    let none = Some(GcalSendUpdates::None);
-    assert_eq!(
-        calendar.notified(),
-        [none, none, Some(GcalSendUpdates::All)]
-    );
-    let body = |index: usize| &calendar.sent[index].body;
-    assert!(body(0).get("attendees").is_none(), "{}", body(0));
+    assert!(plan.overridden);
+    assert_eq!(plan.insert, Some(GcalSendUpdates::None));
+    let body = to_value(&plan.event).unwrap();
+    assert!(body.get("attendees").is_none(), "{body}");
     assert!(
-        body(0)["recurrence"][1]
+        body["recurrence"][1]
             .as_str()
             .unwrap()
             .starts_with("EXDATE"),
-        "{}",
-        body(0)
+        "{body}"
     );
-    assert_eq!(body(1)["start"]["dateTime"], "2026-10-19T10:00:00Z");
-    assert!(body(1).get("attendees").is_none(), "{}", body(1));
-    assert_eq!(body(2)["attendees"][0]["email"], "ada@example.com");
-}
-
-/// An override of no occurrence the series has refuses the create, the
-/// series deleted again before anyone was told.
-#[test]
-fn a_new_series_overriding_no_occurrence_is_refused_and_deleted() {
-    let mut calendar = filing_m();
-    calendar.events.clear();
-    let ical = new_series("RECURRENCE-ID:20261020T090000Z");
-
-    let Err(refused) =
-        calendar.serve(|mut gcal| gcal.create_entry("jane@example.com", &ical, &jane()))
-    else {
-        panic!("created: {:?}", calendar.writes());
-    };
-
-    assert_eq!(refused.status, Some(422), "{}", refused.message);
-    assert_eq!(calendar.writes(), [("INSERT", "m"), ("DELETE", "m")]);
-    assert_eq!(calendar.notified()[1], Some(GcalSendUpdates::None));
+    assert!(plan.quiet.is_some_and(|quiet| !quiet.contains("ATTENDEE")));
 }
 
 /// An override of this and future occurrences has no instance to carry
 /// it: refused before anything is written.
 #[test]
 fn a_new_series_overriding_this_and_future_is_refused_unwritten() {
-    let mut calendar = filing_m();
-    calendar.events.clear();
     let ical = new_series("RECURRENCE-ID;RANGE=THISANDFUTURE:20261019T090000Z");
 
-    let Err(refused) =
-        calendar.serve(|mut gcal| gcal.create_entry("jane@example.com", &ical, &jane()))
-    else {
-        panic!("created: {:?}", calendar.writes());
-    };
+    let refused = create_plan(&ical, &jane()).err().expect("a refused create");
 
-    assert_eq!(refused.status, Some(422), "{}", refused.message);
-    assert!(calendar.sent.is_empty(), "{:?}", calendar.writes());
+    assert_eq!(refused.status, Some(REFUSED), "{}", refused.message);
+}
+
+/// A series created without all its occurrences, deleted again, answers
+/// a refusal when an occurrence was refused for good, 412 otherwise.
+#[test]
+fn a_series_created_without_all_its_occurrences_says_why() {
+    let refused = create_failure("jane@example.com", BridgeError::refusal("no instance"));
+    let failed = create_failure(
+        "jane@example.com",
+        BridgeError {
+            message: "unavailable".into(),
+            status: Some(503),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(refused.status, Some(REFUSED));
+    assert!(
+        refused.message.contains("deleted again"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(failed.status, Some(412));
 }
 
 /// A delete of an entry Google no longer holds, read gone (410, or 404) or
 /// read as a cancelled master, is done: nothing is left to delete, and
-/// nothing is sent.
+/// a delete answered gone is done too.
 #[test]
 fn a_delete_of_an_entry_already_gone_is_done() {
-    let mut answered = Vec::new();
-    for status in [404, 410] {
-        let mut calendar = FakeCalendar {
-            gone: Some(status),
-            ..Default::default()
-        };
-        let deleted = calendar.entry(|entry| entry.delete(Some("\"1\""), &jane()));
-        answered.push((deleted.map_err(|err| err.status), calendar.writes().len()));
-    }
-    let mut calendar = weekly(Vec::new());
-    calendar.events[0].status = Some(GcalEventStatus::Cancelled);
-    calendar.events[0].etag = Some("\"2\"".into());
-    let deleted = calendar.entry(|entry| entry.delete(Some("\"1\""), &jane()));
-    answered.push((deleted.map_err(|err| err.status), calendar.writes().len()));
+    let gone = |status| BridgeError {
+        message: "gone".into(),
+        status: Some(status),
+        ..Default::default()
+    };
 
-    assert_eq!(answered, [(Ok(()), 0), (Ok(()), 0), (Ok(()), 0)]);
+    assert!(delete_read(Err(gone(404))).unwrap().is_none());
+    assert!(delete_read(Err(gone(410))).unwrap().is_none());
+    assert!(
+        delete_read(Ok((cancelled(weekly_master()), Vec::new())))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        delete_read(Ok((weekly_master(), Vec::new())))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(delete_read(Err(gone(500))).unwrap_err().status, Some(500));
+
+    assert!(deleted(Err(gone(410))).is_ok());
+    assert!(deleted(Err(gone(404))).is_ok());
+    assert_eq!(deleted(Err(gone(412))).unwrap_err().status, Some(412));
 }

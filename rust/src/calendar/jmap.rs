@@ -20,6 +20,7 @@ use io_jmap::{
     },
     rfc8620::{error::JmapMethodError, session::JmapSession, set::JmapSetError},
 };
+use log::warn;
 use serde_json::Value;
 use url::Url;
 
@@ -189,12 +190,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
             Ok((out.events, out.total, out.position))
         })?;
 
-        let mut named = BTreeMap::new();
-        for event in events {
-            let event = jmap_event(event)?;
-            named.insert(event.id.clone(), event);
-        }
-        Ok((named.into_values().collect(), complete))
+        Ok((named_events(events)?, complete))
     }
 
     /// Files one object as a new CalendarEvent ([`jscalendar_event`]).
@@ -208,25 +204,9 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         ical: &str,
         addresses: &[String],
     ) -> Result<EventRef, BridgeError> {
-        let event = JmapCalendarEvent {
-            calendar_ids: BTreeMap::from([(calendar_id.to_string(), true)]),
-            ..jscalendar_event(ical).map_err(refused)?
-        };
-        let args = JmapCalendarEventSetArgs {
-            create: Some(BTreeMap::from([("e0".to_string(), event)])),
-            send_scheduling_messages: organized(ical, addresses),
-            ..Default::default()
-        };
-
+        let args = create_args(calendar_id, ical, addresses)?;
         let out = self.set_events(args)?;
-        if let Some(err) = out.not_created.get("e0") {
-            return Err(item_failure("The server refused the new event", err));
-        }
-        let id = out
-            .created
-            .get("e0")
-            .and_then(|created| created.id.clone())
-            .ok_or("The server created the event under no id")?;
+        let id = created_id(&out)?;
 
         Ok(EventRef {
             etag: self.written_revision(&id),
@@ -248,34 +228,9 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         addresses: &[String],
     ) -> Result<Option<String>, BridgeError> {
         let (current, state) = self.event(id)?;
-        let Some(current) = current else {
-            return Err(moved(format!("Event {id} is gone from the server")));
-        };
-        let revision = etag(&current);
-        if if_match.is_some_and(|expected| revision.as_deref() != Some(expected)) {
-            return Err(moved(format!(
-                "Event {id} changed on the server since it was read"
-            )));
-        }
-
-        let held = jmap_event(current)?;
-        let base = jscalendar_event(&held.ical).map_err(refused)?;
-        let staged = jscalendar_event(ical).map_err(refused)?;
-        let patch = JmapCalendarEventPatch::diff(&staged.event, &base.event);
-        if patch.0.is_empty() {
-            return Ok(revision);
-        }
-
-        let args = JmapCalendarEventSetArgs {
-            // NOTE: nothing lands between the check and the write where the
-            // server honours it; Stalwart 0.16 ignores it.
-            if_in_state: Some(state),
-            update: Some(BTreeMap::from([(id.to_string(), patch)])),
-            // NOTE: organized as staged or as held, so an organizer taking
-            // every attendee off still cancels them.
-            send_scheduling_messages: organized(ical, addresses)
-                || organized(&held.ical, addresses),
-            ..Default::default()
+        let args = match update_plan(id, current, state, ical, if_match, addresses)? {
+            Update::Unchanged(revision) => return Ok(revision),
+            Update::Write(args) => args,
         };
         let out = self.set_events(args)?;
         if let Some(err) = out.not_updated.get(id) {
@@ -292,7 +247,7 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         match self.event(id) {
             Ok((stored, _)) => stored.as_ref().and_then(etag),
             Err(err) => {
-                log::warn!("event {id} written, its revision unread: {err}");
+                warn!("event {id} written, its revision unread: {err}");
                 None
             }
         }
@@ -310,28 +265,141 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         addresses: &[String],
     ) -> Result<(), BridgeError> {
         let (current, state) = self.event(id)?;
-        let Some(current) = current else {
+        let Some(args) = destroy_args(id, current, state, if_match, addresses)? else {
             return Ok(());
         };
-        if if_match.is_some_and(|expected| etag(&current).as_deref() != Some(expected)) {
-            return Err(moved(format!(
-                "Event {id} changed on the server since it was read"
-            )));
-        }
-        // NOTE: an event the conversion cannot read is deleted unannounced
-        // rather than kept.
-        let announced = jmap_event(current).is_ok_and(|held| organized(&held.ical, addresses));
+        destroyed(&self.set_events(args)?, id)
+    }
+}
 
-        let args = JmapCalendarEventSetArgs {
-            if_in_state: if_match.and(Some(state)),
-            destroy: Some(vec![id.to_string()]),
-            send_scheduling_messages: announced,
-            ..Default::default()
-        };
-        match self.set_events(args)?.not_destroyed.get(id) {
-            None | Some(JmapCalendarEventSetItemError::NotFound { .. }) => Ok(()),
-            Some(err) => Err(item_failure("The server refused to delete the event", err)),
-        }
+/// The listed events as iCalendar, once each by id, in id order.
+fn named_events(events: Vec<JmapCalendarEvent>) -> Result<Vec<Event>, BridgeError> {
+    let mut named = BTreeMap::new();
+    for event in events {
+        let event = jmap_event(event)?;
+        named.insert(event.id.clone(), event);
+    }
+    Ok(named.into_values().collect())
+}
+
+/// The `CalendarEvent/set` filing `ical` in the calendar `calendar_id` under
+/// the creation key `e0`, scheduled when the user organizes it.
+fn create_args(
+    calendar_id: &str,
+    ical: &str,
+    addresses: &[String],
+) -> Result<JmapCalendarEventSetArgs, BridgeError> {
+    let event = JmapCalendarEvent {
+        calendar_ids: BTreeMap::from([(calendar_id.to_string(), true)]),
+        ..jscalendar_event(ical).map_err(refused)?
+    };
+    Ok(JmapCalendarEventSetArgs {
+        create: Some(BTreeMap::from([("e0".to_string(), event)])),
+        send_scheduling_messages: organized(ical, addresses),
+        ..Default::default()
+    })
+}
+
+/// The id the server gave the event created under `e0`, or its refusal.
+fn created_id(out: &JmapCalendarEventSetOutput) -> Result<String, BridgeError> {
+    if let Some(err) = out.not_created.get("e0") {
+        return Err(item_failure("The server refused the new event", err));
+    }
+    Ok(out
+        .created
+        .get("e0")
+        .and_then(|created| created.id.clone())
+        .ok_or("The server created the event under no id")?)
+}
+
+/// What an edit of the event `id` sends, from the copy `current` the server
+/// holds at `state`.
+enum Update {
+    /// Nothing changed: the revision read stands.
+    Unchanged(Option<String>),
+    /// The one `CalendarEvent/set` carrying the patch.
+    Write(JmapCalendarEventSetArgs),
+}
+
+/// The write of `ical` over the event `id` the server holds as `current`
+/// at `state`: 412 when it is gone or moved since `if_match`, nothing when
+/// the patch is empty, else the patch under `ifInState`, scheduled when the
+/// user organizes the staged or the held copy.
+fn update_plan(
+    id: &str,
+    current: Option<JmapCalendarEvent>,
+    state: String,
+    ical: &str,
+    if_match: Option<&str>,
+    addresses: &[String],
+) -> Result<Update, BridgeError> {
+    let Some(current) = current else {
+        return Err(moved(format!("Event {id} is gone from the server")));
+    };
+    let revision = etag(&current);
+    if if_match.is_some_and(|expected| revision.as_deref() != Some(expected)) {
+        return Err(moved(format!(
+            "Event {id} changed on the server since it was read"
+        )));
+    }
+
+    let held = jmap_event(current)?;
+    let base = jscalendar_event(&held.ical).map_err(refused)?;
+    let staged = jscalendar_event(ical).map_err(refused)?;
+    let patch = JmapCalendarEventPatch::diff(&staged.event, &base.event);
+    if patch.0.is_empty() {
+        return Ok(Update::Unchanged(revision));
+    }
+
+    Ok(Update::Write(JmapCalendarEventSetArgs {
+        // NOTE: nothing lands between the check and the write where the
+        // server honours it; Stalwart 0.16 ignores it.
+        if_in_state: Some(state),
+        update: Some(BTreeMap::from([(id.to_string(), patch)])),
+        // NOTE: organized as staged or as held, so an organizer taking
+        // every attendee off still cancels them.
+        send_scheduling_messages: organized(ical, addresses) || organized(&held.ical, addresses),
+        ..Default::default()
+    }))
+}
+
+/// The destroy of the event `id` the server holds as `current` at `state`:
+/// none when it is gone, 412 when it moved since `if_match`, else the
+/// destroy, under `ifInState` when guarded, scheduled when the user
+/// organizes it.
+fn destroy_args(
+    id: &str,
+    current: Option<JmapCalendarEvent>,
+    state: String,
+    if_match: Option<&str>,
+    addresses: &[String],
+) -> Result<Option<JmapCalendarEventSetArgs>, BridgeError> {
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    if if_match.is_some_and(|expected| etag(&current).as_deref() != Some(expected)) {
+        return Err(moved(format!(
+            "Event {id} changed on the server since it was read"
+        )));
+    }
+    // NOTE: an event the conversion cannot read is deleted unannounced
+    // rather than kept.
+    let announced = jmap_event(current).is_ok_and(|held| organized(&held.ical, addresses));
+
+    Ok(Some(JmapCalendarEventSetArgs {
+        if_in_state: if_match.and(Some(state)),
+        destroy: Some(vec![id.to_string()]),
+        send_scheduling_messages: announced,
+        ..Default::default()
+    }))
+}
+
+/// Whether the destroy of the event `id` landed: one the server no longer
+/// found converged, any other refusal failing.
+fn destroyed(out: &JmapCalendarEventSetOutput, id: &str) -> Result<(), BridgeError> {
+    match out.not_destroyed.get(id) {
+        None | Some(JmapCalendarEventSetItemError::NotFound { .. }) => Ok(()),
+        Some(err) => Err(item_failure("The server refused to delete the event", err)),
     }
 }
 

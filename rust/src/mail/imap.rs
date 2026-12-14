@@ -17,11 +17,15 @@
 //! page's headers by `UID FETCH`. Its cursor is the lowest UID reached,
 //! refused once the UIDVALIDITY moved, for the engine to restart.
 pub mod body;
+mod floor;
+mod relocate;
 
 use core::{
     error::Error,
+    fmt::Display,
     mem,
     num::{NonZeroU32, NonZeroU64},
+    pin::pin,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -30,7 +34,9 @@ use std::{
 };
 
 use io_free::{
-    buffer::{Handle, HostBuffers, ReadBuffers},
+    buffer::{Handle, HostBuffers, ReadBufferNone, ReadBuffers},
+    io::Io,
+    pump::{Pump, PumpState},
     run::Run,
 };
 use io_imap::{
@@ -75,7 +81,8 @@ use io_pimdir::summary::{
     PimdirSummary,
     mail::{PimdirMailSummary, derive_meta},
 };
-use jiff::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use log::{debug, warn};
 use url::Url;
 
 use crate::{
@@ -84,7 +91,11 @@ use crate::{
     error::{BridgeError, chain, host_failure},
     mail::{
         self, Mailbox as MailboxEntry,
-        imap::body::BodyFiles,
+        imap::{
+            body::BodyFiles,
+            floor::{Dated, FloorAsk, FloorRead, FloorStep, imap_floor},
+            relocate::{ImapOpened, ImapRelocate, imap_relocate},
+        },
         listing::{
             Floor, IMAP_PAGE, Listing, MailPage, MailRequest, Named, SENT_MARGIN_DAYS, Scope,
         },
@@ -241,38 +252,7 @@ impl ImapState {
     /// moved since, and starts afresh otherwise: another mailbox, another
     /// UIDVALIDITY, a message in, out or remarked.
     fn observe(&mut self, mailbox: &str, data: &ExamineData) {
-        let validity = data.uid_validity.map(NonZeroU32::get).unwrap_or(0);
-        let stamp = (
-            data.uid_next.map(NonZeroU32::get),
-            data.highest_mod_seq.filter(|modseq| *modseq > 0),
-            data.exists,
-        );
-        let holds = self.cache.as_ref().is_some_and(|cache| {
-            cache.mailbox == mailbox
-                && cache.validity == validity
-                && cache.stamp == stamp
-                && cache.stamp.1.is_some()
-        });
-        if holds {
-            return;
-        }
-        // NOTE: without a HIGHESTMODSEQ, the searches stand while the
-        // UIDs do, and the header fields go with every EXAMINE.
-        let same = self.cache.as_ref().is_some_and(|cache| {
-            cache.mailbox == mailbox && cache.validity == validity && cache.stamp == stamp
-        });
-        match (same, self.cache.as_mut()) {
-            (true, Some(cache)) => cache.headers.clear(),
-            _ => {
-                self.cache = Some(Cache {
-                    mailbox: mailbox.to_string(),
-                    validity,
-                    stamp,
-                    searched: HashMap::new(),
-                    headers: HashMap::new(),
-                })
-            }
-        }
+        observe(&mut self.cache, mailbox, data);
     }
 
     /// The cache of `mailbox` under `validity`, when it holds one.
@@ -282,11 +262,56 @@ impl ImapState {
             .filter(|cache| cache.mailbox == mailbox && cache.validity == validity)
     }
 
+    /// The state of the connection opened again on `url`: nothing signed
+    /// in, selected nor cached, its read buffers built anew, and whether
+    /// bodies are read one message after another ([`Self::alone`]) kept.
+    fn reopened(&self, url: &Url) -> Self {
+        let mut state = Self::new(url);
+        state.alone = self.alone;
+        state
+    }
+
     /// Whether the server advertises SORT (RFC 5256).
     fn sorts(&self) -> bool {
         self.capabilities
             .iter()
             .any(|capability| matches!(capability, Capability::Sort(_)))
+    }
+}
+
+/// [`ImapState::observe`] over the cache alone.
+fn observe(cache: &mut Option<Cache>, mailbox: &str, data: &ExamineData) {
+    let validity = data.uid_validity.map(NonZeroU32::get).unwrap_or(0);
+    let stamp = (
+        data.uid_next.map(NonZeroU32::get),
+        data.highest_mod_seq.filter(|modseq| *modseq > 0),
+        data.exists,
+    );
+    let holds = cache.as_ref().is_some_and(|cache| {
+        cache.mailbox == mailbox
+            && cache.validity == validity
+            && cache.stamp == stamp
+            && cache.stamp.1.is_some()
+    });
+    if holds {
+        return;
+    }
+    // NOTE: without a HIGHESTMODSEQ, the searches stand while the
+    // UIDs do, and the header fields go with every EXAMINE.
+    let same = cache.as_ref().is_some_and(|cache| {
+        cache.mailbox == mailbox && cache.validity == validity && cache.stamp == stamp
+    });
+    match (same, cache.as_mut()) {
+        (true, Some(kept)) => kept.headers.clear(),
+        _ => {
+            *cache = Some(Cache {
+                mailbox: mailbox.to_string(),
+                validity,
+                stamp,
+                searched: HashMap::new(),
+                headers: HashMap::new(),
+            })
+        }
     }
 }
 
@@ -334,12 +359,10 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// it again signed in, nothing selected, its read buffers built anew;
     /// with no credential to sign in with, the next [`Self::signed`] does.
     fn reopen(&mut self) -> Result<(), BridgeError> {
-        log::debug!("imap connection out of step, opening it again");
+        debug!("imap connection out of step, opening it again");
         self.client.reset(&self.state.url);
         let url = Url::parse(&self.state.url).map_err(|err| err.to_string())?;
-        let alone = self.state.alone;
-        *self.state = ImapState::new(&url);
-        self.state.alone = alone;
+        *self.state = self.state.reopened(&url);
 
         let Some(auth) = self.auth else {
             self.state.out_of_step = true;
@@ -385,12 +408,11 @@ impl<'a, H: Host> ImapSession<'a, H> {
         let output = self.on_app(None, command);
 
         if let Err(err) = &output {
-            if let Some(wire) = host_failure(err) {
+            if leaves_out_of_step(err) {
                 self.state.out_of_step = true;
-                return Err(wire.clone());
             }
-            if err.left_unread() {
-                self.state.out_of_step = true;
+            if let Some(wire) = host_failure(err) {
+                return Err(wire.clone());
             }
         }
         Ok(output)
@@ -516,15 +538,9 @@ impl<'a, H: Host> ImapSession<'a, H> {
             // NOTE: a refused ENABLE costs only the incremental round, so
             // the capability is forgotten rather than the connection failed,
             // and every listing after takes the full round directly.
-            let enabled = match self.run(|app, imap| app.imap_extension_enable(imap, enabled)) {
-                Ok(enabled) => names_qresync(&enabled.unwrap_or_default()),
-                Err(err) => {
-                    log::warn!("QRESYNC not enabled, enumerating whole: {err}");
-                    false
-                }
-            };
-            if !enabled {
-                log::debug!("QRESYNC not named enabled, enumerating whole");
+            let enabled = self.run(|app, imap| app.imap_extension_enable(imap, enabled));
+            if !qresync_kept(enabled) {
+                debug!("QRESYNC not named enabled, enumerating whole");
                 self.state
                     .capabilities
                     .retain(|capability| capability != &Capability::QResync);
@@ -648,15 +664,16 @@ impl<'a, H: Host> ImapSession<'a, H> {
         // one whose `Date` runs ahead of its arrival, so the last page of a
         // narrowed round hands `UID SEARCH ALL` (SYNC §4).
         let narrowed = scope.since.is_some() || scope.until.is_some();
-        let enumerated = match (narrowed, &next, data.exists.unwrap_or(0)) {
-            (true, None, 0) => Some(Vec::new()),
-            (true, None, _) => Some(
+        let owed = owed_enumeration(narrowed, next.as_deref(), data.exists.unwrap_or(0));
+        let enumerated = match owed {
+            Owed::Empty => Some(Vec::new()),
+            Owed::Every => Some(
                 self.scoped_uids(mailbox, validity, &Scope::default())?
                     .iter()
                     .map(u32::to_string)
                     .collect(),
             ),
-            _ => None,
+            Owed::Nothing => None,
         };
 
         Ok(MailPage::round(items, next, checkpoint).narrowed(narrowed, enumerated))
@@ -665,156 +682,48 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// Sets `floor` to the `count`th newest `Date` below its ceiling.
     ///
     /// An order statistic, which one message imported years back cannot drag
-    /// down: `UID SORT` where the server sorts (RFC 5256,
-    /// [`Self::sorted_floor`]), else the newest UIDs ([`Self::sampled_floor`]).
+    /// down: `UID SORT` where the server sorts (RFC 5256), else the newest
+    /// UIDs, as [`imap_floor`] walks them, each of its steps one command or
+    /// cached read of this session.
     pub fn floor(&mut self, mailbox: &str, floor: &mut Floor) -> Result<(), BridgeError> {
         let data = self.examine(mailbox)?;
         if data.exists.unwrap_or(0) == 0 {
             return Ok(());
         }
         let validity = data.uid_validity.map(NonZeroU32::get).unwrap_or(0);
-        if self.state.sorts() {
-            return self.sorted_floor(mailbox, validity, floor);
-        }
-        self.sampled_floor(mailbox, validity, floor)
-    }
-
-    /// [`Self::floor`] without `SORT`, from the newest UIDs below the ceiling.
-    ///
-    /// `count`, then a sample doubled up to [`SAMPLE_WIDENINGS`] times until
-    /// a part holds nothing dated or received at or above the `count`th
-    /// `Date`: UIDs grow with arrival, so older mail lies below, imports aside.
-    /// The sample's floor is then checked ([`Self::checked_floor`]).
-    fn sampled_floor(
-        &mut self,
-        mailbox: &str,
-        validity: u32,
-        floor: &mut Floor,
-    ) -> Result<(), BridgeError> {
-        let scope = floor.scope().clone();
-        let uids = self.scoped_uids(mailbox, validity, &scope)?;
-        let mut read = 0;
-        let mut part = floor.count().min(IMAP_PAGE);
-        for _ in 0..=SAMPLE_WIDENINGS {
-            let chunk = &uids[read..uids.len().min(read + part)];
-            if chunk.is_empty() {
-                return Ok(());
-            }
-            let mut newer = false;
-            let mut received = Vec::with_capacity(chunk.len());
-            for (_, header) in self.fetch_headers(mailbox, validity, chunk)? {
-                newer |= floor.offer(header.summary.date.as_deref());
-                received.extend(header.received);
-            }
-            read += chunk.len();
-            part = read.min(IMAP_PAGE);
-
-            let at = floor.floor().and_then(|at| at.parse::<Timestamp>().ok());
-            let settled = at.is_some_and(|at| !newer && received.iter().all(|r| *r < at));
-            if settled {
-                break;
-            }
-        }
-        let Some(unread) = uids.get(read).copied() else {
-            return Ok(());
-        };
-        log::debug!(
-            "{mailbox}: floor sampled from the newest {read} of {} UIDs",
-            uids.len()
-        );
-        self.checked_floor(mailbox, validity, floor, unread)
-    }
-
-    /// Reads what the round's search names at or below `unread` into `floor`.
-    fn checked_floor(
-        &mut self,
-        mailbox: &str,
-        validity: u32,
-        floor: &mut Floor,
-        unread: u32,
-    ) -> Result<(), BridgeError> {
-        let Some(at) = floor.floor().and_then(|at| at.parse::<Timestamp>().ok()) else {
-            return Ok(());
-        };
-        let round = Scope {
-            since: floor.floor().map(String::from),
-            until: floor.scope().until.clone(),
-        };
-        let mut found = self.scoped_uids(mailbox, validity, &round)?;
-        let beyond = found.iter().filter(|uid| **uid <= unread).count();
-        if beyond > floor.count() {
-            log::debug!("{mailbox}: {beyond} messages below the sample since its floor");
-            found = self.floor_day(&round, at, floor.count(), found)?;
-        }
-        let unsampled: Vec<u32> = found.into_iter().filter(|uid| *uid <= unread).collect();
-        for chunk in unsampled.chunks(IMAP_PAGE) {
-            for (_, header) in self.fetch_headers(mailbox, validity, chunk)? {
-                floor.offer(header.summary.date.as_deref());
-            }
-        }
-        Ok(())
-    }
-
-    /// The round's UIDs from the last day naming `count`, by `SENTSINCE` alone.
-    fn floor_day(
-        &mut self,
-        round: &Scope,
-        at: Timestamp,
-        count: usize,
-        mut found: Vec<u32>,
-    ) -> Result<Vec<u32>, BridgeError> {
-        let top = round
-            .until
-            .as_deref()
-            .and_then(|until| until.parse::<Timestamp>().ok())
-            .unwrap_or_else(Timestamp::now);
-        let mut low = epoch_day(at);
-        let mut high = epoch_day(top) + 1;
-        while high - low > 1 {
-            let day = low + (high - low) / 2;
-            let since =
-                Timestamp::from_second(day * SECONDS_A_DAY).map_err(|err| err.to_string())?;
-            let uids = self.searched_uids(&Scope {
-                since: Some(since.to_string()),
-                until: round.until.clone(),
-            })?;
-            if uids.len() >= count {
-                low = day;
-                found = uids;
-            } else {
-                high = day;
-            }
-        }
-        Ok(found)
-    }
-
-    /// [`Self::floor`] by `UID SORT`: the messages below the ceiling in
-    /// `Date` order, newest first, within 90 days of it, then a year, then
-    /// all of them, until `count` dated ones are found.
-    fn sorted_floor(
-        &mut self,
-        mailbox: &str,
-        validity: u32,
-        floor: &mut Floor,
-    ) -> Result<(), BridgeError> {
-        let ceiling = floor.scope().until.clone();
-        let count = floor.count();
-        for window in SORT_WINDOWS_DAYS {
-            let mut attempt = Floor::new(ceiling.as_deref(), count);
-            let uids = self.sorted_uids(mailbox, validity, ceiling.as_deref(), window)?;
-            'read: for chunk in uids.chunks(count.min(IMAP_PAGE)) {
-                for (_, header) in self.fetch_headers(mailbox, validity, chunk)? {
-                    if attempt.take(header.summary.date.as_deref()) {
-                        break 'read;
-                    }
+        let sorts = self.state.sorts();
+        let walk = pin!(imap_floor(
+            Io::new(),
+            mailbox,
+            sorts,
+            floor,
+            Timestamp::now()
+        ));
+        let mut pump = Pump::<FloorStep, _, _>::new(walk, ReadBufferNone::default());
+        loop {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => {
+                    let read = match request {
+                        FloorAsk::Sorted { ceiling, window } => FloorRead::Uids(self.sorted_uids(
+                            mailbox,
+                            validity,
+                            ceiling.as_deref(),
+                            window,
+                        )),
+                        FloorAsk::Scoped(scope) => {
+                            FloorRead::Uids(self.scoped_uids(mailbox, validity, &scope))
+                        }
+                        FloorAsk::Searched(scope) => FloorRead::Uids(self.searched_uids(&scope)),
+                        FloorAsk::Dates(uids) => FloorRead::Dates(
+                            self.fetch_headers(mailbox, validity, &uids)
+                                .map(|headers| headers.into_iter().map(dated).collect()),
+                        ),
+                    };
+                    answer.reply(read);
                 }
-            }
-            if attempt.full() || window.is_none() {
-                *floor = attempt;
-                return Ok(());
+                PumpState::Complete(done) => return done,
             }
         }
-        Ok(())
     }
 
     /// The UIDs below `ceiling` (RFC 3339, none for no ceiling) in `Date`
@@ -841,25 +750,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
             return Ok(uids.clone());
         }
 
-        let top = ceiling.and_then(|ceiling| ceiling.parse::<Timestamp>().ok());
-        let mut criteria = Vec::new();
-        if let Some(top) = top {
-            let before = top
-                .checked_add(SignedDuration::from_hours(24 * SENT_MARGIN_DAYS))
-                .map_err(|err| err.to_string())?;
-            criteria.push(SearchKey::SentBefore(imap_date(before)?));
-        }
-        if let Some(days) = window {
-            let since = top
-                .unwrap_or_else(Timestamp::now)
-                .checked_sub(SignedDuration::from_hours(24 * days))
-                .map_err(|err| err.to_string())?;
-            criteria.push(SearchKey::SentSince(imap_date(since)?));
-        }
-        if criteria.is_empty() {
-            criteria.push(SearchKey::All);
-        }
-        let criteria = Vec1::try_from(criteria).expect("one criterion at least");
+        let criteria = sort_criteria(ceiling, window, Timestamp::now())?;
         let order = Vec1::try_from(vec![SortCriterion {
             reverse: true,
             key: SortKey::Date,
@@ -966,19 +857,8 @@ impl<'a, H: Host> ImapSession<'a, H> {
         validity: u32,
         uids: &[u32],
     ) -> Result<Vec<(u32, Header)>, BridgeError> {
-        let mut known: HashMap<u32, Header> = HashMap::new();
-        if let Some(cache) = self.state.cache_of(mailbox, validity) {
-            for uid in uids {
-                if let Some(header) = cache.headers.get(uid) {
-                    known.insert(*uid, header.clone());
-                }
-            }
-        }
-        let missing: Vec<u32> = uids
-            .iter()
-            .copied()
-            .filter(|uid| !known.contains_key(uid))
-            .collect();
+        let cache = self.state.cache_of(mailbox, validity);
+        let (mut known, missing) = known_headers(cache.as_deref(), uids);
         if !missing.is_empty() {
             let fetched = self.fetch_header_fields(mailbox, &missing)?;
             let keeps = self
@@ -1008,25 +888,7 @@ impl<'a, H: Host> ImapSession<'a, H> {
             self.examine(mailbox)?;
         }
 
-        let fields = HEADER_FIELDS
-            .iter()
-            .map(|field| AString::try_from(*field).expect("a header name is an IMAP atom"))
-            .collect::<Vec<_>>();
-        let items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
-            MessageDataItemName::Uid,
-            MessageDataItemName::Flags,
-            MessageDataItemName::Rfc822Size,
-            MessageDataItemName::InternalDate,
-            MessageDataItemName::BodyExt {
-                section: Some(Section::HeaderFields(
-                    None,
-                    Vec1::try_from(fields).expect("header fields are not none"),
-                )),
-                partial: None,
-                peek: true,
-            },
-        ]);
-
+        let items = header_items();
         let set = sequence_set(uids)?;
         let options = ImapMessageFetchOptions {
             uid: true,
@@ -1039,15 +901,14 @@ impl<'a, H: Host> ImapSession<'a, H> {
             Err(err) => match err.no() {
                 // NOTE: Gmail answers NO when a message of the set went
                 // meanwhile, naming none: the set is halved until it does.
-                Some(text) if uids.len() > 1 => {
-                    log::debug!("{mailbox}: {} headers refused: {text}", uids.len());
-                    let (newer, older) = uids.split_at(uids.len() / 2);
+                Some(text) if let Some((newer, older)) = split_refused(uids) => {
+                    debug!("{mailbox}: {} headers refused: {text}", uids.len());
                     let mut headers = self.fetch_header_fields(mailbox, newer)?;
                     headers.extend(self.fetch_header_fields(mailbox, older)?);
                     return Ok(headers);
                 }
                 Some(text) => {
-                    log::debug!("{mailbox}: header of {uids:?} refused: {text}");
+                    debug!("{mailbox}: header of {uids:?} refused: {text}");
                     return Ok(Vec::new());
                 }
                 None => return Err(chain(&err).into()),
@@ -1059,11 +920,8 @@ impl<'a, H: Host> ImapSession<'a, H> {
             .into_values()
             .filter_map(|items| header(items.into_inner()))
             .collect();
-        // NOTE: a UID gone is left out, never one whose line was not read.
         let read: HashSet<u32> = headers.iter().map(|(uid, _)| *uid).collect();
-        if skipped > 0 && uids.iter().any(|uid| !read.contains(uid)) {
-            return Err(unread("UID FETCH", skipped));
-        }
+        unread_check(uids, skipped, |uid| read.contains(&uid))?;
         Ok(headers)
     }
 
@@ -1104,55 +962,16 @@ impl<'a, H: Host> ImapSession<'a, H> {
         // round, not a failed pass; logged, as the capability and the
         // ENABLE should make it unreachable.
         let (data, skipped) = match selected {
-            Ok(mut selected) => {
-                // NOTE: a change read in part is read again by the next
-                // delta, the checkpoint kept.
-                let partial: Vec<NonZeroU32> =
-                    selected.partial.iter().map(|line| line.seq).collect();
-                selected
-                    .data
-                    .changed
-                    .retain(|fetch| !partial.contains(&fetch.seq));
-                taken(selected)
-            }
+            Ok(selected) => qresync_taken(selected),
             Err(err) => {
-                log::warn!("QRESYNC select refused for {mailbox}, enumerating whole: {err}");
+                warn!("QRESYNC select refused for {mailbox}, enumerating whole: {err}");
                 return Ok(None);
             }
         };
         self.state.selected = Some((mailbox.into(), Access::Write));
         self.state.observe(mailbox, &data);
 
-        // NOTE: under a new UIDVALIDITY every held UID names another
-        // message (RFC 3501 2.3.1.1), so a full round is owed.
-        let validity_now = data.uid_validity.map(NonZeroU32::get).unwrap_or(0);
-        if validity_now != validity.get() {
-            return Ok(None);
-        }
-
-        // NOTE: kept on a skipped line, for the next delta to ask it again.
-        let reached = match skipped {
-            0 => data.highest_mod_seq.unwrap_or(modseq),
-            _ => {
-                log::debug!("{mailbox}: {skipped} QRESYNC responses unread, checkpoint kept");
-                modseq
-            }
-        };
-
-        Ok(Some(Delta {
-            changed: data
-                .changed
-                .iter()
-                .filter_map(|fetch| uid_of(&fetch.items.clone().into_inner()))
-                .collect(),
-            vanished: data
-                .vanished_earlier
-                .iter()
-                .flat_map(|range| range.start().get()..=range.end().get())
-                .map(|uid| uid.to_string())
-                .collect(),
-            checkpoint: encode_cursor(validity_now, reached),
-        }))
+        Ok(delta_of(mailbox, &data, skipped, validity, modseq))
     }
 }
 
@@ -1263,14 +1082,14 @@ impl<H: Host> ImapSession<'_, H> {
                 Err(Refusal::Failed(err)) => return Err(err),
             };
             if let Some(err) = refused {
-                log::warn!("batch of {} refused in {mailbox}: {err}", batch.len());
+                warn!("batch of {} refused in {mailbox}: {err}", batch.len());
                 for uid in batch {
                     if written.iter().any(|source| source.id == uid.to_string()) {
                         continue;
                     }
                     match self.fetch_raw(mailbox, &uid.to_string()) {
                         Ok(bytes) => written.push(write_source(dir, uid, &bytes)?),
-                        Err(err) => log::warn!("source of {uid} not read: {err}"),
+                        Err(err) => warn!("source of {uid} not read: {err}"),
                     }
                 }
             }
@@ -1296,25 +1115,8 @@ impl<H: Host> ImapSession<'_, H> {
         let fetched = self.run(|app, imap| app.imap_message_fetch(imap, set, items, options))?;
 
         let (fetched, skipped) = taken_fetch(fetched);
-        let mut sizes = HashMap::new();
-        for items in fetched.into_values() {
-            let mut uid = None;
-            let mut size = 0;
-            for item in items.into_inner() {
-                match item {
-                    MessageDataItem::Uid(value) => uid = Some(value.get()),
-                    MessageDataItem::Rfc822Size(value) => size = u64::from(value),
-                    _ => {}
-                }
-            }
-            if let Some(uid) = uid {
-                sizes.insert(uid, size);
-            }
-        }
-        // NOTE: a UID with no size reads as gone, so its line must be read.
-        if skipped > 0 && uids.iter().any(|uid| !sizes.contains_key(uid)) {
-            return Err(unread("UID FETCH", skipped));
-        }
+        let sizes = sizes_of(fetched);
+        unread_check(uids, skipped, |uid| sizes.contains_key(&uid))?;
         Ok(sizes)
     }
 
@@ -1350,24 +1152,15 @@ impl<H: Host> ImapSession<'_, H> {
         let Err(err) = batched else {
             return Ok(());
         };
-        if let Some(failed) = host_failure(&err) {
+        let (refusal, alone) = refusal_of(&err);
+        if let Refusal::Failed(_) = refusal {
             self.state.out_of_step = true;
-            return Err(Refusal::Failed(failed.clone()));
+            return Err(refusal);
         }
         files.discard();
+        self.state.alone |= alone;
 
-        Err(match err {
-            ImapClientError::MessageFetchStreamBatch(
-                ImapMessageFetchStreamBatchError::No(_) | ImapMessageFetchStreamBatchError::Bad(_),
-            ) => Refusal::Refused(chain(&err).into()),
-            ImapClientError::MessageFetchStreamBatch(
-                ImapMessageFetchStreamBatchError::UidMissing,
-            ) => {
-                self.state.alone = true;
-                Refusal::OutOfStep(chain(&err).into())
-            }
-            _ => Refusal::OutOfStep(chain(&err).into()),
-        })
+        Err(refusal)
     }
 }
 
@@ -1439,7 +1232,7 @@ fn batches(uids: &[u32], sizes: &HashMap<u32, u64>) -> Vec<Vec<u32>> {
             continue;
         };
         if !batch.is_empty() && (batch.len() >= BODY_BATCH || bytes + size > BODY_BATCH_BYTES) {
-            batches.push(core::mem::take(&mut batch));
+            batches.push(mem::take(&mut batch));
             bytes = 0;
         }
         batch.push(*uid);
@@ -1514,31 +1307,60 @@ impl<H: Host> ImapSession<'_, H> {
         uid: &str,
         target: &str,
     ) -> Result<Option<String>, BridgeError> {
-        self.select(mailbox)?;
-
         let copied = match relocation(&self.state.capabilities) {
             Relocation::Move => {
+                self.select(mailbox)?;
                 let (set, into) = (uids(uid)?, mailbox_name(target)?);
                 let options = ImapMessageMoveOptions { uid: true };
                 self.write(|app, imap| app.imap_message_move(imap, set, into, options))?
             }
             Relocation::CopyThenDispose => {
-                let copied = match self.copied(mailbox, uid, target)? {
-                    true => None,
-                    false => {
-                        self.select(mailbox)?;
-                        let (set, into) = (uids(uid)?, mailbox_name(target)?);
-                        let options = ImapMessageCopyOptions { uid: true };
-                        self.write(|app, imap| app.imap_message_copy(imap, set, into, options))?
-                    }
+                let relocate = ImapRelocate {
+                    mailbox: mailbox.to_string(),
+                    source: mailbox_name(mailbox)?,
+                    uid: uid
+                        .parse()
+                        .map_err(|_| format!("Invalid message id `{uid}`"))?,
+                    set: uids(uid)?,
+                    target: target.to_string(),
+                    into: mailbox_name(target)?,
+                    disposal: disposal(&self.state.capabilities),
                 };
-                self.select(mailbox)?;
-                self.dispose(uid)?;
-                copied
+                self.relocate_by_copy(relocate)?
             }
         };
 
         Ok(copied.and_then(|code| assigned(&code, uid)))
+    }
+
+    /// Runs [`imap_relocate`] on the connection, opened again first when an
+    /// earlier command left it out of step, the mailbox it leaves open and
+    /// what it read of it kept past the call.
+    fn relocate_by_copy(
+        &mut self,
+        relocate: ImapRelocate,
+    ) -> Result<Option<ImapCopyUid>, BridgeError> {
+        if self.state.stale() {
+            self.reopen()?;
+        }
+
+        let mut selected = self.state.selected.take();
+        let mut cache = self.state.cache.take();
+        let opened = ImapOpened {
+            selected: &mut selected,
+            cache: &mut cache,
+        };
+        let relocated = self.on_app(None, |app, imap| {
+            app.run(|io| imap_relocate(io, imap, opened, relocate))
+        });
+        self.state.selected = selected;
+        self.state.cache = cache;
+
+        relocated.map_err(|err| {
+            let (err, out_of_step) = err.bridge();
+            self.state.out_of_step |= out_of_step;
+            err
+        })
     }
 
     /// Whether `target` holds a message with the `Message-ID` of message
@@ -1553,28 +1375,27 @@ impl<H: Host> ImapSession<'_, H> {
             .into_iter()
             .next()
             .and_then(|(_, header)| header.summary.message_id);
-        match id {
-            Some(id) => self.holds(target, &id),
-            None => Ok(false),
-        }
+        let found = match &id {
+            Some(id) => self.holds(target, id)?,
+            None => Vec::new(),
+        };
+        Ok(!copy_owed(id.as_deref(), &found))
     }
 
-    /// Whether `mailbox` holds a message whose `Message-ID` is `id` (its
-    /// angle brackets off), by `UID SEARCH HEADER`.
-    fn holds(&mut self, mailbox: &str, id: &str) -> Result<bool, BridgeError> {
+    /// The UIDs of the messages of `mailbox` whose `Message-ID` is `id`
+    /// (its angle brackets off), by `UID SEARCH HEADER`.
+    fn holds(&mut self, mailbox: &str, id: &str) -> Result<Vec<u32>, BridgeError> {
         self.examine(mailbox)?;
 
-        let field = AString::try_from("MESSAGE-ID").expect("a header name is an IMAP atom");
-        let value = AString::try_from(format!("<{id}>").as_str())
-            .map_err(|_| format!("Invalid Message-ID `{id}`"))?
-            .into_static();
-        let criteria =
-            Vec1::try_from(vec![SearchKey::Header(field, value)]).expect("one criterion");
+        let criteria = message_id_search(id)?;
 
         let found = self.run(|app, imap| {
             app.imap_message_search(imap, criteria, ImapMessageSearchOptions { uid: true })
         })?;
-        Ok(!whole(found, "UID SEARCH")?.is_empty())
+        Ok(whole(found, "UID SEARCH")?
+            .into_iter()
+            .map(NonZeroU32::get)
+            .collect())
     }
 
     /// Copies one message into `target`, unless it holds its `Message-ID`.
@@ -1634,10 +1455,14 @@ impl<H: Host> ImapSession<'_, H> {
         message: Vec<u8>,
         flags: &[String],
     ) -> Result<(), BridgeError> {
-        if let Some(id) = mail::message_id(&message)
-            && self.holds(mailbox, &id)?
-        {
-            log::debug!("{mailbox}: holds <{id}> already, not appended");
+        let id = mail::message_id(&message);
+        let found = match &id {
+            Some(id) => self.holds(mailbox, id)?,
+            None => Vec::new(),
+        };
+        if !copy_owed(id.as_deref(), &found) {
+            let id = id.unwrap_or_default();
+            debug!("{mailbox}: holds <{id}> already, not appended");
             return Ok(());
         }
 
@@ -1683,18 +1508,13 @@ impl<H: Host> ImapSession<'_, H> {
             .map_err(|_| format!("Invalid mailbox name `{mailbox}`"))?;
 
         self.state.selected = None;
-        let examined = self.attempt(|app, imap| {
+        let answer = self.attempt(|app, imap| {
             app.imap_mailbox_examine(imap, name, ImapMailboxExamineOptions::default())
         })?;
-        let (data, skipped) = match examined {
-            Ok(examined) => taken(examined),
-            Err(err) if err.no().is_some() => return Err(refused(&err)),
-            Err(err) => return Err(chain(&err).into()),
+        let data = match answer {
+            Ok(output) => examined(output)?,
+            Err(err) => return Err(examine_failure(&err)),
         };
-        // NOTE: no EXISTS reads as an empty mailbox, so its line must be read.
-        if skipped > 0 && data.exists.is_none() {
-            return Err(unread("EXAMINE", skipped));
-        }
         self.state.selected = Some((mailbox.into(), Access::Read));
         self.state.observe(mailbox, &data);
 
@@ -1724,8 +1544,7 @@ impl<H: Host> ImapSession<'_, H> {
             app.imap_mailbox_select(imap, name, ImapMailboxSelectOptions::default())
         })? {
             Ok(_) => {}
-            Err(err) if err.no().is_some() => return Err(refused(&err)),
-            Err(err) => return Err(chain(&err).into()),
+            Err(err) => return Err(examine_failure(&err)),
         }
         self.state.selected = Some((mailbox.into(), Access::Write));
 
@@ -1738,7 +1557,7 @@ impl<H: Host> ImapSession<'_, H> {
 /// 0.11), which 0.9 skipped whole.
 fn taken<T>(output: ImapCommandOutput<T>) -> (T, usize) {
     for alert in &output.alerts {
-        log::warn!("server alert: {alert}");
+        warn!("server alert: {alert}");
     }
     (output.data, output.skipped.len() + output.partial.len())
 }
@@ -1773,12 +1592,263 @@ fn unread(command: &str, skipped: usize) -> BridgeError {
 }
 
 /// A mailbox the server refused to open ([`MAILBOX_REFUSED`]).
-fn refused(err: &impl core::fmt::Display) -> BridgeError {
+fn refused(err: &impl Display) -> BridgeError {
     BridgeError {
         message: err.to_string(),
         status: Some(MAILBOX_REFUSED),
         ..Default::default()
     }
+}
+
+/// The failure of an `EXAMINE` or a `SELECT`: a `NO` is a mailbox the
+/// server refused to open ([`refused`]), anything else its chain.
+fn examine_failure(err: &ImapClientError) -> BridgeError {
+    match err.no() {
+        Some(_) => refused(err),
+        None => chain(err).into(),
+    }
+}
+
+/// What an `EXAMINE` answered, refused when it skipped a line and stated
+/// no `EXISTS`: no count reads as an empty mailbox.
+fn examined(output: ImapCommandOutput<ExamineData>) -> Result<ExamineData, BridgeError> {
+    let (data, skipped) = taken(output);
+    if skipped > 0 && data.exists.is_none() {
+        return Err(unread("EXAMINE", skipped));
+    }
+    Ok(data)
+}
+
+/// The two halves a header `UID FETCH` refused with a `NO` is asked again
+/// in, none for a single UID: Gmail refuses a set holding a message gone
+/// meanwhile, naming none.
+fn split_refused(uids: &[u32]) -> Option<(&[u32], &[u32])> {
+    (uids.len() > 1).then(|| uids.split_at(uids.len() / 2))
+}
+
+/// Fails a `UID FETCH` that skipped a line while one of the UIDs `asked`
+/// got none `read`: a UID with no line is gone, unless the line skipped
+/// was its own.
+fn unread_check(
+    asked: &[u32],
+    skipped: usize,
+    read: impl Fn(u32) -> bool,
+) -> Result<(), BridgeError> {
+    if skipped > 0 && asked.iter().any(|uid| !read(*uid)) {
+        return Err(unread("UID FETCH", skipped));
+    }
+    Ok(())
+}
+
+/// The sizes a `UID FETCH (UID RFC822.SIZE)` answered, by UID, a line
+/// naming no UID left out.
+fn sizes_of(fetched: Fetched) -> HashMap<u32, u64> {
+    let mut sizes = HashMap::new();
+    for items in fetched.into_values() {
+        let mut uid = None;
+        let mut size = 0;
+        for item in items.into_inner() {
+            match item {
+                MessageDataItem::Uid(value) => uid = Some(value.get()),
+                MessageDataItem::Rfc822Size(value) => size = u64::from(value),
+                _ => {}
+            }
+        }
+        if let Some(uid) = uid {
+            sizes.insert(uid, size);
+        }
+    }
+    sizes
+}
+
+/// The criteria of a floor's `UID SORT` below `ceiling` (RFC 3339, none
+/// for no ceiling): `SENTBEFORE` a day above it, `SENTSINCE` `window` days
+/// below it (or below `now`), `ALL` without either.
+fn sort_criteria(
+    ceiling: Option<&str>,
+    window: Option<i64>,
+    now: Timestamp,
+) -> Result<Vec1<SearchKey<'static>>, BridgeError> {
+    let top = ceiling.and_then(|ceiling| ceiling.parse::<Timestamp>().ok());
+    let mut criteria = Vec::new();
+    if let Some(top) = top {
+        let before = top
+            .checked_add(SignedDuration::from_hours(24 * SENT_MARGIN_DAYS))
+            .map_err(|err| err.to_string())?;
+        criteria.push(SearchKey::SentBefore(imap_date(before)?));
+    }
+    if let Some(days) = window {
+        let since = top
+            .unwrap_or(now)
+            .checked_sub(SignedDuration::from_hours(24 * days))
+            .map_err(|err| err.to_string())?;
+        criteria.push(SearchKey::SentSince(imap_date(since)?));
+    }
+    if criteria.is_empty() {
+        criteria.push(SearchKey::All);
+    }
+    Ok(Vec1::try_from(criteria).expect("one criterion at least"))
+}
+
+/// The header fields `cache` holds of `uids`, and the UIDs it lacks, in
+/// their order: what a read fetches, a floor's reads reused.
+fn known_headers(cache: Option<&Cache>, uids: &[u32]) -> (HashMap<u32, Header>, Vec<u32>) {
+    let mut known = HashMap::new();
+    if let Some(cache) = cache {
+        for uid in uids {
+            if let Some(header) = cache.headers.get(uid) {
+                known.insert(*uid, header.clone());
+            }
+        }
+    }
+    let missing = uids
+        .iter()
+        .copied()
+        .filter(|uid| !known.contains_key(uid))
+        .collect();
+    (known, missing)
+}
+
+/// What a floor reads of a message's header fields.
+fn dated((_, header): (u32, Header)) -> Dated {
+    Dated {
+        date: header.summary.date,
+        received: header.received,
+    }
+}
+
+/// Whether a sampled floor is settled: full, nothing of the last part
+/// among its `count` newest dates (`newer`), and nothing of it `received`
+/// at or past the floor.
+fn settled(floor: &Floor, newer: bool, received: &[Timestamp]) -> bool {
+    let at = floor.floor().and_then(|at| at.parse::<Timestamp>().ok());
+    at.is_some_and(|at| !newer && received.iter().all(|r| *r < at))
+}
+
+/// What the last page of a round hands beside its members.
+#[derive(Debug, Eq, PartialEq)]
+enum Owed {
+    /// Nothing: the round is whole, or more pages follow.
+    Nothing,
+    /// An empty enumeration: the mailbox holds nothing.
+    Empty,
+    /// Every UID of the mailbox, `UID SEARCH ALL`.
+    Every,
+}
+
+/// What the page of a round `narrowed` by date owes once it has no `next`
+/// page, in a mailbox holding `exists` messages.
+///
+/// `SENTSINCE` and `SENTBEFORE` miss an undated message and one whose
+/// `Date` runs ahead of its arrival, so the last page of a narrowed round
+/// hands every UID (pimdir SYNC §4).
+fn owed_enumeration(narrowed: bool, next: Option<&str>, exists: u32) -> Owed {
+    match (narrowed, next, exists) {
+        (true, None, 0) => Owed::Empty,
+        (true, None, _) => Owed::Every,
+        _ => Owed::Nothing,
+    }
+}
+
+/// Whether the `ENABLE` answer keeps QRESYNC: named in its `ENABLED`, in
+/// any case ([`names_qresync`]). A refused `ENABLE` costs only the
+/// incremental round, so it forgets the capability rather than failing.
+fn qresync_kept(enabled: Result<Option<Vec<CapabilityEnable<'static>>>, BridgeError>) -> bool {
+    match enabled {
+        Ok(enabled) => names_qresync(&enabled.unwrap_or_default()),
+        Err(err) => {
+            warn!("QRESYNC not enabled, enumerating whole: {err}");
+            false
+        }
+    }
+}
+
+/// A QRESYNC `SELECT`'s data and how many responses it did not read
+/// whole ([`taken`]), a change read in part left out: the next delta
+/// reads it again, the checkpoint kept.
+fn qresync_taken(mut selected: ImapCommandOutput<ExamineData>) -> (ExamineData, usize) {
+    let partial: Vec<NonZeroU32> = selected.partial.iter().map(|line| line.seq).collect();
+    selected
+        .data
+        .changed
+        .retain(|fetch| !partial.contains(&fetch.seq));
+    taken(selected)
+}
+
+/// The delta a QRESYNC `SELECT` of `mailbox` from `(validity, modseq)`
+/// read, `skipped` responses unread; [`None`] under a new UIDVALIDITY,
+/// where every held UID names another message (RFC 3501 2.3.1.1) and a
+/// full round is owed.
+///
+/// A skipped line keeps the checkpoint, for the next delta to ask again.
+fn delta_of(
+    mailbox: &str,
+    data: &ExamineData,
+    skipped: usize,
+    validity: NonZeroU32,
+    modseq: u64,
+) -> Option<Delta> {
+    let validity_now = data.uid_validity.map(NonZeroU32::get).unwrap_or(0);
+    if validity_now != validity.get() {
+        return None;
+    }
+
+    let reached = match skipped {
+        0 => data.highest_mod_seq.unwrap_or(modseq),
+        _ => {
+            debug!("{mailbox}: {skipped} QRESYNC responses unread, checkpoint kept");
+            modseq
+        }
+    };
+
+    Some(Delta {
+        changed: data
+            .changed
+            .iter()
+            .filter_map(|fetch| uid_of(&fetch.items.clone().into_inner()))
+            .collect(),
+        vanished: data
+            .vanished_earlier
+            .iter()
+            .flat_map(|range| range.start().get()..=range.end().get())
+            .map(|uid| uid.to_string())
+            .collect(),
+        checkpoint: encode_cursor(validity_now, reached),
+    })
+}
+
+/// Why a streamed batch failed ([`Refusal`]), and whether the server
+/// names no UID on a batched body's FETCH line, so every batch after it
+/// is read one message after another.
+fn refusal_of(err: &ImapClientError) -> (Refusal, bool) {
+    if let Some(failed) = host_failure(err) {
+        return (Refusal::Failed(failed.clone()), false);
+    }
+    match err {
+        ImapClientError::MessageFetchStreamBatch(
+            ImapMessageFetchStreamBatchError::No(_) | ImapMessageFetchStreamBatchError::Bad(_),
+        ) => (Refusal::Refused(chain(err).into()), false),
+        ImapClientError::MessageFetchStreamBatch(ImapMessageFetchStreamBatchError::UidMissing) => {
+            (Refusal::OutOfStep(chain(err).into()), true)
+        }
+        _ => (Refusal::OutOfStep(chain(err).into()), false),
+    }
+}
+
+/// Whether a COPY or an APPEND is still owed: the message names no
+/// `Message-ID` to look for, or the target's search `found` none under
+/// it. A rerun after a lost answer finds the copy it made, and makes no
+/// second.
+fn copy_owed(message_id: Option<&str>, found: &[u32]) -> bool {
+    message_id.is_none() || found.is_empty()
+}
+
+/// Whether a command's failure leaves the connection out of step, to
+/// open again before the next command: the wire failed under it
+/// ([`host_failure`]), or its answer was left part unread
+/// ([`AnswerFailure::left_unread`]).
+fn leaves_out_of_step<E: Error + AnswerFailure + 'static>(err: &E) -> bool {
+    host_failure(err).is_some() || err.left_unread()
 }
 
 /// Whether a `NO` refuses the change as it stands (pimdir SYNC §4), as
@@ -1969,6 +2039,39 @@ fn header(items: Vec<MessageDataItem<'static>>) -> Option<(u32, Header)> {
     ))
 }
 
+/// What a header `UID FETCH` asks of each message: its markers, size,
+/// `INTERNALDATE` and [`HEADER_FIELDS`], read without setting `\Seen`.
+fn header_items() -> MacroOrMessageDataItemNames<'static> {
+    let fields = HEADER_FIELDS
+        .iter()
+        .map(|field| AString::try_from(*field).expect("a header name is an IMAP atom"))
+        .collect::<Vec<_>>();
+    MacroOrMessageDataItemNames::MessageDataItemNames(vec![
+        MessageDataItemName::Uid,
+        MessageDataItemName::Flags,
+        MessageDataItemName::Rfc822Size,
+        MessageDataItemName::InternalDate,
+        MessageDataItemName::BodyExt {
+            section: Some(Section::HeaderFields(
+                None,
+                Vec1::try_from(fields).expect("header fields are not none"),
+            )),
+            partial: None,
+            peek: true,
+        },
+    ])
+}
+
+/// The `UID SEARCH` criteria of the messages whose `Message-ID` is `id`,
+/// its angle brackets off.
+fn message_id_search(id: &str) -> Result<Vec1<SearchKey<'static>>, BridgeError> {
+    let field = AString::try_from("MESSAGE-ID").expect("a header name is an IMAP atom");
+    let value = AString::try_from(format!("<{id}>").as_str())
+        .map_err(|_| format!("Invalid Message-ID `{id}`"))?
+        .into_static();
+    Ok(Vec1::try_from(vec![SearchKey::Header(field, value)]).expect("one criterion"))
+}
+
 /// Some UIDs as the sequence set a UID command takes.
 fn sequence_set(uids: &[u32]) -> Result<SequenceSet, BridgeError> {
     let set = uids
@@ -2001,8 +2104,8 @@ fn uid_of(items: &[MessageDataItem<'static>]) -> Option<u32> {
 }
 
 /// A day as `SENTSINCE` and `SENTBEFORE` compare it.
-fn imap_date(instant: jiff::Timestamp) -> Result<NaiveDate, BridgeError> {
-    let date = instant.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+fn imap_date(instant: Timestamp) -> Result<NaiveDate, BridgeError> {
+    let date = instant.to_zoned_datetime(TimeZone::UTC).date();
     chrono::NaiveDate::from_ymd_opt(
         i32::from(date.year()),
         date.month() as u32,
@@ -2106,4 +2209,4 @@ fn decode_cursor(cursor: &str) -> Option<(u32, u64)> {
 }
 
 #[cfg(test)]
-pub mod tests;
+mod tests;

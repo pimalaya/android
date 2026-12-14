@@ -41,6 +41,7 @@ use io_msgraph::v1::rest::users::todo::{
         update::msgraph_todo_task_update,
     },
 };
+use log::warn;
 use url::Url;
 
 use crate::{
@@ -219,7 +220,7 @@ impl<H: Host> Msgraph<'_, H> {
         if uid.is_some() && stored.stashed_uid() != uid {
             let coroutine = msgraph_todo_task_delete(IO, &auth, "me", list, &created.id);
             if let Err(err) = self.run(coroutine) {
-                log::warn!("cannot delete task {} that lost its UID: {err}", created.id);
+                warn!("cannot delete task {} that lost its UID: {err}", created.id);
             }
             return Err(format!(
                 "To Do did not keep the UID of the task created in list {list}, so it would \
@@ -395,7 +396,7 @@ pub fn to_graph(ical: &str) -> Result<String, BridgeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{to_app, to_graph};
+    use crate::calendar::todo::{to_app, to_graph};
 
     fn todo(lines: &str) -> String {
         format!(

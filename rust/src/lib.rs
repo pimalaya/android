@@ -78,10 +78,14 @@
 //!
 //! ## Tests
 //!
-//! Tests drive the real backend structs through the real client over
-//! `client::fake::FakeServer`, a host answering HTTP from the test's
-//! model of the provider; IMAP tests script the bytes of a server. The app
-//! side's JVM tests load this library too.
+//! Two levels (GUIDELINES tests-002). Unit tests live in src/, in the tests
+//! module closing a file or its sibling tests.rs, and touch no network:
+//! they test the file's pure decisions, and drive a coroutine by hand, the
+//! server's bytes in and the bytes it writes out, which is how a failure
+//! path is covered. No test stands a host or a server in for the Java
+//! transport. The integration level is the app's e2e suite, which runs
+//! this library over JNI against the test accounts; the JVM unit tests
+//! load it too.
 
 // NOTE: a cdylib whose every module is private; its docs are read with
 // `cargo doc --document-private-items`, where these links resolve.

@@ -32,10 +32,6 @@ use io_pimdir::sql;
 
 include!(concat!(env!("OUT_DIR"), "/shape.rs"));
 
-/// The directory of the app's own statements under pimdir/queries/.
-#[cfg(test)]
-pub const APP: &str = "app";
-
 /// Every statement the app serves, by name: the canonical text, each fork
 /// in place of its canonical statement, then the app's own.
 pub fn statements() -> BTreeMap<&'static str, &'static str> {
@@ -50,90 +46,6 @@ pub fn statements() -> BTreeMap<&'static str, &'static str> {
 /// one format.
 pub fn migrations() -> &'static [&'static str] {
     sql::MIGRATIONS
-}
-
-/// Where a wrapping read of the app's own takes the read it wraps.
-#[cfg(test)]
-pub const INNER: &str = ":inner";
-
-/// Every statement as SQLite prepares it, by name: a wrapping read once per
-/// read its `-- Wraps:` line names, expanded as Java's `PimdirSql.wrap`
-/// expands it, named `WRAPPER(INNER)`.
-#[cfg(test)]
-pub fn prepared() -> Vec<(String, String)> {
-    let statements = statements();
-    let mut prepared = Vec::new();
-    for (name, text) in &statements {
-        if !text.contains(INNER) {
-            prepared.push((name.to_string(), text.to_string()));
-            continue;
-        }
-        let inners = wraps(text).unwrap_or_else(|| panic!("{name} wraps no read it names"));
-        for inner in inners {
-            let read = expanded(&statements, inner);
-            prepared.push((
-                format!("{name}({inner})"),
-                uncommented(text).replacen(INNER, &read, 1),
-            ));
-        }
-    }
-    prepared
-}
-
-/// One read a `-- Wraps:` line names, `READ` or `WRAPPER(READ)` to any
-/// depth, as one statement: its comments and its closing `;` taken out.
-#[cfg(test)]
-fn expanded(statements: &BTreeMap<&str, &str>, read: &str) -> String {
-    let (name, inner) = match read.split_once('(') {
-        Some((name, rest)) => (name, rest.strip_suffix(')')),
-        None => (read, None),
-    };
-    let text = statements
-        .get(name)
-        .unwrap_or_else(|| panic!("{read} names {name}, which is not served"));
-    let text = uncommented(text);
-    let text = text.trim().trim_end_matches(';');
-    match inner {
-        None => text.to_owned(),
-        Some(inner) => text.replacen(INNER, &expanded(statements, inner), 1),
-    }
-}
-
-/// The reads a wrapping read names on its `-- Wraps: A, B(C).` line.
-#[cfg(test)]
-fn wraps(text: &str) -> Option<Vec<&str>> {
-    let line = text
-        .lines()
-        .find_map(|line| line.strip_prefix("-- Wraps: "))?;
-    Some(
-        line.trim_end_matches('.')
-            .split(", ")
-            .map(str::trim)
-            .collect(),
-    )
-}
-
-/// A text with its `--` comments taken out, string literals kept whole.
-#[cfg(test)]
-fn uncommented(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut quoted = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            quoted = !quoted;
-        } else if !quoted && c == '-' && chars.peek() == Some(&'-') {
-            for skipped in chars.by_ref() {
-                if skipped == '\n' {
-                    out.push('\n');
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 #[cfg(test)]

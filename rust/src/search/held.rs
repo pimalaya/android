@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 
+use io_pimdir::{search::extract, sql::search};
 use serde::Serialize;
 
 use crate::{
@@ -19,11 +20,11 @@ use crate::{
 };
 
 /// The version of SEARCH.md this shape follows (SEARCH §2).
-const FORMAT_VERSION: &str = io_pimdir::sql::search::FORMAT_VERSION;
+const FORMAT_VERSION: &str = search::FORMAT_VERSION;
 
 /// The revision of SEARCH §6 io-pimdir extracts under, which the index
 /// records in `index_meta.extraction` (SEARCH §2).
-const EXTRACTION: i64 = io_pimdir::search::extract::EXTRACTION;
+const EXTRACTION: i64 = extract::EXTRACTION;
 
 /// What index.db holds.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

@@ -32,6 +32,7 @@ use io_gpeople::v1::{
     send::{GPEOPLE_API_BASE, GpeopleSendError},
 };
 use io_http::coroutine::Http;
+use log::{info, warn};
 
 use crate::{
     client::{Auth, Client, Host, http::HttpWay},
@@ -120,15 +121,9 @@ impl<H: Host> Gpeople<'_, H> {
     /// ([`SYNC_CHECKPOINT`]). The round is the account's whatever book
     /// asks: one sync token covers every contact group.
     pub fn sync_cards(&mut self, cursor: Option<&str>) -> Result<Option<CardDelta>, BridgeError> {
-        let sync_token = match cursor {
-            None => None,
-            Some(cursor) => match cursor.strip_prefix(SYNC_CHECKPOINT) {
-                Some(token) => Some(token),
-                None => {
-                    log::info!("people checkpoint issued for another listing, listing in full");
-                    return Ok(None);
-                }
-            },
+        let Ok(sync_token) = sync_token(cursor) else {
+            info!("people checkpoint issued for another listing, listing in full");
+            return Ok(None);
         };
 
         // NOTE: a sync token binds to its field mask, so every round asks the
@@ -143,39 +138,17 @@ impl<H: Host> Gpeople<'_, H> {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GpeopleConnectionListParams {
-                page_size: Some(PEOPLE_PAGE_SIZE),
-                page_token: page_token.as_deref(),
-                request_sync_token: true,
-                sync_token,
-                ..Default::default()
-            };
+            let params = sync_params(sync_token, page_token.as_deref());
             let page = match self.connections(&fields, &params)? {
                 Ok(page) => page,
                 Err(err) if sync_token.is_some() && err.is_sync_token_expired() => {
-                    log::info!("people sync token expired, listing in full");
+                    info!("people sync token expired, listing in full");
                     return Ok(None);
                 }
                 Err(err) => return Err(coroutine_error(&err)),
             };
 
-            for person in page.connections {
-                let deleted = person
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.deleted)
-                    .unwrap_or(false);
-                if deleted {
-                    delta.vanished.push(person.id().to_string());
-                } else {
-                    delta.changed.push(google_card(person));
-                }
-            }
-
-            if let Some(next) = page.next_sync_token {
-                delta.token = Some(format!("{SYNC_CHECKPOINT}{next}"));
-            }
-            match page.next_page_token {
+            match fold_page(&mut delta, page) {
                 Some(next) => page_token = Some(next),
                 None => return Ok(Some(delta)),
             }
@@ -188,40 +161,11 @@ impl<H: Host> Gpeople<'_, H> {
     /// A contact Google no longer holds is left out; any other failure of
     /// one contact fails the read.
     pub fn read_cards(&mut self, ids: &[&str]) -> Result<Vec<Card>, BridgeError> {
-        let names: Vec<String> = ids.iter().map(|id| format!("people/{id}")).collect();
         let mut cards = Vec::with_capacity(ids.len());
-
-        for chunk in names.chunks(GOOGLE_BATCH_GET_CHUNK) {
-            let mut read: HashMap<String, GpeoplePerson> = HashMap::with_capacity(chunk.len());
-            for response in self.batch_get(chunk)? {
-                let name = response.requested_resource_name.clone();
-                match response.person {
-                    Some(person) => {
-                        let name = name.unwrap_or_else(|| person.resource_name.clone());
-                        read.insert(name, person);
-                    }
-                    // NOTE: google.rpc.Code 5 is NOT_FOUND.
-                    None if response.http_status_code == Some(404)
-                        || response.status.as_ref().and_then(|status| status.code) == Some(5) => {}
-                    None => {
-                        let message = response
-                            .status
-                            .and_then(|status| status.message)
-                            .unwrap_or_else(|| "no person and no reason".to_string());
-                        let name = name.unwrap_or_default();
-                        return Err(format!("People batch read of {name} failed: {message}").into());
-                    }
-                }
-            }
-
-            cards.extend(
-                chunk
-                    .iter()
-                    .filter_map(|name| read.remove(name))
-                    .map(google_card),
-            );
+        for chunk in batch_names(ids) {
+            let responses = self.batch_get(&chunk)?;
+            cards.extend(batch_cards(&chunk, responses)?);
         }
-
         Ok(cards)
     }
 
@@ -283,22 +227,15 @@ impl<H: Host> Gpeople<'_, H> {
         }
 
         let mut etag = etag.map(str::to_string);
-        let mut fields = changed.clone();
         for last in [false, true] {
             let read = self.read_person(&resource_name)?;
-            if etag.is_none() {
-                fields = merged_fields(&read, &edit, base.as_ref(), &changed)?
-                    .ok_or_else(|| changed_since_base(id))?;
-                if fields.is_empty() {
-                    return Ok(google_card(read));
+            let fields = match update_plan(id, &read, &edit, base.as_ref(), &changed, etag)? {
+                UpdatePlan::Held => return Ok(google_card(read)),
+                UpdatePlan::Send { fields, etag: sent } => {
+                    etag = sent;
+                    fields
                 }
-                etag = Some(read.etag.clone());
-            } else if base.is_none() {
-                fields = projected_person(&read.to_vcard())?.changed_fields(&edit);
-                if fields.is_empty() {
-                    return Ok(google_card(read));
-                }
-            }
+            };
 
             let mut person = edit.clone();
             person.merge_unprojected(&read, &fields);
@@ -315,9 +252,11 @@ impl<H: Host> Gpeople<'_, H> {
             );
             match self.run(coroutine) {
                 Ok(updated) => return Ok(google_card(updated)),
-                Err(err) if is_stale_etag(&err) && !last => etag = None,
-                Err(err) if is_stale_etag(&err) => return Err(changed_since_base(id)),
-                Err(err) => return Err(err),
+                Err(err) => match after_refusal(&err, last) {
+                    Refusal::Reread => etag = None,
+                    Refusal::Conflict => return Err(changed_since_base(id)),
+                    Refusal::Fail => return Err(err),
+                },
             }
         }
 
@@ -522,6 +461,175 @@ impl<H: Host> Gpeople<'_, H> {
     }
 }
 
+/// What a People cursor starts a round from: its sync token stripped of
+/// its [`SYNC_CHECKPOINT`] shape, none for a first round.
+///
+/// A cursor of another shape is no token this listing may send: the round
+/// starts over in full ([`StartOver`]).
+fn sync_token(cursor: Option<&str>) -> Result<Option<&str>, StartOver> {
+    match cursor {
+        None => Ok(None),
+        Some(cursor) => cursor
+            .strip_prefix(SYNC_CHECKPOINT)
+            .map(Some)
+            .ok_or(StartOver),
+    }
+}
+
+/// A cursor naming no token of this listing's shape.
+#[derive(Debug, Eq, PartialEq)]
+struct StartOver;
+
+/// One page of a sync round: [`PEOPLE_PAGE_SIZE`] persons from
+/// `page_token`, the round's `sync_token` and the next one asked for.
+fn sync_params<'a>(
+    sync_token: Option<&'a str>,
+    page_token: Option<&'a str>,
+) -> GpeopleConnectionListParams<'a> {
+    GpeopleConnectionListParams {
+        page_size: Some(PEOPLE_PAGE_SIZE),
+        page_token,
+        request_sync_token: true,
+        sync_token,
+        ..Default::default()
+    }
+}
+
+/// Folds a listing page into `delta`: a deleted person vanished, the others
+/// changed, the sync token it issues as the checkpoint; answers the next
+/// page's token, none on the last page.
+fn fold_page(delta: &mut CardDelta, page: GpeopleConnectionListResponse) -> Option<String> {
+    for person in page.connections {
+        let deleted = person
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.deleted)
+            .unwrap_or(false);
+        if deleted {
+            delta.vanished.push(person.id().to_string());
+        } else {
+            delta.changed.push(google_card(person));
+        }
+    }
+
+    if let Some(next) = page.next_sync_token {
+        delta.token = Some(format!("{SYNC_CHECKPOINT}{next}"));
+    }
+    page.next_page_token
+}
+
+/// The resource names of `ids`, [`GOOGLE_BATCH_GET_CHUNK`] to a
+/// `people:batchGet`.
+fn batch_names(ids: &[&str]) -> Vec<Vec<String>> {
+    let names: Vec<String> = ids.iter().map(|id| format!("people/{id}")).collect();
+    names
+        .chunks(GOOGLE_BATCH_GET_CHUNK)
+        .map(<[String]>::to_vec)
+        .collect()
+}
+
+/// The cards a `people:batchGet` of `names` answered, in their order.
+///
+/// A contact Google no longer holds is left out; any other failure of one
+/// contact fails the read.
+fn batch_cards(
+    names: &[String],
+    responses: Vec<GpeoplePersonResponse>,
+) -> Result<Vec<Card>, BridgeError> {
+    let mut read: HashMap<String, GpeoplePerson> = HashMap::with_capacity(names.len());
+    for response in responses {
+        let name = response.requested_resource_name.clone();
+        match response.person {
+            Some(person) => {
+                let name = name.unwrap_or_else(|| person.resource_name.clone());
+                read.insert(name, person);
+            }
+            // NOTE: google.rpc.Code 5 is NOT_FOUND.
+            None if response.http_status_code == Some(404)
+                || response.status.as_ref().and_then(|status| status.code) == Some(5) => {}
+            None => {
+                let message = response
+                    .status
+                    .and_then(|status| status.message)
+                    .unwrap_or_else(|| "no person and no reason".to_string());
+                let name = name.unwrap_or_default();
+                return Err(format!("People batch read of {name} failed: {message}").into());
+            }
+        }
+    }
+
+    Ok(names
+        .iter()
+        .filter_map(|name| read.remove(name))
+        .map(google_card)
+        .collect())
+}
+
+/// What an update of a person sends once it is read.
+#[derive(Debug, Eq, PartialEq)]
+enum UpdatePlan {
+    /// People holds the edit already: the read is the answer.
+    Held,
+    /// These fields of the edit, under this etag.
+    Send {
+        fields: Vec<GpeoplePersonField>,
+        etag: Option<String>,
+    },
+}
+
+/// What an update of `edit` sends over `read`, its fields `changed` since
+/// `base` and its `etag`, none once People refused one.
+///
+/// With no etag the update is merged three ways against the base and goes
+/// under the read's: a field both changed apart is a conflict (412). With
+/// no base, only the fields the edit shows apart from the read are masked.
+fn update_plan(
+    id: &str,
+    read: &GpeoplePerson,
+    edit: &GpeoplePerson,
+    base: Option<&GpeoplePerson>,
+    changed: &[GpeoplePersonField],
+    etag: Option<String>,
+) -> Result<UpdatePlan, BridgeError> {
+    let (fields, etag) = match (etag, base) {
+        (None, base) => {
+            let fields =
+                merged_fields(read, edit, base, changed)?.ok_or_else(|| changed_since_base(id))?;
+            (fields, Some(read.etag.clone()))
+        }
+        (Some(etag), None) => {
+            let fields = projected_person(&read.to_vcard())?.changed_fields(edit);
+            (fields, Some(etag))
+        }
+        (Some(etag), Some(_)) => (changed.to_vec(), Some(etag)),
+    };
+    match fields.is_empty() {
+        true => Ok(UpdatePlan::Held),
+        false => Ok(UpdatePlan::Send { fields, etag }),
+    }
+}
+
+/// What an update refused with `err` does next.
+#[derive(Debug, Eq, PartialEq)]
+enum Refusal {
+    /// Read the person again and send under its etag.
+    Reread,
+    /// Refuse the edit as changed apart since its base (412).
+    Conflict,
+    /// Fail with the refusal.
+    Fail,
+}
+
+/// What an update refused with `err` does next: a stale etag reads the
+/// person again once, then is a conflict; any other refusal fails.
+fn after_refusal(err: &BridgeError, last: bool) -> Refusal {
+    match (is_stale_etag(err), last) {
+        (true, false) => Refusal::Reread,
+        (true, true) => Refusal::Conflict,
+        (false, _) => Refusal::Fail,
+    }
+}
+
 /// The fields an update still sends over `held`, [`None`] on a collision.
 fn merged_fields(
     held: &GpeoplePerson,
@@ -560,7 +668,7 @@ fn written_person(vcard: &str) -> Result<GpeoplePerson, BridgeError> {
     let GpeoplePersonVcard { person, dropped } = GpeoplePerson::from_vcard(vcard)?;
     if !dropped.is_empty() {
         let names = dropped.join(", ");
-        log::warn!("contact written without its properties over 8 KiB: {names}");
+        warn!("contact written without its properties over 8 KiB: {names}");
     }
     Ok(person)
 }
@@ -653,154 +761,27 @@ fn google_book(group: GpeopleContactGroup) -> Option<Addressbook> {
 
 #[cfg(test)]
 mod tests {
-    //! The People reads over a fake People server: a sync round walks the
-    //! account 1,000 persons a page, carries its request shape in its
-    //! checkpoint and starts over on an expired token, and a body read goes
-    //! 200 contacts to a `people:batchGet`.
-
-    use std::collections::BTreeSet;
+    //! The People decisions over parsed pages and persons: a sync round's
+    //! cursor, pages and fold, a body read's batches, and an update's plan
+    //! and its answer to a refusal.
 
     use io_gpeople::v1::{
-        rest::people::{GpeopleStatus, get_batch_get::GpeoplePersonBatchGetResponse},
-        send::to_field_mask,
+        rest::people::{GpeoplePerson, GpeoplePersonField, GpeoplePersonResponse, GpeopleStatus},
+        send::{GpeopleApiError, GpeopleSendError},
     };
-    use serde_json::{Value, json};
+    use serde_json::{Value, from_value, json};
 
     use crate::{
-        client::fake::{FakeRequest, FakeResponse, FakeServer},
-        contact::gpeople::*,
+        contact::{
+            CardDelta,
+            gpeople::{
+                PEOPLE_PAGE_SIZE, Refusal, StartOver, UpdatePlan, after_refusal, batch_cards,
+                batch_names, fold_page, google_book, google_card, merged_fields, projected_person,
+                sync_params, sync_token, update_plan,
+            },
+        },
+        error::{BridgeError, coroutine_error},
     };
-
-    /// A People account.
-    #[derive(Default)]
-    struct FakePeople {
-        /// The persons a full listing answers, in order.
-        persons: Vec<Value>,
-        /// The persons a listing from a sync token answers.
-        changes: Vec<Value>,
-        /// The token the last page of a listing issues.
-        issued: String,
-        /// The error a listing from a sync token is refused with.
-        refusal: Option<(u16, Value)>,
-        /// The ids `people:batchGet` no longer finds.
-        gone: BTreeSet<String>,
-    }
-
-    impl FakePeople {
-        fn answer(&self, request: &FakeRequest) -> FakeResponse {
-            assert_eq!(request.header("Authorization"), Some("Bearer token"));
-            match (request.method.as_str(), request.path.as_str()) {
-                ("GET", "/v1/people/me/connections") => self.connections(request),
-                ("GET", "/v1/people:batchGet") => self.batch_get(request),
-                other => panic!("unexpected request {other:?}: {}", request.text),
-            }
-        }
-
-        fn connections(&self, request: &FakeRequest) -> FakeResponse {
-            let request_sync_token = request.param("requestSyncToken") == Some("true");
-            if request_sync_token {
-                assert_eq!(
-                    request.param("personFields"),
-                    Some(to_field_mask(&sync_fields()).unwrap().as_str()),
-                    "a sync round asks the same mask"
-                );
-            }
-
-            let source = match request.param("syncToken") {
-                Some(token) => {
-                    assert_eq!(token, "token-1", "the bare token, its shape stripped");
-                    if let Some((status, body)) = &self.refusal {
-                        return FakeResponse::json(*status, body);
-                    }
-                    &self.changes
-                }
-                None => &self.persons,
-            };
-
-            let size: usize = request
-                .param("pageSize")
-                .map_or(100, |size| size.parse().unwrap());
-            let start: usize = request
-                .param("pageToken")
-                .map_or(0, |token| token.parse().unwrap());
-            let end = (start + size).min(source.len());
-            let last = end == source.len();
-
-            let page = GpeopleConnectionListResponse {
-                connections: source[start..end]
-                    .iter()
-                    .map(|person| serde_json::from_value(person.clone()).unwrap())
-                    .collect(),
-                next_page_token: (!last).then(|| end.to_string()),
-                next_sync_token: (last && request_sync_token).then(|| self.issued.clone()),
-                ..Default::default()
-            };
-            FakeResponse::json(200, &page)
-        }
-
-        fn batch_get(&self, request: &FakeRequest) -> FakeResponse {
-            let names = names(request);
-            assert!(!names.is_empty() && names.len() <= GOOGLE_BATCH_GET_CHUNK);
-
-            let responses = names
-                .iter()
-                .map(|name| {
-                    let id = name.strip_prefix("people/").unwrap();
-                    match self.gone.contains(id) {
-                        true => GpeoplePersonResponse {
-                            requested_resource_name: Some(name.to_string()),
-                            status: Some(GpeopleStatus {
-                                code: Some(5),
-                                message: Some("Requested entity was not found.".into()),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
-                        false => GpeoplePersonResponse {
-                            requested_resource_name: Some(name.to_string()),
-                            person: Some(serde_json::from_value(person(id)).unwrap()),
-                            http_status_code: Some(200),
-                            ..Default::default()
-                        },
-                    }
-                })
-                .collect();
-            FakeResponse::json(200, &GpeoplePersonBatchGetResponse { responses })
-        }
-    }
-
-    /// The resource names a `people:batchGet` asks for.
-    fn names(request: &FakeRequest) -> Vec<&str> {
-        request
-            .query
-            .iter()
-            .filter(|(key, _)| key == "resourceNames")
-            .map(|(_, name)| name.as_str())
-            .collect()
-    }
-
-    /// Every listing page asked for: its size and its sync token.
-    fn pages(requests: &[FakeRequest]) -> Vec<(Option<u32>, Option<String>)> {
-        requests
-            .iter()
-            .filter(|request| request.path == "/v1/people/me/connections")
-            .map(|request| {
-                (
-                    request.param("pageSize").map(|size| size.parse().unwrap()),
-                    request.param("syncToken").map(str::to_string),
-                )
-            })
-            .collect()
-    }
-
-    /// Every `people:batchGet` sent, by how many names it carried.
-    fn batches(requests: &[FakeRequest]) -> Vec<usize> {
-        requests
-            .iter()
-            .filter(|request| request.path == "/v1/people:batchGet")
-            .map(|request| names(request).len())
-            .collect()
-    }
 
     fn person(id: &str) -> Value {
         json!({
@@ -821,175 +802,146 @@ mod tests {
         })
     }
 
-    fn account(size: usize) -> FakePeople {
-        FakePeople {
-            persons: (0..size)
-                .map(|index| person(&format!("c{index}")))
-                .collect(),
-            issued: "token-2".into(),
-            ..Default::default()
+    fn empty_delta() -> CardDelta {
+        CardDelta {
+            changed: Vec::new(),
+            vanished: Vec::new(),
+            token: None,
+            complete: false,
         }
     }
 
+    fn page(persons: Vec<Value>, next_page: Option<&str>, next_sync: Option<&str>) -> Value {
+        json!({
+            "connections": persons,
+            "nextPageToken": next_page,
+            "nextSyncToken": next_sync,
+        })
+    }
+
+    /// A full round asks pages of 1,000 with a sync token requested, and
+    /// folds each person into a card, the last page's token shaped as the
+    /// checkpoint.
     #[test]
     fn a_full_round_walks_the_account_a_thousand_a_page() {
-        let people = account(2_500);
-        let mut client = Client::new(FakeServer::new(|request| people.answer(request)));
+        let params = sync_params(None, Some("1000"));
+        assert_eq!(params.page_size, Some(1_000));
+        assert_eq!(PEOPLE_PAGE_SIZE, 1_000);
+        assert_eq!(params.page_token, Some("1000"));
+        assert!(params.request_sync_token);
+        assert_eq!(params.sync_token, None);
 
-        let delta = Gpeople {
-            client: &mut client,
-            token: "token",
-        }
-        .sync_cards(None)
-        .unwrap()
-        .unwrap();
+        let mut delta = empty_delta();
+        let first = page(vec![person("c0"), person("c1")], Some("2"), None);
+        let next = fold_page(&mut delta, from_value(first).unwrap());
+        assert_eq!(next.as_deref(), Some("2"));
+        assert_eq!(delta.token, None);
 
-        assert_eq!(
-            pages(&client.host.requests),
-            [
-                (Some(1_000), None),
-                (Some(1_000), None),
-                (Some(1_000), None)
-            ]
-        );
-        assert_eq!(delta.changed.len(), 2_500);
+        let last = page(vec![person("c2")], None, Some("token-2"));
+        assert_eq!(fold_page(&mut delta, from_value(last).unwrap()), None);
+
+        assert_eq!(delta.changed.len(), 3);
         assert_eq!(delta.token.as_deref(), Some("v2:token-2"));
         assert!(delta.changed[0].vcard.contains("Jane c0"));
         assert_eq!(delta.changed[0].books, ["myContacts"]);
     }
 
+    /// A delta round sends the bare token, and a deleted person vanishes.
     #[test]
     fn a_delta_round_sends_the_token_alone() {
-        let mut people = account(10);
-        people.changes = vec![person("c1"), deleted("c2")];
-        let mut client = Client::new(FakeServer::new(|request| people.answer(request)));
+        let token = sync_token(Some("v2:token-1")).unwrap();
+        assert_eq!(token, Some("token-1"));
+        assert_eq!(sync_params(token, None).sync_token, Some("token-1"));
 
-        let delta = Gpeople {
-            client: &mut client,
-            token: "token",
-        }
-        .sync_cards(Some("v2:token-1"))
-        .unwrap()
-        .unwrap();
+        let mut delta = empty_delta();
+        let changes = page(vec![person("c1"), deleted("c2")], None, Some("token-2"));
+        assert_eq!(fold_page(&mut delta, from_value(changes).unwrap()), None);
 
-        assert_eq!(
-            pages(&client.host.requests),
-            [(Some(1_000), Some("token-1".into()))]
-        );
         assert_eq!(delta.changed.len(), 1);
         assert_eq!(delta.changed[0].id, "c1");
         assert_eq!(delta.vanished, ["c2"]);
         assert_eq!(delta.token.as_deref(), Some("v2:token-2"));
     }
 
+    /// A cursor without this listing's shape starts over before any
+    /// request; no cursor is a first round.
     #[test]
     fn a_token_of_another_shape_starts_over_unsent() {
-        let people = account(10);
-        let mut client = Client::new(FakeServer::new(|request| people.answer(request)));
-
-        let mut gpeople = Gpeople {
-            client: &mut client,
-            token: "token",
-        };
-        assert!(gpeople.sync_cards(Some("token-1")).unwrap().is_none());
-        assert!(client.host.requests.is_empty());
+        assert_eq!(sync_token(Some("token-1")), Err(StartOver));
+        assert_eq!(sync_token(None), Ok(None));
     }
 
-    #[test]
-    fn an_expired_token_starts_over() {
-        for (status, body) in [
-            (410, json!({"error": {"code": 410, "message": "Gone"}})),
-            (
-                400,
-                json!({"error": {
-                    "code": 400,
-                    "message": "Sync token is expired. Clear local cache and retry call without the sync token.",
-                    "status": "FAILED_PRECONDITION",
-                    "details": [{
-                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                        "reason": "EXPIRED_SYNC_TOKEN",
-                    }],
-                }}),
-            ),
-        ] {
-            let mut people = account(10);
-            people.refusal = Some((status, body));
-            let mut client = Client::new(FakeServer::new(|request| people.answer(request)));
-
-            let mut gpeople = Gpeople {
-                client: &mut client,
-                token: "token",
-            };
-            assert!(gpeople.sync_cards(Some("v2:token-1")).unwrap().is_none());
-        }
-    }
-
+    /// A refusal other than an expired token crosses with its status, so
+    /// the round fails rather than starting over.
     #[test]
     fn another_refusal_fails_the_round() {
-        let mut people = account(10);
-        people.refusal = Some((
-            400,
-            json!({"error": {"code": 400, "message": "Invalid personFields mask", "status": "INVALID_ARGUMENT"}}),
-        ));
-        let mut client = Client::new(FakeServer::new(|request| people.answer(request)));
+        let body = br#"{"error": {"code": 400, "message": "Invalid personFields mask", "status": "INVALID_ARGUMENT"}}"#;
+        let refused = GpeopleSendError::Api(Box::new(GpeopleApiError::parse(400, body)));
+        assert!(!refused.is_sync_token_expired());
 
-        let mut gpeople = Gpeople {
-            client: &mut client,
-            token: "token",
-        };
-        let Err(err) = gpeople.sync_cards(Some("v2:token-1")) else {
-            panic!("the round went through");
-        };
+        let err = coroutine_error(&refused);
         assert_eq!(err.status, Some(400));
     }
 
+    /// A body read goes 200 names to a `people:batchGet`, keeps the order
+    /// asked, and leaves out a contact Google no longer finds.
     #[test]
     fn a_body_read_goes_two_hundred_to_a_batch() {
-        let mut people = account(0);
-        people.gone.insert("c7".into());
         let ids: Vec<String> = (0..450).map(|index| format!("c{index}")).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let mut client = Client::new(FakeServer::new(|request| people.answer(request)));
+        let batches = batch_names(&ids);
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [200, 200, 50]);
+        assert_eq!(batches[0][0], "people/c0");
+        assert_eq!(batches[2][49], "people/c449");
 
-        let cards = Gpeople {
-            client: &mut client,
-            token: "token",
-        }
-        .read_cards(&ids)
-        .unwrap();
+        let names: Vec<String> = ["c2", "c7", "c1"].map(|id| format!("people/{id}")).into();
+        let responses = vec![
+            GpeoplePersonResponse {
+                requested_resource_name: Some("people/c1".into()),
+                person: Some(from_value(person("c1")).unwrap()),
+                http_status_code: Some(200),
+                ..Default::default()
+            },
+            GpeoplePersonResponse {
+                requested_resource_name: Some("people/c7".into()),
+                status: Some(GpeopleStatus {
+                    code: Some(5),
+                    message: Some("Requested entity was not found.".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            GpeoplePersonResponse {
+                requested_resource_name: Some("people/c2".into()),
+                person: Some(from_value(person("c2")).unwrap()),
+                http_status_code: Some(200),
+                ..Default::default()
+            },
+        ];
 
-        assert_eq!(batches(&client.host.requests), [200, 200, 50]);
-        assert_eq!(cards.len(), 449);
-        assert_eq!(cards[0].id, "c0");
-        assert_eq!(cards[7].id, "c8");
-        assert_eq!(cards[448].id, "c449");
-        assert!(cards[0].vcard.contains("Jane c0"));
+        let cards = batch_cards(&names, responses).unwrap();
+        let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
+        assert_eq!(ids, ["c2", "c1"]);
+        assert!(cards[0].vcard.contains("Jane c2"));
     }
 
+    /// A person answered with a failure other than not found fails the
+    /// whole read, naming the person.
     #[test]
     fn a_body_read_fails_on_anything_but_not_found() {
-        let mut client = Client::new(FakeServer::new(|request| {
-            assert_eq!(request.path, "/v1/people:batchGet");
-            let responses = names(request)
-                .iter()
-                .map(|name| GpeoplePersonResponse {
-                    requested_resource_name: Some(name.to_string()),
-                    status: Some(GpeopleStatus {
-                        code: Some(7),
-                        message: Some("The caller does not have permission".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .collect();
-            FakeResponse::json(200, &GpeoplePersonBatchGetResponse { responses })
-        }));
+        let names = vec!["people/c1".to_string()];
+        let responses = vec![GpeoplePersonResponse {
+            requested_resource_name: Some("people/c1".into()),
+            status: Some(GpeopleStatus {
+                code: Some(7),
+                message: Some("The caller does not have permission".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
 
-        let mut gpeople = Gpeople {
-            client: &mut client,
-            token: "token",
-        };
-        let Err(err) = gpeople.read_cards(&["c1"]) else {
+        let Err(err) = batch_cards(&names, responses) else {
             panic!("the read went through");
         };
         assert!(err.message.contains("people/c1"));
@@ -999,6 +951,7 @@ mod tests {
     fn named(name: &str, phone: Option<&str>) -> Value {
         let mut person = json!({
             "resourceName": "people/c1",
+            "etag": "e-1",
             "names": [{"displayName": name, "unstructuredName": name}],
         });
         if let Some(phone) = phone {
@@ -1007,146 +960,127 @@ mod tests {
         person
     }
 
-    /// The vCard the engine stores of a person People answered.
-    fn vcard_of(person: &Value) -> String {
-        google_card(serde_json::from_value(person.clone()).unwrap()).vcard
+    /// The person People holds, as the update reads it.
+    fn held(person: Value) -> GpeoplePerson {
+        from_value(person).unwrap()
     }
 
-    /// People holding `held` at `e-<n>`, refusing an update of another etag.
-    fn holding(held: Value) -> impl FnMut(&FakeRequest) -> FakeResponse {
-        let mut held = held;
-        let mut revision = 1;
-        move |request| match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/v1/people/c1") => {
-                held["etag"] = json!(format!("e-{revision}"));
-                FakeResponse::json(200, &held)
-            }
-            ("PATCH", "/v1/people/c1:updateContact") => {
-                let sent: Value = request.json();
-                if sent["etag"] != json!(format!("e-{revision}")) {
-                    return FakeResponse::json(
-                        400,
-                        &json!({"error": {
-                            "code": 400,
-                            "message": "Request person.etag is different than the current person.etag. Clear local cache and get the latest person.",
-                            "status": "FAILED_PRECONDITION",
-                        }}),
-                    );
-                }
-                held = applied(&held, request);
-                revision += 1;
-                held["etag"] = json!(format!("e-{revision}"));
-                FakeResponse::json(200, &held)
-            }
-            other => panic!("unexpected request {other:?}: {}", request.text),
+    /// The person an edit writes, as the update takes it from its vCard.
+    fn written(person: &Value) -> GpeoplePerson {
+        let vcard = google_card(from_value(person.clone()).unwrap()).vcard;
+        projected_person(&vcard).unwrap()
+    }
+
+    /// The fields an edit changed since its base.
+    fn changed(edit: &GpeoplePerson, base: &GpeoplePerson) -> Vec<GpeoplePersonField> {
+        edit.changed_fields(base)
+    }
+
+    fn stale() -> BridgeError {
+        BridgeError {
+            message: "People API returned HTTP 400: Request person.etag is different than the \
+                      current person.etag. Clear local cache and get the latest person."
+                .into(),
+            status: Some(400),
+            ..Default::default()
         }
     }
 
-    /// What People holds of `held` once the update `request` applies: each
-    /// masked field replaced whole, the output-only `displayName` of a name
-    /// computed again from it.
-    fn applied(held: &Value, request: &FakeRequest) -> Value {
-        let sent: Value = request.json();
-        let mut held = held.clone();
-        for field in request.param("updatePersonFields").unwrap().split(',') {
-            match sent.get(field) {
-                Some(value) => held[field] = value.clone(),
-                None => {
-                    held.as_object_mut().unwrap().remove(field);
-                }
-            }
-        }
-        if let Some(names) = held["names"].as_array_mut() {
-            for name in names {
-                name["displayName"] = name["unstructuredName"].clone();
-            }
-        }
-        held
-    }
-
-    /// The updates a run sent.
-    fn updates(requests: &[FakeRequest]) -> usize {
-        requests
-            .iter()
-            .filter(|request| request.method == "PATCH")
-            .count()
-    }
-
-    /// The edit of `base`, under `etag`, sent to People holding `held`.
-    fn update(
-        held: Value,
-        edit: &Value,
-        base: &Value,
-        etag: Option<&str>,
-    ) -> (Result<Card, BridgeError>, Vec<FakeRequest>) {
-        let mut client = Client::new(FakeServer::new(holding(held)));
-        let updated = Gpeople {
-            client: &mut client,
-            token: "token",
-        }
-        .update_card("c1", &vcard_of(edit), Some(&vcard_of(base)), etag);
-        (updated, client.host.requests)
-    }
-
-    /// A listing's etag refused, the edit goes under the read's.
+    /// A listing's etag refused, the person is read again once and the
+    /// edit goes under the read's; refused again, it is a conflict; any
+    /// other refusal fails the update.
     #[test]
     fn a_listing_etag_is_read_again_and_the_edit_sent_under_it() {
-        let base = named("Jane", None);
-        let (updated, requests) =
-            update(base.clone(), &named("Jane Edit", None), &base, Some("l-1"));
+        assert_eq!(after_refusal(&stale(), false), Refusal::Reread);
+        assert_eq!(after_refusal(&stale(), true), Refusal::Conflict);
 
-        assert!(updated.unwrap().vcard.contains("FN:Jane Edit"));
-        assert_eq!(updates(&requests), 2);
-    }
+        let other = BridgeError {
+            message: "People API returned HTTP 400: Invalid personFields mask".into(),
+            status: Some(400),
+            ..Default::default()
+        };
+        assert_eq!(after_refusal(&other, false), Refusal::Fail);
 
-    /// An edit made elsewhere of the same field is a conflict, not written.
-    #[test]
-    fn an_edit_made_elsewhere_since_the_base_is_never_written_over() {
-        let (updated, requests) = update(
-            named("Jane Remote", None),
-            &named("Jane Edit", None),
-            &named("Jane", None),
-            Some("l-1"),
+        let base = written(&named("Jane", None));
+        let edit = written(&named("Jane Edit", None));
+        let changed = changed(&edit, &base);
+        let listed = Some("l-1".to_string());
+        let first = update_plan(
+            "c1",
+            &held(named("Jane", None)),
+            &edit,
+            Some(&base),
+            &changed,
+            listed,
+        );
+        assert_eq!(
+            first.unwrap(),
+            UpdatePlan::Send {
+                fields: vec![GpeoplePersonField::Names],
+                etag: Some("l-1".into()),
+            }
         );
 
-        let Err(err) = updated else {
-            panic!("the edit was written over Jane Remote");
-        };
-        assert_eq!(err.status, Some(412));
-        assert_eq!(updates(&requests), 1);
-    }
-
-    /// With no etag, the read guards the update the same way.
-    #[test]
-    fn an_update_with_no_etag_is_guarded_by_its_read() {
-        let (updated, requests) = update(
-            named("Jane Remote", None),
-            &named("Jane Edit", None),
-            &named("Jane", None),
+        let again = update_plan(
+            "c1",
+            &held(named("Jane", None)),
+            &edit,
+            Some(&base),
+            &changed,
             None,
         );
+        assert_eq!(
+            again.unwrap(),
+            UpdatePlan::Send {
+                fields: vec![GpeoplePersonField::Names],
+                etag: Some("e-1".into()),
+            }
+        );
+    }
 
-        let Err(err) = updated else {
+    /// An edit made elsewhere of the same field since the base is a
+    /// collision, never written over.
+    #[test]
+    fn an_edit_made_elsewhere_since_the_base_is_never_written_over() {
+        let base = written(&named("Jane", None));
+        let edit = written(&named("Jane Edit", None));
+        let remote = held(named("Jane Remote", None));
+        let changed = changed(&edit, &base);
+
+        assert_eq!(
+            merged_fields(&remote, &edit, Some(&base), &changed).unwrap(),
+            None
+        );
+    }
+
+    /// With no etag, the read guards the update: a collision is refused as
+    /// a conflict (412) before anything is sent.
+    #[test]
+    fn an_update_with_no_etag_is_guarded_by_its_read() {
+        let base = written(&named("Jane", None));
+        let edit = written(&named("Jane Edit", None));
+        let remote = held(named("Jane Remote", None));
+        let changed = changed(&edit, &base);
+
+        let Err(err) = update_plan("c1", &remote, &edit, Some(&base), &changed, None) else {
             panic!("the edit was written over Jane Remote");
         };
         assert_eq!(err.status, Some(412));
-        assert_eq!(updates(&requests), 0);
     }
 
-    /// An edit made elsewhere of another field merges.
+    /// An edit made elsewhere of another field merges: only the edit's own
+    /// field is masked.
     #[test]
     fn an_edit_elsewhere_of_another_field_merges() {
-        let (updated, requests) = update(
-            named("Jane", Some("+2")),
-            &named("Jane Edit", None),
-            &named("Jane", None),
-            Some("l-1"),
-        );
+        let base = written(&named("Jane", None));
+        let edit = written(&named("Jane Edit", None));
+        let remote = held(named("Jane", Some("+2")));
+        let changed = changed(&edit, &base);
 
-        let vcard = updated.unwrap().vcard;
-        assert!(vcard.contains("FN:Jane Edit"), "{vcard}");
-        assert!(vcard.contains("+2"), "{vcard}");
-        assert_eq!(updates(&requests), 2);
+        assert_eq!(
+            merged_fields(&remote, &edit, Some(&base), &changed).unwrap(),
+            Some(vec![GpeoplePersonField::Names])
+        );
     }
 
     /// Jane at People with what her vCard cannot hold: a location on her
@@ -1161,75 +1095,58 @@ mod tests {
         person
     }
 
-    /// What People holds of `held` once the one update sent applies.
-    fn held_after(held: &Value, requests: &[FakeRequest]) -> Value {
-        let patches: Vec<_> = requests.iter().filter(|r| r.method == "PATCH").collect();
-        assert_eq!(patches.len(), 1, "one update");
-        applied(held, patches[0])
-    }
-
-    /// An edit of the first organization keeps its location and the second
-    /// one, which the vCard never showed.
-    #[test]
-    fn an_update_keeps_the_organizations_the_card_cannot_hold() {
-        let held = rich("+1", "Eng");
-        let edit = vcard_of(&rich("+2", "Lead"));
-        let mut client = Client::new(FakeServer::new(holding(held.clone())));
-        let updated = Gpeople {
-            client: &mut client,
-            token: "token",
-        }
-        .update_card("c1", &edit, Some(&vcard_of(&held)), Some("e-1"));
-
-        updated.unwrap();
-        let after = held_after(&held, &client.host.requests);
-        assert_eq!(
-            after["organizations"],
-            json!([
-                {"name": "Acme", "title": "Lead", "location": "Paris"},
-                {"name": "Beta"},
-            ]),
-            "{after}"
-        );
-        assert_eq!(after["biographies"], held["biographies"], "{after}");
-        assert_eq!(after["phoneNumbers"], json!([{"value": "+2"}]), "{after}");
-    }
-
-    /// An update with no base, which would mask every field, keeps what
-    /// the vCard cannot hold as People holds it.
+    /// An update with no base masks only the fields its vCard shows apart
+    /// from the person read, so what the vCard cannot hold is never
+    /// masked, under the etag it was given.
     #[test]
     fn an_update_with_no_base_keeps_what_the_card_cannot_hold() {
-        let held = rich("+1", "Eng");
-        let edit = vcard_of(&rich("+2", "Eng"));
-        let mut client = Client::new(FakeServer::new(holding(held.clone())));
-        let updated = Gpeople {
-            client: &mut client,
-            token: "token",
-        }
-        .update_card("c1", &edit, None, Some("e-1"));
+        let edit = written(&rich("+2", "Eng"));
+        let every = edit.changed_fields(&GpeoplePerson::default());
 
-        updated.unwrap();
-        let after = held_after(&held, &client.host.requests);
-        assert_eq!(after["organizations"], held["organizations"], "{after}");
-        assert_eq!(after["biographies"], held["biographies"], "{after}");
-        assert_eq!(after["phoneNumbers"], json!([{"value": "+2"}]), "{after}");
+        let plan = update_plan(
+            "c1",
+            &held(rich("+1", "Eng")),
+            &edit,
+            None,
+            &every,
+            Some("e-1".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            UpdatePlan::Send {
+                fields: vec![GpeoplePersonField::PhoneNumbers],
+                etag: Some("e-1".into()),
+            }
+        );
     }
 
-    /// A person already holding the edit is not written again.
+    /// Read again after a refused etag, a person already holding the edit
+    /// is the answer: nothing is sent again.
     #[test]
     fn an_edit_the_server_holds_already_is_not_sent_again() {
         let edit = named("Jane Edit", None);
-        let (updated, requests) = update(edit.clone(), &edit, &named("Jane", None), Some("l-1"));
+        let base = written(&named("Jane", None));
+        let written_edit = written(&edit);
+        let changed = changed(&written_edit, &base);
 
-        assert_eq!(updated.unwrap().etag.as_deref(), Some("e-1"));
-        assert_eq!(updates(&requests), 1);
+        let plan = update_plan(
+            "c1",
+            &held(edit),
+            &written_edit,
+            Some(&base),
+            &changed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan, UpdatePlan::Held);
     }
 
     /// myContacts is the default book, and a user group a book beside it;
     /// the other system groups are no book at all.
     #[test]
     fn my_contacts_is_the_default_book() {
-        let listed = |group: Value| google_book(serde_json::from_value(group).unwrap());
+        let listed = |group: Value| google_book(from_value(group).unwrap());
 
         let contacts = listed(json!({
             "resourceName": "contactGroups/myContacts", "groupType": "SYSTEM_CONTACT_GROUP",

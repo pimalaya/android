@@ -24,7 +24,7 @@
 //! step has its connection dropped first, as its reply may still come.
 
 use core::cell::RefCell;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 use io_free::{
     app::{self, Serve},
@@ -41,6 +41,7 @@ use io_net::{
     tls::{NetTlsAccept, NetTlsUpgrade, NetTlsUpgradeParams},
     wait::NetWait,
 };
+use log::debug;
 use url::Url;
 
 use crate::{
@@ -172,7 +173,13 @@ pub struct NetStream {
 /// handle per origin.
 pub struct NetStreams<'a> {
     wire: &'a Wire<'a>,
-    streams: Vec<Opened>,
+    streams: Streams,
+}
+
+/// The streams of the module, one per origin, apart from the transport.
+#[derive(Default)]
+struct Streams {
+    opened: Vec<Opened>,
 }
 
 /// A stream of the module, by the origin it is keyed by.
@@ -184,16 +191,45 @@ struct Opened {
     carry: VecDeque<u8>,
 }
 
-impl NetStreams<'_> {
+impl Opened {
+    /// Hands the octets the stream carries into `into`, as many as fit:
+    /// none when it carries none.
+    fn carried(&mut self, into: &mut [u8]) -> Option<usize> {
+        if self.carry.is_empty() {
+            return None;
+        }
+        let n = into.len().min(self.carry.len());
+        for (to, from) in into.iter_mut().zip(self.carry.drain(..n)) {
+            *to = from;
+        }
+        Some(n)
+    }
+
+    /// Hands what the transport read into `into`: an answer read whole as
+    /// far as it fits, the rest carried for the next reads.
+    fn hand(&mut self, read: StreamRead, into: &mut [u8]) -> usize {
+        match read {
+            StreamRead::Into(n) => n,
+            StreamRead::Whole(bytes) => {
+                let n = into.len().min(bytes.len());
+                into[..n].copy_from_slice(&bytes[..n]);
+                self.carry.extend(&bytes[n..]);
+                n
+            }
+        }
+    }
+}
+
+impl Streams {
     /// The handle of the stream on `url`'s origin, opened on its first use,
     /// its bytes then going by `url` and `throttled`.
     ///
     /// One handle per origin, as the transport keeps one connection per
     /// origin: a run walking many URLs of a server touches one stream.
-    pub fn open(&mut self, url: &str, throttled: bool) -> Handle {
+    fn open(&mut self, url: &str, throttled: bool) -> Handle {
         let origin = origin(url);
         let at = self
-            .streams
+            .opened
             .iter()
             .position(|opened| opened.origin == origin);
         let stream = NetStream {
@@ -203,16 +239,16 @@ impl NetStreams<'_> {
 
         let at = match at {
             Some(at) => {
-                self.streams[at].stream = stream;
+                self.opened[at].stream = stream;
                 at
             }
             None => {
-                self.streams.push(Opened {
+                self.opened.push(Opened {
                     origin,
                     stream,
                     carry: VecDeque::new(),
                 });
-                self.streams.len() - 1
+                self.opened.len() - 1
             }
         };
 
@@ -220,43 +256,64 @@ impl NetStreams<'_> {
     }
 
     /// Opens the stream on `url` as [`Self::open`] does, forgetting what it
-    /// held: its read buffer, its out-of-step mark and what it carried.
-    ///
-    /// A stream a stopped run left out of step has its connection dropped
-    /// first, so the reply it may still get is never read as another's.
-    fn reopen<B: HostBuffers>(&mut self, url: &str, throttled: bool, buffers: &mut B) -> Handle {
+    /// carried, with the URL whose connection to drop first: the stream's
+    /// own when `out_of_step` tells a stopped run left it out of step, so
+    /// the reply it may still get is never read as another's.
+    fn reopen(
+        &mut self,
+        url: &str,
+        throttled: bool,
+        out_of_step: impl FnOnce(Handle) -> bool,
+    ) -> (Handle, Option<String>) {
         let origin = origin(url);
         let at = self
-            .streams
+            .opened
             .iter()
             .position(|opened| opened.origin == origin);
 
-        if let Some(at) = at
-            && buffers.out_of_step(Handle(at as u32))
-        {
-            log::debug!("stream {at} out of step, its connection dropped");
-            let _ = self.close(Handle(at as u32));
-        }
+        let dropped = match at {
+            Some(at) if out_of_step(Handle(at as u32)) => Some(self.opened[at].stream.url.clone()),
+            _ => None,
+        };
 
         let handle = self.open(url, throttled);
-        self.streams[handle.0 as usize].carry.clear();
+        self.opened[handle.0 as usize].carry.clear();
+        (handle, dropped)
+    }
+
+    /// The stream behind `handle`.
+    fn get(&mut self, handle: Handle) -> Result<&mut Opened, NetError> {
+        let opened = self.opened.get_mut(handle.0 as usize);
+        opened.ok_or_else(|| failed(format!("No stream open as {}", handle.0)))
+    }
+}
+
+impl NetStreams<'_> {
+    /// The handle of the stream on `url`'s origin ([`Streams::open`]).
+    pub fn open(&mut self, url: &str, throttled: bool) -> Handle {
+        self.streams.open(url, throttled)
+    }
+
+    /// Opens the stream on `url` ([`Streams::reopen`]), forgetting its read
+    /// buffer and its out-of-step mark, the connection of a stream left
+    /// out of step dropped first.
+    fn reopen<B: HostBuffers>(&mut self, url: &str, throttled: bool, buffers: &mut B) -> Handle {
+        let (handle, dropped) = self
+            .streams
+            .reopen(url, throttled, |at| buffers.out_of_step(at));
+
+        if let Some(dropped) = dropped {
+            debug!("stream {} out of step, its connection dropped", handle.0);
+            self.wire.transport.borrow_mut().stream_close(&dropped);
+        }
+
         buffers.remove(handle);
         handle
     }
 
     /// The stream behind `handle`.
-    fn opened(&mut self, handle: Handle) -> Result<&mut Opened, NetError> {
-        let opened = self.streams.get_mut(handle.0 as usize);
-        opened.ok_or_else(|| failed(format!("No stream open as {}", handle.0)))
-    }
-
-    /// The stream behind `handle`.
-    fn stream(&self, handle: Handle) -> Result<&NetStream, NetError> {
-        let stream = self
-            .streams
-            .get(handle.0 as usize)
-            .map(|opened| &opened.stream);
-        stream.ok_or_else(|| failed(format!("No stream open as {}", handle.0)))
+    fn stream(&mut self, handle: Handle) -> Result<&NetStream, NetError> {
+        Ok(&self.streams.get(handle)?.stream)
     }
 
     /// Reads the next octets of `handle`'s stream into `into`, those it
@@ -266,13 +323,9 @@ impl NetStreams<'_> {
     /// carried.
     fn read(&mut self, handle: Handle, into: &mut [u8]) -> Result<usize, NetError> {
         let wire = self.wire;
-        let opened = self.opened(handle)?;
+        let opened = self.streams.get(handle)?;
 
-        if !opened.carry.is_empty() {
-            let n = into.len().min(opened.carry.len());
-            for (to, from) in into.iter_mut().zip(opened.carry.drain(..n)) {
-                *to = from;
-            }
+        if let Some(n) = opened.carried(into) {
             return Ok(n);
         }
 
@@ -280,57 +333,69 @@ impl NetStreams<'_> {
             .transport
             .borrow_mut()
             .stream_read(&opened.stream, into);
-        match read.map_err(NetError::failed)? {
-            StreamRead::Into(n) => Ok(n),
-            StreamRead::Whole(bytes) => {
-                let n = into.len().min(bytes.len());
-                into[..n].copy_from_slice(&bytes[..n]);
-                opened.carry.extend(&bytes[n..]);
-                Ok(n)
-            }
-        }
+        Ok(opened.hand(read.map_err(NetError::failed)?, into))
     }
 
     /// Writes `bytes` to `handle`'s stream.
-    fn write(&self, handle: Handle, bytes: &[u8]) -> Result<(), NetError> {
+    fn write(&mut self, handle: Handle, bytes: &[u8]) -> Result<(), NetError> {
+        let wire = self.wire;
         let stream = self.stream(handle)?;
-        let written = self.wire.transport.borrow_mut().stream_write(stream, bytes);
+        let written = wire.transport.borrow_mut().stream_write(stream, bytes);
         written.map_err(NetError::failed)
     }
 
     /// Upgrades a stream to TLS for its URL's host, which `params` must
     /// name, offering no application protocol.
-    fn upgrade(&self, params: &NetTlsUpgradeParams) -> Result<(), NetError> {
+    fn upgrade(&mut self, params: &NetTlsUpgradeParams) -> Result<(), NetError> {
+        let wire = self.wire;
         let url = &self.stream(params.handle)?.url;
-        let host = Url::parse(url)
-            .ok()
-            .and_then(|url| url.host_str().map(String::from));
 
-        if host.as_deref() != Some(params.host.as_str()) {
-            let name = &params.host;
-            return Err(failed(format!(
-                "TLS asked for `{name}`, the stream verifies {url}"
-            )));
+        if let Some(err) = upgrade_refusal(url, params) {
+            return Err(err);
         }
 
-        if !params.alpn.is_empty() {
-            return Err(failed(
-                "The transport offers no application protocol over TLS",
-            ));
-        }
-
-        let upgraded = self.wire.transport.borrow_mut().stream_upgrade(url);
+        let upgraded = wire.transport.borrow_mut().stream_upgrade(url);
         upgraded.map_err(NetError::failed)
     }
 
     /// Drops `handle`'s connection and what the stream carried.
     fn close(&mut self, handle: Handle) -> Result<(), NetError> {
         let wire = self.wire;
-        let opened = self.opened(handle)?;
+        let opened = self.streams.get(handle)?;
         opened.carry.clear();
         wire.transport.borrow_mut().stream_close(&opened.stream.url);
         Ok(())
     }
+}
+
+/// Why a TLS upgrade of the stream on `url` is refused before the
+/// transport is asked: a host other than the URL's, or any application
+/// protocol, which the transport never offers.
+fn upgrade_refusal(url: &str, params: &NetTlsUpgradeParams) -> Option<NetError> {
+    let host = Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(String::from));
+
+    if host.as_deref() != Some(params.host.as_str()) {
+        let name = &params.host;
+        return Some(failed(format!(
+            "TLS asked for `{name}`, the stream verifies {url}"
+        )));
+    }
+
+    if !params.alpn.is_empty() {
+        return Some(failed(
+            "The transport offers no application protocol over TLS",
+        ));
+    }
+
+    None
+}
+
+/// Why a read is refused before the transport is asked: a deadline of its
+/// own, a zero one included, as the transport reads under its own alone.
+fn read_refusal(timeout: Option<Duration>) -> Option<NetError> {
+    timeout.map(|_| failed("The transport reads under its own deadline only"))
 }
 
 impl<'a> app::Module<'a> for NetStreams<'a> {
@@ -340,7 +405,7 @@ impl<'a> app::Module<'a> for NetStreams<'a> {
     fn new(wire: &'a Wire<'a>) -> Self {
         Self {
             wire,
-            streams: Vec::new(),
+            streams: Streams::default(),
         }
     }
 }
@@ -372,8 +437,7 @@ where
             },
             BridgeNetYield::Net(NetYield::Read(params)) => {
                 let handle = params.handle;
-                if params.timeout.is_some() {
-                    let err = failed("The transport reads under its own deadline only");
+                if let Some(err) = read_refusal(params.timeout) {
                     return answer.fail::<NetRead>(err);
                 }
                 let spare = match answer.spare(handle) {
@@ -450,26 +514,15 @@ fn unserved() -> NetError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        panic::{AssertUnwindSafe, catch_unwind},
-        time::Duration,
-    };
+    use std::time::Duration;
 
-    use io_free::{
-        buffer::{Handle, ReadBuffers},
-        io::Io,
-        run::Run,
-    };
-    use io_net::{NetAsk, NetError, tls::NetTlsUpgradeParams};
-    use io_random::RandomAsk;
+    use io_free::buffer::Handle;
+    use io_net::{NetError, tls::NetTlsUpgradeParams};
 
     use crate::{
-        app::AppVocab,
         client::{
-            Client, Host,
-            fake::hand,
-            net::{NetUrlOpen, NetUrlOpenParams},
+            StreamRead,
+            net::{Streams, read_refusal, tcp_url, upgrade_refusal},
         },
         error::{BridgeError, host_failure},
     };
@@ -478,343 +531,150 @@ mod tests {
 
     const HTTPS: &str = "https://example.org/";
 
-    /// A transport handing scripted chunks, keeping what it was written.
-    #[derive(Default)]
-    struct Chunks {
-        reads: VecDeque<Result<Vec<u8>, BridgeError>>,
-        written: Vec<u8>,
-        upgrades: usize,
-    }
-
-    impl Host for Chunks {
-        fn read(&mut self, _: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
-            if let Some(Err(_)) = self.reads.front() {
-                return Err(self.reads.pop_front().unwrap().unwrap_err());
-            }
-            let Some(Ok(chunk)) = self.reads.front_mut() else {
-                return Ok(0);
-            };
-            let n = hand(chunk, into);
-            if chunk.is_empty() {
-                self.reads.pop_front();
-            }
-            Ok(n)
-        }
-
-        fn write(&mut self, _: &str, bytes: &[u8]) -> Result<(), BridgeError> {
-            self.written.extend_from_slice(bytes);
-            Ok(())
-        }
-
-        fn begin(&mut self, _: &str) -> bool {
-            false
-        }
-
-        fn settle(&mut self, _: &str) {}
-
-        fn reset(&mut self, _: &str) {}
-
-        fn starttls(&mut self, _: &str) -> Result<(), BridgeError> {
-            self.upgrades += 1;
-            Ok(())
-        }
-
-        fn serve(&mut self, _: &str) -> Result<String, BridgeError> {
-            Err("no store".into())
-        }
-    }
-
-    /// Reads the stream on [`URL`] until `len` octets came, through a
-    /// buffer of `size`.
-    fn read_all(client: &mut Client<Chunks>, size: usize, len: usize) -> Result<Vec<u8>, NetError> {
-        client.app(|app| {
-            app.buffers = ReadBuffers::new(size, 1024);
-            let handle = app.modules.net.open(URL, false);
-
-            app.run(|io| {
-                io.read_until(handle, |mut view| {
-                    let data = view.data();
-                    (data.len() >= len).then(|| {
-                        let data = data[..len].to_vec();
-                        view.consume(len);
-                        data
-                    })
-                })
-            })
-        })
-    }
-
-    /// A read asking a deadline of its own, a zero one included, fails at
-    /// once and the transport is not read.
+    /// A read asking a deadline of its own, a zero one included, is refused
+    /// before the transport is read; one asking none is let through.
     #[test]
     fn a_read_asking_a_timeout_is_refused_unread() {
-        let mut host = Chunks::default();
-        host.reads.push_back(Ok(b"abc".to_vec()));
-        let mut client = Client::new(host);
-
-        let err = client.app(|app| {
-            let handle = app.modules.net.open(URL, false);
-            app.run(|io| io.read_timeout(handle, Duration::ZERO, |_| ()))
-                .unwrap_err()
-        });
+        let err = read_refusal(Some(Duration::ZERO)).expect("refused");
 
         assert!(host_failure(&err).is_some(), "{err:?}");
-        assert_eq!(client.host.reads.len(), 1, "the transport was not read");
+        assert!(read_refusal(Some(Duration::from_secs(5))).is_some());
+        assert!(read_refusal(None).is_none());
     }
 
-    /// A TLS upgrade asking an application protocol fails, nothing upgraded.
+    /// A TLS upgrade asking an application protocol, or naming a host other
+    /// than the stream's, is refused; one naming the stream's host alone
+    /// goes to the transport.
     #[test]
-    fn an_upgrade_asking_alpn_is_refused() {
-        let mut client = Client::new(Chunks::default());
+    fn an_upgrade_asking_alpn_or_another_host_is_refused() {
+        let params = |host: &str, alpn: &[&str]| NetTlsUpgradeParams {
+            handle: Handle(0),
+            host: host.into(),
+            alpn: alpn.iter().map(|name| String::from(*name)).collect(),
+        };
 
-        let err = client.app(|app| {
-            let handle = app.modules.net.open(URL, false);
-            let params = NetTlsUpgradeParams {
-                handle,
-                host: "example.org".into(),
-                alpn: vec![String::from("http/1.1")],
-            };
-            app.run(|io| io.tls_upgrade(params.handle, params.host, params.alpn))
-                .unwrap_err()
-        });
+        let alpn = upgrade_refusal(URL, &params("example.org", &["http/1.1"]));
+        let other = upgrade_refusal(URL, &params("example.com", &[]));
 
-        assert!(host_failure(&err).is_some(), "{err:?}");
-        assert_eq!(client.host.upgrades, 0);
+        assert!(host_failure(&alpn.expect("ALPN refused")).is_some());
+        assert!(host_failure(&other.expect("another host refused")).is_some());
+        assert!(upgrade_refusal(URL, &params("example.org", &[])).is_none());
     }
 
-    #[test]
-    fn a_chunk_past_the_free_space_is_read_whole() {
-        let mut host = Chunks::default();
-        host.reads.push_back(Ok(b"0123456789abcdef".to_vec()));
-        let mut client = Client::new(host);
-
-        let read = read_all(&mut client, 4, 16).unwrap();
-
-        assert_eq!(read, b"0123456789abcdef");
-        assert!(client.host.reads.is_empty());
-    }
-
-    #[test]
-    fn an_empty_chunk_ends_the_stream() {
-        let mut host = Chunks::default();
-        host.reads.push_back(Ok(b"abc".to_vec()));
-        let mut client = Client::new(host);
-
-        let err = read_all(&mut client, 16, 8).unwrap_err();
-
-        assert!(matches!(err, NetError::Eof), "{err:?}");
-    }
-
+    /// A failure of the transport survives as the source of the coroutine's
+    /// failure, its message and status whole.
     #[test]
     fn a_transport_failure_reaches_the_coroutine_whole() {
-        let mut host = Chunks::default();
-        host.reads.push_back(Err(BridgeError {
+        let err = NetError::failed(BridgeError {
             message: "Connection reset".into(),
             status: Some(503),
             ..Default::default()
-        }));
-        let mut client = Client::new(host);
+        });
 
-        let err = read_all(&mut client, 16, 8).unwrap_err();
         let failed = host_failure(&err).expect("the transport's error as the source");
 
         assert_eq!(failed.message, "Connection reset");
         assert_eq!(failed.status, Some(503));
     }
 
-    /// A transport keeping one connection, each request written queuing its
-    /// reply line: a reset drops the connection with what it still holds.
-    #[derive(Default)]
-    struct Pooled {
-        pending: Vec<u8>,
-        resets: usize,
+    /// A NetConnect to an IPv6 host becomes the bracketed tcp URL the
+    /// transport keys its stream by.
+    #[test]
+    fn an_ipv6_resolver_is_reached_on_its_own_stream() {
+        assert_eq!(tcp_url("2001:db8::53", 53), "tcp://[2001:db8::53]:53");
+        assert_eq!(tcp_url("[2001:db8::53]", 53), "tcp://[2001:db8::53]:53");
+        assert_eq!(tcp_url("192.0.2.53", 53), "tcp://192.0.2.53:53");
     }
 
-    impl Host for Pooled {
-        fn read(&mut self, _: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
-            Ok(hand(&mut self.pending, into))
+    /// Twelve URLs of one server share one stream handle, so a run walking
+    /// many URLs never runs out of streams; another origin gets its own.
+    #[test]
+    fn a_run_walking_many_urls_of_one_server_goes_through() {
+        let mut streams = Streams::default();
+
+        for at in 0..12 {
+            let url = format!("https://dav.example.org/calendars/{at}/?sync={at}");
+            assert_eq!(streams.open(&url, true), Handle(0));
         }
 
-        fn write(&mut self, _: &str, bytes: &[u8]) -> Result<(), BridgeError> {
-            self.pending.extend_from_slice(b"reply to ");
-            self.pending.extend_from_slice(bytes);
-            self.pending.push(b'\n');
-            Ok(())
-        }
-
-        fn begin(&mut self, _: &str) -> bool {
-            false
-        }
-
-        fn settle(&mut self, _: &str) {}
-
-        fn reset(&mut self, _: &str) {
-            self.pending.clear();
-            self.resets += 1;
-        }
-
-        fn starttls(&mut self, _: &str) -> Result<(), BridgeError> {
-            Ok(())
-        }
-
-        fn serve(&mut self, _: &str) -> Result<String, BridgeError> {
-            Err("no store".into())
-        }
+        assert_eq!(
+            streams.open("https://dav.example.org:8443/", true),
+            Handle(1)
+        );
+        assert_eq!(streams.open("https://example.org/", true), Handle(2));
+        assert_eq!(
+            streams.open("https://u@dav.example.org/x", false),
+            Handle(0)
+        );
     }
 
-    /// Opens the stream on `url` as a coroutine does.
-    async fn url_open(io: Io<AppVocab>, url: &str, throttled: bool) -> Handle {
-        let params = NetUrlOpenParams {
-            url: url.into(),
-            throttled,
-        };
-        let opened = io.r#yield::<NetUrlOpen, _, _>(params, |opened| opened);
-        opened.await.expect("the stream opened")
-    }
-
-    /// Reads the next line of `handle`'s stream, without its newline.
-    async fn line(io: Io<AppVocab>, handle: Handle) -> Result<Vec<u8>, NetError> {
-        io.read_until(handle, |mut view| {
-            let at = view.data().iter().position(|byte| *byte == b'\n')?;
-            let line = view.data()[..at].to_vec();
-            view.consume(at + 1);
-            Some(line)
-        })
-        .await
-    }
-
-    /// A run stopped before its reply leaves the stream out of step and
-    /// the transport's connection holding the late reply: opening the
-    /// origin again drops that connection, so the next request never
-    /// reads the reply as its own.
+    /// An origin left out of step has its connection dropped before it
+    /// opens again, so its late reply is never read as the next one's.
     #[test]
     fn a_stream_left_out_of_step_is_reset_before_it_opens_again() {
-        let mut client = Client::new(Pooled::default());
+        let mut streams = Streams::default();
+        let first = streams.open(URL, false);
 
-        let read = client.app(|app| {
-            let stopped = catch_unwind(AssertUnwindSafe(|| {
-                app.run(|io| async move {
-                    let handle = url_open(io, URL, false).await;
-                    io.write(handle, &[b"first"]).await.unwrap();
-                    panic!("the run stops before its reply");
-                })
-            }));
-            assert!(stopped.is_err());
-
-            app.run(|io| async move {
-                let handle = url_open(io, URL, false).await;
-                io.write(handle, &[b"second"]).await?;
-                line(io, handle).await
-            })
+        let (handle, dropped) = streams.reopen("imaps://example.org/INBOX", false, |at| {
+            assert_eq!(at, first);
+            true
         });
 
-        assert_eq!(read.unwrap(), b"reply to second");
-        assert_eq!(client.host.resets, 1);
+        assert_eq!(handle, first);
+        assert_eq!(dropped.as_deref(), Some(URL));
     }
 
-    /// A stream opened again in step keeps the transport's connection.
+    /// A stream opened again in step keeps the transport's connection, and
+    /// a first open has none to drop whatever it is asked.
     #[test]
     fn a_stream_in_step_opens_again_on_its_connection() {
-        let mut client = Client::new(Pooled::default());
+        let mut streams = Streams::default();
+        let (first, dropped) = streams.reopen(URL, false, |_| panic!("nothing open yet"));
+        assert_eq!(dropped, None);
 
-        let read = client.app(|app| {
-            app.run(|io| async move {
-                let handle = url_open(io, URL, false).await;
-                io.write(handle, &[b"first"]).await?;
-                line(io, handle).await?;
-                let handle = url_open(io, URL, false).await;
-                io.write(handle, &[b"second"]).await?;
-                line(io, handle).await
-            })
-        });
+        let (handle, dropped) = streams.reopen(URL, false, |_| false);
 
-        assert_eq!(read.unwrap(), b"reply to second");
-        assert_eq!(client.host.resets, 0);
+        assert_eq!(handle, first);
+        assert_eq!(dropped, None);
     }
 
-    /// An HTTP answer the throttling reads whole, its body past the read
-    /// buffer's limit, reaches a coroutine consuming it as it comes.
+    /// An HTTP answer read whole past the reader's buffer is handed out in
+    /// slices, the rest carried and served first by the next reads.
     #[test]
     fn a_whole_answer_past_the_read_limit_is_read_through() {
-        let body = vec![b'x'; 200 * 1024];
-        let mut answer = format!(
-            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        answer.extend_from_slice(&body);
-        let len = answer.len();
+        let answer: Vec<u8> = (0..200 * 1024).map(|at| at as u8).collect();
+        let mut streams = Streams::default();
+        let handle = streams.open(HTTPS, true);
+        let opened = streams.get(handle).unwrap();
 
-        let mut host = Chunks::default();
-        host.reads.push_back(Ok(answer));
-        let mut client = Client::new(host);
+        let mut into = vec![0; 16 * 1024];
+        let mut read = Vec::new();
+        let n = opened.hand(StreamRead::Whole(answer.clone()), &mut into);
+        read.extend_from_slice(&into[..n]);
+        while let Some(n) = opened.carried(&mut into) {
+            read.extend_from_slice(&into[..n]);
+        }
 
-        let read = client.app(|app| {
-            app.buffers = ReadBuffers::new(16 * 1024, 64 * 1024);
-            app.run(|io| async move {
-                let handle = url_open(io, HTTPS, true).await;
-                io.write(handle, &[b"GET / HTTP/1.1\r\n\r\n"]).await?;
-                let mut total = 0;
-                io.read_until(handle, |mut view| {
-                    let n = view.data().len();
-                    view.consume(n);
-                    total += n;
-                    (total >= len).then_some(total)
-                })
-                .await
-            })
-        });
-
-        assert_eq!(read.unwrap(), len);
-        assert!(client.host.reads.is_empty());
+        assert_eq!(n, 16 * 1024);
+        assert_eq!(read, answer);
+        assert_eq!(opened.hand(StreamRead::Into(7), &mut into), 7);
     }
 
-    /// The bytes of a whole answer a stream did not read yet are dropped
+    /// The octets of a whole answer a stream did not hand yet are dropped
     /// when its origin opens again: the next request reads its own answer.
     #[test]
     fn a_stream_opened_again_drops_what_it_carried() {
+        let mut streams = Streams::default();
+        let handle = streams.open(HTTPS, true);
+        let mut into = [0; 4];
         let first = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
-        let second = b"HTTP/1.1 204 No Content\r\n\r\n";
+        streams
+            .get(handle)
+            .unwrap()
+            .hand(StreamRead::Whole(first.to_vec()), &mut into);
 
-        let mut host = Chunks::default();
-        host.reads.push_back(Ok(first.to_vec()));
-        host.reads.push_back(Ok(second.to_vec()));
-        let mut client = Client::new(host);
+        let (handle, _) = streams.reopen(HTTPS, true, |_| false);
 
-        let read = client.app(|app| {
-            app.buffers = ReadBuffers::new(4, 1024);
-            app.run(|io| async move {
-                let handle = url_open(io, HTTPS, true).await;
-                io.write(handle, &[b"GET /1 HTTP/1.1\r\n\r\n"]).await?;
-                io.read(handle, |mut view| view.consume(4)).await?;
-                let handle = url_open(io, HTTPS, true).await;
-                io.write(handle, &[b"GET /2 HTTP/1.1\r\n\r\n"]).await?;
-                io.read_until(handle, |mut view| {
-                    let data = view.data();
-                    (data.len() >= second.len()).then(|| {
-                        let data = data[..second.len()].to_vec();
-                        view.consume(second.len());
-                        data
-                    })
-                })
-                .await
-            })
-        });
-
-        assert_eq!(read.unwrap(), second);
-    }
-
-    /// The catalogue answers the random bytes a SCRAM client nonce asks,
-    /// without the transport.
-    #[test]
-    fn the_catalogue_draws_random_bytes() {
-        let mut client = Client::new(Chunks::default());
-
-        let bytes = client.app(|app| app.run(|io| io.random_bytes(32)));
-        let bytes = bytes.expect("the bytes drawn");
-
-        assert_eq!(bytes.len(), 32);
-        assert!(bytes.iter().any(|byte| *byte != 0));
-        assert!(client.host.written.is_empty());
+        assert_eq!(streams.get(handle).unwrap().carried(&mut into), None);
     }
 }

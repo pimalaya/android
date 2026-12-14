@@ -306,36 +306,105 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
+    use std::fmt;
 
-    use io_free::io::Io;
     use io_http::{
-        coroutine::{Http, HttpSendError, HttpSendParams, http_send},
-        rfc9110::request::HttpRequest,
+        coroutine::{HttpRedirectDecideParams, HttpRedirectDecision},
+        rfc9110::status::HttpStatusCode,
     };
+    use url::Url;
 
     use crate::client::{
-        Client,
-        fake::{FakeResponse, FakeServer},
-        http::HttpWay,
+        http::{HttpRedirectRule, HttpRedirectState, settle},
+        trust::CrossOrigin,
     };
 
-    /// A run walks more URLs of one server than a pump tracks streams: one
-    /// stream per origin, as the transport keeps one connection per origin.
+    /// A redirect asked about from `from` to `to`, a GET the coroutine
+    /// proposes to follow with its credential.
+    fn hop(from: &str, to: &str) -> HttpRedirectDecideParams {
+        let from: Url = from.parse().unwrap();
+        let to: Url = to.parse().unwrap();
+        HttpRedirectDecideParams {
+            status: HttpStatusCode(302),
+            method: "GET".into(),
+            same_origin: from.origin() == to.origin(),
+            from,
+            to,
+            proposed: HttpRedirectDecision::FollowWithAuth,
+        }
+    }
+
+    /// A hop on the same server is followed with the credential.
     #[test]
-    fn a_run_walking_many_urls_of_one_server_goes_through() {
-        let mut client = Client::new(FakeServer::new(|_| FakeResponse::json(200, &"ok")));
-        let io = Io::<Http>::new();
+    fn a_redirect_on_the_same_server_keeps_the_credential() {
+        let mut redirects = HttpRedirectState::default();
+        let rule = HttpRedirectRule::Trust(CrossOrigin::Refuse);
 
-        let walk = pin!(async move {
-            for n in 0..12 {
-                let url = format!("https://dav.example.org/{n}").parse().unwrap();
-                let params = HttpSendParams::new(HttpRequest::get(url));
-                http_send(io, params).await?;
-            }
-            Ok::<_, HttpSendError>(())
-        });
+        let decision = redirects.decide(
+            rule,
+            &hop("https://dav.example.org/", "https://dav.example.org/dav/"),
+        );
 
-        client.http(HttpWay::request(), walk).unwrap().unwrap();
+        assert_eq!(decision, HttpRedirectDecision::FollowWithAuth);
+        assert!(redirects.refused.is_none());
+    }
+
+    /// A credentialed DAV request or JMAP session fetch is not followed to
+    /// another server: the run stops, failing with the refusal.
+    #[test]
+    fn a_redirect_to_another_server_is_refused() {
+        for (from, to) in [
+            ("https://dav.example.org/", "https://evil.example/"),
+            (
+                "https://api.example.org/jmap/session",
+                "https://evil.example/jmap/session",
+            ),
+        ] {
+            let mut redirects = HttpRedirectState::default();
+            let rule = HttpRedirectRule::Trust(CrossOrigin::Refuse);
+
+            let decision = redirects.decide(rule, &hop(from, to));
+            let again = redirects.decide(rule, &hop(from, from));
+            let err = settle::<(), fmt::Error>(Ok(()), redirects).unwrap_err();
+
+            assert_eq!(decision, HttpRedirectDecision::Stop);
+            assert_eq!(
+                again,
+                HttpRedirectDecision::Stop,
+                "a refused run stays stopped"
+            );
+            assert!(err.message.contains("another server"), "{}", err.message);
+        }
+    }
+
+    /// A JMAP download answered from a CDN is followed without the token.
+    #[test]
+    fn a_blob_download_follows_a_cdn_without_the_token() {
+        let mut redirects = HttpRedirectState::default();
+        let rule = HttpRedirectRule::Trust(CrossOrigin::Anonymous);
+
+        let decision = redirects.decide(
+            rule,
+            &hop(
+                "https://api.example.org/download/a1/b1",
+                "https://cdn.example.net/b1?sig=x",
+            ),
+        );
+
+        assert_eq!(decision, HttpRedirectDecision::FollowWithoutAuth);
+        assert!(redirects.refused.is_none());
+    }
+
+    /// A run deciding as its coroutine proposes takes the proposal whole.
+    #[test]
+    fn a_proposed_redirect_is_decided_as_proposed() {
+        let mut redirects = HttpRedirectState::default();
+
+        let decision = redirects.decide(
+            HttpRedirectRule::Proposed,
+            &hop("https://example.org/", "https://evil.example/"),
+        );
+
+        assert_eq!(decision, HttpRedirectDecision::FollowWithAuth);
     }
 }

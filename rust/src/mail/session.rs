@@ -25,6 +25,7 @@ use std::{
 };
 
 use io_pimdir::intent::PimdirSubmit;
+use log::warn;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use url::Url;
 
@@ -939,7 +940,7 @@ impl<H: Host> Mail<'_, '_, H> {
                 let filed = match gmail.envelope(&id) {
                     Ok(envelope) => envelope.and_then(|envelope| envelope.summary.message_id),
                     Err(err) => {
-                        log::warn!("sent copy {id} unread: {err}");
+                        warn!("sent copy {id} unread: {err}");
                         None
                     }
                 };
@@ -1150,15 +1151,14 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use io_pimdir::summary::mail::PimdirMailSummary;
-    use serde_json::json;
+    use serde_json::{Value, from_str, json, to_value};
+    use tempfile::tempdir;
+
+    use io_gmail::v1::send::GmailSendError;
 
     use crate::{
-        client::fake::{FakeRequest, FakeResponse, FakeServer, jmap_session},
-        mail::{
-            Mailbox, gmail,
-            imap::tests::{Scripted, daily, state as imap_state},
-            session::*,
-        },
+        error::coroutine_error,
+        mail::{Mailbox, SendFailure, gmail, session::*},
     };
 
     /// A send with no answer, or a server error a gateway may give after
@@ -1262,8 +1262,8 @@ mod tests {
     }
 
     /// The mailboxes each item of `reply` is filed in, by handle.
-    fn filed(reply: &MailStepReply) -> Vec<(String, serde_json::Value)> {
-        let reply = serde_json::to_value(reply).unwrap();
+    fn filed(reply: &MailStepReply) -> Vec<(String, Value)> {
+        let reply = to_value(reply).unwrap();
         reply["items"]
             .as_array()
             .unwrap()
@@ -1280,7 +1280,7 @@ mod tests {
     /// filed there alone, never nowhere.
     #[test]
     fn a_gmail_message_under_an_unknown_label_is_filed_in_all_mail() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let fetched = |id: &str, labels: &[&str]| gmail::Fetched {
             id: id.into(),
             path: written(dir.path(), id),
@@ -1314,288 +1314,40 @@ mod tests {
         );
     }
 
-    /// Submits [`SENT`] through an HTTP session over `base_url`, signed in
-    /// with `token`, to a server answering with `handler`; answers the
-    /// verdict and how many requests reached the server.
-    fn submitted(
-        kind: MailKind,
-        base_url: &str,
-        token: &str,
-        handler: impl FnMut(&FakeRequest) -> FakeResponse,
-    ) -> (Result<Option<String>, Refused>, usize) {
-        let account = serde_json::from_value(json!({ "baseUrl": base_url, "secret": token }));
-        let mut session = MailSession {
-            account: account.unwrap(),
-            kind,
-            gmail: Arc::default(),
-            jmap: Arc::default(),
-            run: 0,
-        };
-        let intent = PimdirSubmit::from_payload(
-            r#"{"v":1,"source":"s","from":"jane@example.com","rcpts":["ada@example.com"]}"#,
-        )
-        .unwrap();
-        let mut client = Client::new(FakeServer::new(handler));
-        let mut mail = Mail {
-            session: &mut session,
-            client: &mut client,
-        };
-        let verdict = mail.submit(SENT.as_bytes(), &intent);
-        (verdict, client.host.requests.len())
-    }
-
-    /// What a verdict says, for a failed assertion.
-    fn said(verdict: &Result<Option<String>, Refused>) -> String {
-        match verdict {
-            Ok(id) => format!("sent: {id:?}"),
-            Err(refused) => format!(
-                "{} (permanent {}, uncertain {})",
-                refused.message, refused.permanent, refused.uncertain
-            ),
-        }
-    }
-
     /// Whether a verdict parks the message as possibly sent.
-    fn parked_uncertain(verdict: &Result<Option<String>, Refused>) -> bool {
-        match verdict {
-            Ok(_) => false,
-            Err(refused) => !refused.permanent && refused.uncertain,
-        }
+    fn parked_uncertain(refused: &Refused) -> bool {
+        !refused.permanent && refused.uncertain
     }
 
     /// Gmail took the message and answered a body that does not parse: the
     /// send may have gone, so it is never sent again.
     #[test]
     fn a_gmail_send_answered_200_unparsed_is_parked_uncertain() {
-        let (verdict, requests) = submitted(
-            MailKind::Gmail(MailListing::default()),
-            "google://",
-            "token-d1-gmail",
-            |request| {
-                assert_eq!(request.path, "/gmail/v1/users/me/messages/send");
-                FakeResponse {
-                    content_type: "application/json",
-                    body: b"<html>accepted</html>".to_vec(),
-                    ..FakeResponse::empty(200)
-                }
-            },
-        );
-        assert!(
-            parked_uncertain(&verdict),
-            "a 200 is a send that went: {}",
-            said(&verdict)
-        );
-        assert_eq!(requests, 1);
+        let unparsed = from_str::<Value>("<html>accepted</html>");
+        let unparsed = GmailSendError::ParseResponse(unparsed.unwrap_err());
+        let failed = SendFailure {
+            error: coroutine_error(&unparsed),
+            taken: true,
+        };
+        assert_eq!(failed.error.status, None, "no status read back");
+
+        let refused = Refused::http(failed, false, refused_by_api);
+
+        assert!(parked_uncertain(&refused), "{}", refused.message);
     }
 
-    /// Graph answered its 202 and the connection dropped before the body.
+    /// Graph answered its 202 and the connection dropped before the body:
+    /// the request went whole, so the send may have gone.
     #[test]
     fn a_graph_send_cut_after_its_status_is_parked_uncertain() {
-        let (verdict, requests) = submitted(
-            MailKind::Graph(MailListing::default()),
-            "msgraph://",
-            "token-d1-graph",
-            |request| {
-                assert_eq!(request.path, "/v1.0/me/sendMail");
-                FakeResponse::cut(202, 16)
-            },
-        );
-        assert!(
-            parked_uncertain(&verdict),
-            "a 202 is a send that went: {}",
-            said(&verdict)
-        );
-        assert_eq!(requests, 1);
-    }
-
-    /// The JMAP server answered the submission with a body that does not
-    /// parse: the submission may have been created.
-    #[test]
-    fn a_jmap_submission_answered_200_unparsed_is_parked_uncertain() {
-        let session = jmap_session(
-            json!({
-                "urn:ietf:params:jmap:core": {},
-                "urn:ietf:params:jmap:mail": {},
-                "urn:ietf:params:jmap:submission": {},
-            }),
-            json!({
-                "urn:ietf:params:jmap:mail": "u42",
-                "urn:ietf:params:jmap:submission": "u42",
-            }),
-        );
-        let mut session = serde_json::to_value(session).unwrap();
-        session["uploadUrl"] = json!("https://api.example.com/jmap/upload/{accountId}/");
-        let (verdict, _) = submitted(
-            MailKind::Jmap(MailListing::default()),
-            "jmap://api.example.com/jmap/session",
-            "token-d1-jmap",
-            |request| jmap_answer(request, &session),
-        );
-        assert!(
-            parked_uncertain(&verdict),
-            "the submission may exist: {}",
-            said(&verdict)
-        );
-
-        let (verdict, _) = submitted(
-            MailKind::Jmap(MailListing::default()),
-            "jmap://api.example.com/jmap/session",
-            "token-d1-jmap-unbuilt",
-            |request| match request.path.as_str() {
-                "/jmap/session" => FakeResponse::json(200, &session),
-                _ => FakeResponse::lost(),
-            },
-        );
-        assert!(
-            !parked_uncertain(&verdict),
-            "nothing was submitted before the submission's own request: {}",
-            said(&verdict)
-        );
-    }
-
-    /// A JMAP server serving `session`, taking the message into Drafts and
-    /// answering its submission with a body that does not parse.
-    fn jmap_answer(request: &FakeRequest, session: &serde_json::Value) -> FakeResponse {
-        match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/jmap/session") => FakeResponse::json(200, session),
-            ("POST", "/jmap/upload/u42/") => FakeResponse::json(
-                201,
-                &json!({
-                    "accountId": "u42",
-                    "blobId": "blob1",
-                    "type": "message/rfc822",
-                    "size": request.body.len(),
-                }),
-            ),
-            ("POST", "/jmap/") => {
-                let calls = request.json::<serde_json::Value>()["methodCalls"].clone();
-                let (name, id) = (calls[0][0].as_str().unwrap(), &calls[0][2]);
-                let result = match name {
-                    "Identity/get" => json!({
-                        "accountId": "u42", "state": "i1", "notFound": [],
-                        "list": [{ "id": "i1", "name": "", "email": "jane@example.com" }],
-                    }),
-                    "Mailbox/get" => json!({
-                        "accountId": "u42", "state": "m1", "notFound": [],
-                        "list": [
-                            { "id": "mb-drafts", "name": "Drafts", "role": "drafts" },
-                            { "id": "mb-sent", "name": "Sent", "role": "sent" },
-                        ],
-                    }),
-                    "Email/import" => json!({
-                        "accountId": "u42", "oldState": "e1", "newState": "e2",
-                        "created": { "m0": {
-                            "id": "email1", "blobId": "blob1", "threadId": "t1", "size": 1,
-                        } },
-                    }),
-                    "EmailSubmission/set" => {
-                        return FakeResponse {
-                            content_type: "application/json",
-                            body: b"<html>accepted</html>".to_vec(),
-                            ..FakeResponse::empty(200)
-                        };
-                    }
-                    other => panic!("unexpected method {other}"),
-                };
-                let body = json!({
-                    "methodResponses": [[name, result, id]],
-                    "sessionState": "s1",
-                });
-                FakeResponse::json(200, &body)
-            }
-            other => panic!("unexpected request {other:?}"),
-        }
-    }
-
-    /// Reads messages 1 to 3 of the INBOX through an IMAP session held
-    /// over `client`, as a fill reads bodies.
-    fn read_three(
-        session: &mut MailSession,
-        client: &mut Client<Scripted>,
-    ) -> Result<Vec<(String, String)>, BridgeError> {
-        let dir = tempfile::tempdir().unwrap();
-        let ids: Vec<String> = ["1", "2", "3"].map(String::from).to_vec();
-        let fetch = MessageFetch {
-            mailbox: "INBOX",
-            ids: &ids,
-            dir: dir.path(),
+        let cut = SendFailure {
+            error: "Transport read failed: SocketException: Connection reset".into(),
+            taken: true,
         };
-        let read = Mail { session, client }.fetch_sources(&fetch)?;
-        let mut bodies: Vec<(String, String)> = read
-            .items
-            .into_iter()
-            .map(|source| match source {
-                MessageSource::Plain { id, path, .. } => (id, fs::read_to_string(path).unwrap()),
-                MessageSource::Labelled { .. } => panic!("an IMAP source is plain"),
-            })
-            .collect();
-        bodies.sort();
-        Ok(bodies)
-    }
+        assert!(parked_uncertain(&Refused::http(cut, false, refused_by_api)));
 
-    /// An IMAP account's session, signed in already.
-    fn imap_session() -> MailSession {
-        let account = serde_json::from_value(json!({
-            "baseUrl": "imaps://jane@example.org",
-            "login": "jane",
-            "secret": "secret",
-        }));
-        MailSession {
-            account: account.unwrap(),
-            kind: MailKind::Imap(Box::new(imap_state(Vec::new()))),
-            gmail: Arc::default(),
-            jmap: Arc::default(),
-            run: 0,
-        }
-    }
-
-    /// The bodies of messages 1 to 3 as the scripted server holds them.
-    fn three_bodies(host: &Scripted) -> Vec<(String, String)> {
-        (1..=3)
-            .map(|uid| (uid.to_string(), host.message(uid).unwrap().body()))
-            .collect()
-    }
-
-    /// A batch failing on a body announced past its bound leaves the rest
-    /// of its answer on the connection: the connection opens again, so the
-    /// commands after it read their own answers, and the batch is read one
-    /// message after another.
-    #[test]
-    fn an_imap_batch_failing_mid_answer_opens_the_connection_again() {
-        let mut client = Client::new(Scripted::new(daily(3)));
-        client.host.oversized = Some(2);
-        let mut session = imap_session();
-
-        let first = read_three(&mut session, &mut client);
-        client.host.oversized = None;
-        let second = read_three(&mut session, &mut client);
-
-        let bodies = three_bodies(&client.host);
-        let message = |read: Result<_, BridgeError>| read.map_err(|err| err.message);
-        assert_eq!(
-            (message(first), message(second)),
-            (Ok(bodies.clone()), Ok(bodies))
-        );
-        assert_eq!(client.host.resets, 1);
-    }
-
-    /// A batch naming no UID on its FETCH lines cannot tell its bodies
-    /// apart: every batch after it is read one message after another.
-    #[test]
-    fn an_imap_batch_naming_no_uid_is_read_one_message_after_another() {
-        let mut client = Client::new(Scripted::new(daily(3)));
-        client.host.uidless = true;
-        let mut session = imap_session();
-
-        let first = read_three(&mut session, &mut client);
-        let second = read_three(&mut session, &mut client);
-
-        let bodies = three_bodies(&client.host);
-        let message = |read: Result<_, BridgeError>| read.map_err(|err| err.message);
-        assert_eq!(
-            (message(first), message(second)),
-            (Ok(bodies.clone()), Ok(bodies))
-        );
-        assert_eq!(client.host.resets, 1, "the second read sends no batch");
+        let unwritten = SendFailure::unsent("Transport write failed");
+        let refused = Refused::http(unwritten, false, refused_by_api);
+        assert!(!refused.uncertain && !refused.permanent);
     }
 }

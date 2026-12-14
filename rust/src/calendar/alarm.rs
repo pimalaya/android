@@ -17,7 +17,9 @@ use ical::{
         integer::IcalInteger, text::IcalText,
     },
 };
+use rand::random;
 use serde::{Deserialize, Serialize};
+use serde_json::from_str;
 
 use crate::{
     calendar::{
@@ -87,7 +89,7 @@ pub fn alarms(ical: &str) -> Result<Vec<Alarm>, BridgeError> {
 /// Patches an edit of the alarms onto the object; unchanged when the edit
 /// changes nothing.
 pub fn apply(ical: &str, edit: &str) -> Result<String, BridgeError> {
-    let edit: AlarmEdit = serde_json::from_str(edit).map_err(|err| err.to_string())?;
+    let edit: AlarmEdit = from_str(edit).map_err(|err| err.to_string())?;
     let mut cst = cst_of(ical)?.into_static();
     let Some(master) = master(&cst) else {
         return Err("The object holds no entry to set alarms on".into());
@@ -298,7 +300,7 @@ fn patch(alarm: &mut IcalCst<'static>, wanted: &Alarm) -> bool {
 /// A random UUID (RFC 9562 §5.4, version 4), what RFC 9074 §4 names a new
 /// alarm by.
 fn uuid() -> String {
-    let random: u128 = rand::random();
+    let random: u128 = random();
     let bits = (random & !(0xF << 76) & !(0x3 << 62)) | (0x4 << 76) | (0x2 << 62);
     let hex = format!("{bits:032x}");
     format!(
@@ -414,7 +416,9 @@ fn set_or_remove(alarm: &mut IcalCst<'static>, name: &str, kind: IcalPropKind, v
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::calendar::alarm::*;
+
+    use serde_json::json;
 
     const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n\
         BEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20260101T000000Z\r\n\
@@ -427,7 +431,7 @@ mod tests {
         END:VEVENT\r\nEND:VCALENDAR\r\n";
 
     fn edit(alarms: Vec<Alarm>) -> String {
-        serde_json::json!({
+        json!({
             "alarms": alarms,
             "stamp": "20260301T120000Z",
         })

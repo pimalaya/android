@@ -31,6 +31,7 @@ use ical::{
     version::IcalVersion,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::from_str;
 
 use crate::{
     calendar::{
@@ -229,8 +230,7 @@ pub fn merge(base: &str, local: &str, remote: &str) -> Result<EventMerge, Bridge
 /// Its merge, each conflict `picks` (a JSON object of side by conflict
 /// id) names taking that side, every other its pre-filled side.
 pub fn resolve(base: &str, local: &str, remote: &str, picks: &str) -> Result<String, BridgeError> {
-    let picks: BTreeMap<usize, EventSide> =
-        serde_json::from_str(picks).map_err(|err| err.to_string())?;
+    let picks: BTreeMap<usize, EventSide> = from_str(picks).map_err(|err| err.to_string())?;
     let mut settled = settle(base, local, remote)?;
 
     let mut sides: Vec<EventSide> = settled
@@ -1156,8 +1156,20 @@ mod tests {
         expand::expand,
         read::read,
         series::remove,
-        tests::{ROMANCE, object},
     };
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
+
+    /// A zone defined by the object alone, under a name no database
+    /// knows: the rules of Paris since 1996.
+    const ROMANCE: &str = "BEGIN:VTIMEZONE\r\nTZID:/example.org/Romance\r\n\
+         BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nTZOFFSETFROM:+0100\r\n\
+         TZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n\
+         BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nTZOFFSETFROM:+0200\r\n\
+         TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
+         END:VTIMEZONE\r\n";
 
     /// An entry that does not recur, as both sides last agreed on it.
     fn single() -> String {

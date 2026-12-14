@@ -131,16 +131,11 @@ impl<H: Host> Jmap<'_, H> {
         api_url: &Url,
         coroutine: impl Future<Output = Result<JmapChangesOutput, JmapContactCardChangesError>>,
     ) -> Result<Option<JmapChangesOutput>, BridgeError> {
-        match self.try_run(api_url, coroutine)? {
-            Ok(out) => Ok(Some(out)),
-            Err(JmapContactCardChangesError::Changes(JmapChangesError::Method(
-                JmapMethodError::CannotCalculateChanges { .. },
-            ))) => Ok(None),
-            Err(err) => {
-                sessions().forget(api_url);
-                Err(coroutine_error(&err))
-            }
+        let changes = changes_outcome(self.try_run(api_url, coroutine)?);
+        if changes.is_err() {
+            sessions().forget(api_url);
         }
+        changes
     }
 
     /// Runs a JMAP coroutine, keeping its own result inside.
@@ -348,13 +343,149 @@ pub fn jmap_collection_path(session: &JmapSession, capability: &str, id: &str) -
     }
 }
 
+/// What a `ContactCard/changes` answered: its page of changes; [`None`]
+/// when the server can no longer compute changes from the state asked
+/// (`cannotCalculateChanges`), so the caller lists in full; any other
+/// failure as it crosses.
+pub fn changes_outcome(
+    out: Result<JmapChangesOutput, JmapContactCardChangesError>,
+) -> Result<Option<JmapChangesOutput>, BridgeError> {
+    match out {
+        Ok(out) => Ok(Some(out)),
+        Err(JmapContactCardChangesError::Changes(JmapChangesError::Method(
+            JmapMethodError::CannotCalculateChanges { .. },
+        ))) => Ok(None),
+        Err(err) => Err(coroutine_error(&err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use serde_json::json;
+    use serde_json::{Value, from_value, json};
 
-    use crate::client::{fake::jmap_session, jmap::*};
+    use crate::client::jmap::*;
+
+    /// A state the server can no longer compute changes from answers no
+    /// changes, so the round starts over in full; any other method error
+    /// fails with its status.
+    #[test]
+    fn a_state_the_server_cannot_compute_from_is_no_changes() {
+        let method = |error: JmapMethodError| {
+            JmapContactCardChangesError::Changes(JmapChangesError::Method(error))
+        };
+
+        let expired = method(JmapMethodError::CannotCalculateChanges { description: None });
+        assert!(changes_outcome(Err(expired)).unwrap().is_none());
+
+        let out = JmapChangesOutput {
+            new_state: "s2".into(),
+            has_more_changes: false,
+            created: vec!["k1".into()],
+            updated: Vec::new(),
+            destroyed: Vec::new(),
+        };
+        let read = changes_outcome(Ok(out)).unwrap().unwrap();
+        assert_eq!(read.created, ["k1"]);
+
+        let refused = method(JmapMethodError::Forbidden { description: None });
+        assert!(changes_outcome(Err(refused)).is_err());
+    }
+
+    /// A session whose `capabilities` and `primaryAccounts` are as given.
+    fn jmap_session(capabilities: Value, primary: Value) -> JmapSession {
+        from_value(json!({
+            "username": "jane@example.com",
+            "accounts": {},
+            "primaryAccounts": primary,
+            "capabilities": capabilities,
+            "apiUrl": "https://api.example.com/jmap/",
+            "downloadUrl": "",
+            "uploadUrl": "",
+            "eventSourceUrl": "",
+            "state": "s1",
+        }))
+        .unwrap()
+    }
+
+    /// Pages of `size` objects out of `held`, the total stated or not, the
+    /// position served as asked or stuck at `stuck`: what the listing
+    /// answers and the positions asked, in order.
+    fn pages(
+        held: u64,
+        size: u64,
+        stated: bool,
+        stuck: Option<u64>,
+    ) -> ((Vec<u64>, bool), Vec<u64>) {
+        let mut asked = Vec::new();
+        let read = paged(|position| {
+            asked.push(position);
+            let at = stuck.unwrap_or(position);
+            let objects = (at..held.min(at + size)).collect();
+            Ok((objects, stated.then_some(held), at))
+        });
+        (read.unwrap(), asked)
+    }
+
+    /// A listing larger than a page is read a page at a time, by position,
+    /// up to the stated total, and is whole.
+    #[test]
+    fn a_listing_larger_than_a_page_is_read_page_by_page() {
+        let (read, asked) = pages(5, 2, true, None);
+
+        assert_eq!(read, ((0..5).collect(), true));
+        assert_eq!(asked, [0, 2, 4]);
+    }
+
+    /// An empty page short of the stated total ends the listing
+    /// incomplete, so nothing left out reads as removed.
+    #[test]
+    fn a_listing_cut_short_of_its_total_is_never_complete() {
+        let mut asked = Vec::new();
+        let read = paged(|position| {
+            asked.push(position);
+            let objects = match position {
+                0 => vec![1, 2],
+                _ => Vec::new(),
+            };
+            Ok((objects, Some(5), position))
+        });
+
+        assert_eq!(read.unwrap(), (vec![1, 2], false));
+        assert_eq!(asked, [0, 2]);
+    }
+
+    /// With no total stated, pages are read until an empty one, which
+    /// ends the listing whole.
+    #[test]
+    fn a_server_stating_no_total_is_read_until_an_empty_page() {
+        let (read, asked) = pages(5, 2, false, None);
+
+        assert_eq!(read, ((0..5).collect(), true));
+        assert_eq!(asked, [0, 2, 4, 5]);
+    }
+
+    /// A page that does not advance the position ends the listing
+    /// incomplete rather than asking it again forever.
+    #[test]
+    fn a_server_ignoring_the_position_ends_the_listing_incomplete() {
+        let (read, asked) = pages(5, 2, true, Some(0));
+
+        assert_eq!(read, (vec![0, 1, 0, 1], false));
+        assert_eq!(asked, [0, 2]);
+    }
+
+    /// A page failing fails the listing with its error.
+    #[test]
+    fn a_page_failing_fails_the_listing() {
+        let read = paged::<u64>(|position| match position {
+            0 => Ok((vec![1, 2], Some(5), 0)),
+            _ => Err(BridgeError::from("Gone")),
+        });
+
+        assert_eq!(read.unwrap_err().message, "Gone");
+    }
 
     /// The revisions stored before the hash was pinned stay the same.
     #[test]

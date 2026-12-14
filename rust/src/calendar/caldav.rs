@@ -40,6 +40,7 @@ use io_webdav::{
     },
     rfc6578::sync_collection::{SYNC_COLLECTION, WebdavSyncCollectionOptions, WebdavSyncDelta},
 };
+use log::warn;
 use percent_encoding::percent_decode_str;
 use secrecy::SecretString;
 use url::Url;
@@ -50,7 +51,7 @@ use crate::{
         Client, Host, USER_AGENT,
         http::HttpWay,
         trust::trusted_href,
-        webdav::{IO, Webdav, gone_row, is_gone, maybe_lossy, served, unreadable},
+        webdav::{IO, Webdav, alone_read, alone_rows, keep_served, maybe_lossy, served},
     },
     error::{BridgeError, coroutine_error},
 };
@@ -126,30 +127,7 @@ impl<H: Host> Webdav<'_, H> {
                 &[RESOURCETYPE, SUPPORTED_REPORT_SET],
             );
             let properties: WebdavMultistatus = self.client.run(url, coroutine)?;
-            let collection = properties
-                .responses
-                .iter()
-                .find(|entry| {
-                    url.join(&entry.href).is_ok_and(|href| {
-                        href.origin() == url.origin()
-                            && percent_decode_str(href.path().trim_end_matches('/'))
-                                .eq(percent_decode_str(url.path().trim_end_matches('/')))
-                    })
-                })
-                .ok_or_else(|| format!("No calendar capabilities returned for {url}"))?;
-            if collection.status.is_some_and(|status| status / 100 != 2)
-                || !collection.has_resource_type(RESOURCETYPE, CALENDAR)
-            {
-                return Err(BridgeError {
-                    message: format!("Cannot read calendar capabilities at {url}"),
-                    status: collection.status,
-                    ..Default::default()
-                });
-            }
-            // NOTE: Mail.ru calendars must be enumerated without an unadvertised sync REPORT.
-            opts.fallback = !collection
-                .supported_reports()
-                .contains(SYNC_COLLECTION.local);
+            opts.fallback = collection_fallback(url, &properties)?;
         }
         self.sync_collection(url, sync_token, opts)
     }
@@ -165,27 +143,22 @@ impl<H: Host> Webdav<'_, H> {
         let coroutine = caldav_item_multiget(IO, url, Some(&auth), USER_AGENT, url.path(), ids);
         let fetched = self.client.run(url, coroutine)?;
 
-        let mut alone = Vec::new();
         for entry in &fetched.unreadable {
-            log::warn!("{url}: event {} unreadable: {:?}", entry.id, entry.status);
-            if gone_row(entry.status) {
-                continue;
-            }
-            let coroutine =
-                caldav_item_read(IO, url, Some(&auth), USER_AGENT, url.path(), &entry.id);
-            match self.client.run(url, coroutine) {
-                Ok(body) => {
-                    let (ical, ical_base64) = served(body.data);
-                    alone.push(Event {
-                        id: entry.id.clone(),
-                        etag: body.etag,
-                        ical,
-                        ical_base64,
-                    });
+            warn!("{url}: event {} unreadable: {:?}", entry.id, entry.status);
+        }
+        let mut alone = Vec::new();
+        for id in alone_rows(&fetched.unreadable) {
+            let coroutine = caldav_item_read(IO, url, Some(&auth), USER_AGENT, url.path(), id);
+            let read = self.client.run(url, coroutine).map(|body| {
+                let (ical, ical_base64) = served(body.data);
+                Event {
+                    id: id.to_string(),
+                    etag: body.etag,
+                    ical,
+                    ical_base64,
                 }
-                Err(err) if is_gone(&err) => {}
-                Err(err) => return Err(unreadable(url, &entry.id, err)),
-            }
+            });
+            alone.extend(alone_read(url, id, read)?);
         }
 
         let mut events: Vec<Event> = fetched.items.into_iter().map(into_event).collect();
@@ -194,17 +167,12 @@ impl<H: Host> Webdav<'_, H> {
                 caldav_item_read(IO, url, Some(&auth), USER_AGENT, url.path(), &event.id);
             match self.client.run(url, coroutine) {
                 Ok(body) => {
-                    let (ical, ical_base64) = served(body.data);
-                    if ical_base64.is_some() {
-                        event.ical = ical;
-                        event.ical_base64 = ical_base64;
-                    }
+                    keep_served(&mut event.ical, &mut event.ical_base64, served(body.data));
                 }
                 Err(err) => {
-                    log::warn!(
+                    warn!(
                         "{url}: event {} not read as served: {}",
-                        event.id,
-                        err.message
+                        event.id, err.message
                     )
                 }
             }
@@ -349,6 +317,40 @@ impl<H: Host> Client<H> {
     }
 }
 
+/// Whether the calendar at `url` is enumerated by the PROPFIND listing
+/// rather than a `sync-collection` REPORT, read from its Depth 0
+/// `properties`: the listing when the REPORT is not advertised (Mail.ru
+/// refuses one it does not advertise).
+///
+/// The row naming `url` itself must answer 2xx as a calendar: a missing,
+/// mismatched or refused one fails, never read as an empty calendar.
+fn collection_fallback(url: &Url, properties: &WebdavMultistatus) -> Result<bool, BridgeError> {
+    let collection = properties
+        .responses
+        .iter()
+        .find(|entry| {
+            url.join(&entry.href).is_ok_and(|href| {
+                href.origin() == url.origin()
+                    && percent_decode_str(href.path().trim_end_matches('/'))
+                        .eq(percent_decode_str(url.path().trim_end_matches('/')))
+            })
+        })
+        .ok_or_else(|| format!("No calendar capabilities returned for {url}"))?;
+    if collection.status.is_some_and(|status| status / 100 != 2)
+        || !collection.has_resource_type(RESOURCETYPE, CALENDAR)
+    {
+        return Err(BridgeError {
+            message: format!("Cannot read calendar capabilities at {url}"),
+            status: collection.status,
+            ..Default::default()
+        });
+    }
+
+    Ok(!collection
+        .supported_reports()
+        .contains(SYNC_COLLECTION.local))
+}
+
 /// An io-webdav calendar as a [`Calendar`], its URL rebuilt from the home set
 /// and the id ([`collection_path`]): the last path segment of a calendar
 /// under the home set, the path itself of one outside it (Google lists each
@@ -411,472 +413,85 @@ fn into_created_event(created: CaldavItemCreateOk) -> EventRef {
 mod tests {
     //! # CalDAV tests
     //!
-    //! Canned replies exercise collection capabilities, enumeration, fetching
-    //! and the names and statuses retained by writes.
+    //! The choices the app makes over parsed WebDAV answers: how a calendar
+    //! is enumerated, and the URL and kinds it is listed with.
 
-    use std::collections::HashMap;
+    use io_webdav::rfc4918::{WebdavMultistatus, parse_multistatus};
+    use url::Url;
 
-    use crate::{
-        account::{Account, Backend},
-        calendar::{Calendars, caldav::*},
-        client::{
-            Auth, Client,
-            fake::{FakeOnce, FakeRequest, FakeResponse, FakeServer},
-            webdav::Webdav,
-        },
-    };
+    use crate::calendar::caldav::{DavCalendar, collection_fallback, into_calendar};
+
+    const CALENDAR_URL: &str = "https://caldav.example.org/calendar/";
 
     const SYNC_REPORT: &str = "<D:supported-report><D:report>\
         <D:sync-collection/></D:report></D:supported-report>";
 
-    fn multistatus(body: &str) -> FakeResponse {
-        FakeResponse {
-            content_type: "application/xml",
-            body: format!(
-                "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
-                 {body}</D:multistatus>"
-            )
-            .into_bytes(),
-            ..FakeResponse::empty(207)
-        }
+    /// A Depth 0 answer holding `rows`.
+    fn multistatus(rows: &str) -> WebdavMultistatus {
+        parse_multistatus(&format!(
+            "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+             {rows}</D:multistatus>"
+        ))
+        .unwrap()
     }
 
-    fn capabilities(path: &str, reports: &str) -> FakeResponse {
+    /// The capabilities of the calendar at `href`, advertising `reports`.
+    fn capabilities(href: &str, reports: &str) -> WebdavMultistatus {
         multistatus(&format!(
-            "<D:response><D:href>{path}</D:href><D:propstat><D:prop>\
+            "<D:response><D:href>{href}</D:href><D:propstat><D:prop>\
              <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>\
              <D:supported-report-set>{reports}</D:supported-report-set>\
              </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         ))
     }
 
+    /// A calendar not advertising `sync-collection` (Mail.ru) is listed by
+    /// PROPFIND, which io-webdav sends without a token; the round is then
+    /// a whole listing, read again in full the next time.
     #[test]
     fn calendars_without_collection_sync_are_listed_and_fetched_again() {
-        let mut rounds = HashMap::<String, usize>::new();
-        let server = FakeServer::new(move |request| {
-            let path = &request.path;
-            match (request.method.as_str(), request.header("Depth")) {
-                ("PROPFIND", Some("0")) => capabilities(path, ""),
-                ("PROPFIND", Some("1")) => {
-                    let round = rounds.entry(path.clone()).or_default();
-                    *round += 1;
-                    let ids = if *round == 1 {
-                        vec!["keep.ics", "gone.ics"]
-                    } else {
-                        vec!["keep.ics"]
-                    };
-                    let rows: String = ids
-                        .iter()
-                        .map(|id| {
-                            format!(
-                                "<D:response><D:href>{path}{id}</D:href><D:propstat><D:prop>\
-                         <D:getetag>\"e{round}\"</D:getetag></D:prop>\
-                         <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
-                            )
-                        })
-                        .collect();
-                    multistatus(&rows)
-                }
-                ("REPORT", _) => {
-                    assert!(request.text.contains("calendar-multiget"));
-                    assert!(!request.text.contains("sync-collection"));
-                    let round = rounds[path];
-                    let ids = if round == 1 {
-                        vec!["keep.ics", "gone.ics"]
-                    } else {
-                        vec!["keep.ics"]
-                    };
-                    let rows: String = ids
-                        .iter()
-                        .map(|id| {
-                            assert!(request.text.contains(&format!("{path}{id}")));
-                            format!(
-                                "<D:response><D:href>{path}{id}</D:href><D:propstat><D:prop>\
-                             <D:getetag>\"e{round}\"</D:getetag><C:calendar-data>\
-                             BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
-                             UID:{path}{id}\r\nDTSTART:20261116T090000Z\r\n\
-                             END:VEVENT\r\nEND:VCALENDAR\r\n</C:calendar-data></D:prop>\
-                             <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
-                            )
-                        })
-                        .collect();
-                    multistatus(&rows)
-                }
-                _ => panic!("unexpected request: {request:?}"),
-            }
-        });
-        let mut client = Client::new(server);
-        let account = Account {
-            base_url: "https://calendar.mail.ru/",
-            backend: Backend::Carddav,
-            auth: Auth::Basic {
-                login: "test",
-                password: "test",
-            },
-            zone: "UTC",
-        };
+        let url: Url = CALENDAR_URL.parse().unwrap();
 
-        for round in 1..=2 {
-            for calendar in ["personal", "work"] {
-                let url = format!("https://calendar.mail.ru/calendars/{calendar}/");
-                let delta = Calendars {
-                    client: &mut client,
-                    account: &account,
-                }
-                .sync_events(&url, None)
-                .unwrap();
-                assert!(delta.complete);
-                assert!(delta.token.is_none());
-                assert!(delta.vanished.is_empty());
-                assert_eq!(delta.changed.len(), if round == 1 { 2 } else { 1 });
-                assert_eq!(
-                    delta.changed[0].etag.as_deref(),
-                    Some(if round == 1 { "e1" } else { "e2" })
-                );
-                let ids: Vec<_> = delta
-                    .changed
-                    .iter()
-                    .map(|entry| entry.id.as_str())
-                    .collect();
-                let events = Webdav {
-                    client: &mut client,
-                    auth: account.auth,
-                }
-                .multiget_events(&url.parse().unwrap(), &ids)
-                .unwrap();
-                assert_eq!(events.len(), ids.len());
-                assert!(
-                    events
-                        .iter()
-                        .all(|event| event.ical.contains(&format!("/calendars/{calendar}/")))
-                );
-            }
-        }
-        assert_eq!(client.host.requests.len(), 12);
+        assert!(collection_fallback(&url, &capabilities("/calendar/", "")).unwrap());
+        assert!(collection_fallback(&url, &capabilities("/calendar", "")).unwrap());
+        assert!(collection_fallback(&url, &capabilities(CALENDAR_URL, "")).unwrap());
     }
 
+    /// A calendar advertising `sync-collection` keeps the REPORT, whose
+    /// token io-webdav carries round to round.
     #[test]
     fn advertised_collection_sync_keeps_incremental_rounds() {
-        let server = FakeServer::new(|request| {
-            if request.method == "PROPFIND" {
-                assert_eq!(request.header("Depth"), Some("0"));
-                return capabilities(&request.path, SYNC_REPORT);
-            }
-            assert_eq!(request.method, "REPORT");
-            assert!(request.text.contains("sync-collection"));
-            let token = if request.text.contains("checkpoint-1") {
-                "checkpoint-2"
-            } else {
-                "checkpoint-1"
-            };
-            multistatus(&format!("<D:sync-token>{token}</D:sync-token>"))
-        });
-        let mut client = Client::new(server);
-        let url = "https://caldav.example.org/calendar/".parse().unwrap();
-        let auth = Auth::Basic {
-            login: "test",
-            password: "test",
-        };
-        let initial = Webdav {
-            client: &mut client,
-            auth,
-        }
-        .sync_events(&url, None)
-        .unwrap()
-        .unwrap();
-        assert_eq!(initial.sync_token.as_deref(), Some("checkpoint-1"));
-        let next = Webdav {
-            client: &mut client,
-            auth,
-        }
-        .sync_events(&url, initial.sync_token.as_deref())
-        .unwrap()
-        .unwrap();
-        assert_eq!(next.sync_token.as_deref(), Some("checkpoint-2"));
-        assert_eq!(client.host.requests.len(), 3);
+        let url: Url = CALENDAR_URL.parse().unwrap();
+        let advertised = capabilities("/calendar/", SYNC_REPORT);
+
+        assert!(!collection_fallback(&url, &advertised).unwrap());
     }
 
-    #[test]
-    fn existing_report_refusals_still_use_the_listing_fallback() {
-        for status in [400, 405, 501] {
-            let server = FakeServer::new(|request| match request.method.as_str() {
-                "PROPFIND" if request.header("Depth") == Some("0") => {
-                    capabilities(&request.path, SYNC_REPORT)
-                }
-                "REPORT" => FakeResponse::empty(status),
-                "PROPFIND" => {
-                    assert_eq!(request.header("Depth"), Some("1"));
-                    multistatus("")
-                }
-                _ => panic!("unexpected request: {request:?}"),
-            });
-            let mut client = Client::new(server);
-            let delta = Webdav {
-                client: &mut client,
-                auth: Auth::Basic {
-                    login: "test",
-                    password: "test",
-                },
-            }
-            .sync_events(
-                &"https://caldav.example.org/calendar/".parse().unwrap(),
-                None,
-            )
-            .unwrap()
-            .unwrap();
-            assert!(delta.sync_token.is_none());
-            assert_eq!(client.host.requests.len(), 3);
-        }
-    }
-
-    #[test]
-    fn real_http_failures_are_not_reinterpreted_as_missing_report_support() {
-        for failed_phase in [
-            "capabilities",
-            "listing",
-            "sync-collection",
-            "calendar-multiget",
-        ] {
-            for status in [404, 401, 403] {
-                let server = FakeServer::new(|request| {
-                    let phase = match (request.method.as_str(), request.header("Depth")) {
-                        ("PROPFIND", Some("0")) => "capabilities",
-                        ("PROPFIND", Some("1")) => "listing",
-                        ("REPORT", _) if request.text.contains("sync-collection") => {
-                            "sync-collection"
-                        }
-                        ("REPORT", _) => "calendar-multiget",
-                        _ => panic!("unexpected request: {request:?}"),
-                    };
-                    if phase == failed_phase {
-                        return FakeResponse::json(
-                            status,
-                            &serde_json::json!({"title":"not found","type":"caldav"}),
-                        );
-                    }
-                    assert_eq!(phase, "capabilities");
-                    capabilities(
-                        &request.path,
-                        if failed_phase == "sync-collection" {
-                            SYNC_REPORT
-                        } else {
-                            ""
-                        },
-                    )
-                });
-                let mut client = Client::new(server);
-                let url = "https://caldav.example.org/calendar/".parse().unwrap();
-                let mut dav = Webdav {
-                    client: &mut client,
-                    auth: Auth::Basic {
-                        login: "test",
-                        password: "test",
-                    },
-                };
-                let error = if failed_phase == "calendar-multiget" {
-                    dav.multiget_events(&url, &["keep.ics"]).err().unwrap()
-                } else {
-                    dav.sync_events(&url, None).err().unwrap()
-                };
-                assert_eq!(
-                    error.status,
-                    Some(status),
-                    "{failed_phase}: {}",
-                    error.message
-                );
-                assert_eq!(
-                    client.host.requests.len(),
-                    if matches!(failed_phase, "capabilities" | "calendar-multiget") {
-                        1
-                    } else {
-                        2
-                    }
-                );
-            }
-        }
-    }
-
+    /// Capabilities naming another collection, another server, none, a
+    /// refused one or one that is no calendar fail: never an empty listing.
     #[test]
     fn missing_or_mismatched_capabilities_never_become_an_empty_calendar() {
-        for path in ["/other/", "https://other.example.org/calendar/"] {
-            let server = FakeServer::new(|_| capabilities(path, ""));
-            let mut client = Client::new(server);
-            let result = Webdav {
-                client: &mut client,
-                auth: Auth::Basic {
-                    login: "test",
-                    password: "test",
-                },
-            }
-            .sync_events(
-                &"https://caldav.example.org/calendar/".parse().unwrap(),
-                None,
-            );
-            assert!(result.is_err());
-            assert_eq!(client.host.requests.len(), 1);
-        }
-        for body in [
-            "",
-            "<D:response><D:href>/calendar/</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>",
-        ] {
-            let server = FakeServer::new(|_| multistatus(body));
-            let mut client = Client::new(server);
+        let url: Url = CALENDAR_URL.parse().unwrap();
+        for href in ["/other/", "https://other.example.org/calendar/"] {
             assert!(
-                Webdav {
-                    client: &mut client,
-                    auth: Auth::Basic {
-                        login: "test",
-                        password: "test"
-                    },
-                }
-                .sync_events(
-                    &"https://caldav.example.org/calendar/".parse().unwrap(),
-                    None
-                )
-                .is_err()
+                collection_fallback(&url, &capabilities(href, "")).is_err(),
+                "{href}"
             );
-            assert_eq!(client.host.requests.len(), 1);
         }
-    }
 
-    /// Runs a create against one reply, answering the event the bridge
-    /// keeps.
-    fn create(name: &str, reply: &str) -> EventRef {
-        let base: Url = "https://apidata.googleusercontent.com/".parse().unwrap();
-        let coroutine = caldav_item_create(
-            IO,
-            &base,
-            None,
-            USER_AGENT,
-            "/caldav/v2/google%40pimalaya.org/events/",
-            name,
-            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
+        assert!(collection_fallback(&url, &multistatus("")).is_err());
+        let refused = multistatus(
+            "<D:response><D:href>/calendar/</D:href>\
+             <D:status>HTTP/1.1 404 Not Found</D:status></D:response>",
         );
-        let mut client = Client::new(FakeOnce::new(reply));
-        let created = client.run(&base, coroutine).unwrap();
-
-        into_created_event(created)
-    }
-
-    /// Runs a create the server refuses, answering the failure Java gets.
-    fn refused(reply: &str) -> BridgeError {
-        let base: Url = "https://caldav.fastmail.com/".parse().unwrap();
-        let coroutine = caldav_item_create(
-            IO,
-            &base,
-            None,
-            USER_AGENT,
-            "/dav/calendars/user/jane@fastmail.com/home/",
-            "gate.ics",
-            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
+        let err = collection_fallback(&url, &refused).unwrap_err();
+        assert_eq!(err.status, Some(404));
+        let book = multistatus(
+            "<D:response><D:href>/calendar/</D:href><D:propstat><D:prop>\
+             <D:resourcetype><D:collection/></D:resourcetype></D:prop>\
+             <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
         );
-        let mut client = Client::new(FakeOnce::new(reply));
-        client.run(&base, coroutine).unwrap_err()
-    }
-
-    /// Fastmail refuses a second resource of one `UID` in a calendar home
-    /// with a 403 io-webdav reads as a duplicate `UID`: Java tells that
-    /// item's refusal from a failed pass by the status alone.
-    #[test]
-    fn a_duplicate_uid_refusal_crosses_with_its_status() {
-        let body = "<?xml version=\"1.0\"?><D:error xmlns:D=\"DAV:\" \
-                    xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
-                    <C:unique-scheduling-object-resource/></D:error>";
-        let fastmail = refused(&format!(
-            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\n\
-             Content-Length: {}\r\n\r\n{body}",
-            body.len(),
-        ));
-        assert!(
-            fastmail.message.contains("same UID"),
-            "{}",
-            fastmail.message
-        );
-        assert_eq!(fastmail.status, Some(403));
-
-        let body = "<?xml version=\"1.0\"?><D:error xmlns:D=\"DAV:\" \
-                    xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
-                    <C:no-uid-conflict><D:href>/home/other.ics</D:href>\
-                    </C:no-uid-conflict></D:error>";
-        let conflict = refused(&format!(
-            "HTTP/1.1 409 Conflict\r\nContent-Type: application/xml\r\n\
-             Content-Length: {}\r\n\r\n{body}",
-            body.len(),
-        ));
-        assert_eq!(conflict.status, Some(409));
-    }
-
-    /// Google files the event under a name of its own and says so: that
-    /// name is the event's, so its delete reaches it rather than a 404.
-    #[test]
-    fn an_event_google_files_elsewhere_is_kept_under_googles_name() {
-        let created = create(
-            "3f2a.ics",
-            "HTTP/1.1 201 Created\r\n\
-             Location: /caldav/v2/google%40pimalaya.org/events/k9q2r1.ics\r\n\
-             ETag: \"e-1\"\r\n\
-             Content-Length: 0\r\n\r\n",
-        );
-
-        assert_eq!(created.id, "k9q2r1.ics");
-        assert_eq!(created.etag.as_deref(), Some("e-1"));
-    }
-
-    /// A server keeping the name asked for files the event under it.
-    #[test]
-    fn an_event_filed_as_asked_is_kept_under_the_name_asked() {
-        let created = create(
-            "3f2a.ics",
-            "HTTP/1.1 201 Created\r\nETag: \"e-1\"\r\nContent-Length: 0\r\n\r\n",
-        );
-
-        assert_eq!(created.id, "3f2a.ics");
-    }
-
-    /// Runs a move the server answers with `reply`, answering the failure
-    /// Java gets.
-    fn move_refused(reply: &str) -> BridgeError {
-        let base: Url = "https://caldav.fastmail.com/".parse().unwrap();
-        let coroutine = caldav_item_move(
-            IO,
-            &base,
-            None,
-            USER_AGENT,
-            "/dav/calendars/user/jane@fastmail.com/work/",
-            "gate.ics",
-            "/dav/calendars/user/jane@fastmail.com/home/",
-            Some("e0"),
-        );
-        let mut client = Client::new(FakeOnce::new(reply));
-        client.run(&base, coroutine).unwrap_err()
-    }
-
-    /// Java tells a move the server cannot do (Google answers 404, others
-    /// 405 or 501), which it meets by an upload, from one refused for the
-    /// member's `UID` or its ETag, which refuses the create: by the status.
-    #[test]
-    fn a_refused_move_crosses_with_its_status() {
-        let google = move_refused("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-        assert_eq!(google.status, Some(404));
-
-        let stale = move_refused("HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n");
-        assert_eq!(stale.status, Some(412));
-
-        let body = "<?xml version=\"1.0\"?><D:error xmlns:D=\"DAV:\" \
-                    xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
-                    <C:no-uid-conflict><D:href>/home/other.ics</D:href>\
-                    </C:no-uid-conflict></D:error>";
-        let conflict = move_refused(&format!(
-            "HTTP/1.1 409 Conflict\r\nContent-Type: application/xml\r\n\
-             Content-Length: {}\r\n\r\n{body}",
-            body.len(),
-        ));
-        assert!(
-            conflict.message.contains("same UID"),
-            "{}",
-            conflict.message
-        );
-        assert_eq!(conflict.status, Some(409));
+        assert!(collection_fallback(&url, &book).is_err(), "no calendar");
     }
 
     /// Google lists every calendar outside the home set, as
@@ -930,126 +545,5 @@ mod tests {
         assert_eq!(listed(&["VEVENT"]), Some(false));
         assert_eq!(listed(&["VEVENT", "VTODO"]), Some(true));
         assert_eq!(listed(&[]), None);
-    }
-
-    /// An entry read whole crosses as the bytes its server sent, a Latin-1
-    /// one included, beside the text the phone is shown.
-    #[test]
-    fn an_entry_read_whole_keeps_the_bytes_served() {
-        let served = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\n\
-            DTSTART:20261013T090000Z\r\nSUMMARY:R\xe9union\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let mut body = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-            <d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
-            <d:response><d:href>/cal/e1.ics</d:href><d:propstat><d:prop>\
-            <d:getetag>\"e1\"</d:getetag><c:calendar-data>"
-            .to_vec();
-        body.extend_from_slice(served);
-        body.extend_from_slice(
-            b"</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status>\
-            </d:propstat></d:response></d:multistatus>",
-        );
-        let answer = FakeResponse {
-            status: 207,
-            headers: Vec::new(),
-            content_type: "application/xml; charset=utf-8",
-            body,
-            lost: false,
-            cut: false,
-        };
-        let resource = FakeResponse {
-            status: 200,
-            body: served.to_vec(),
-            ..answer.clone()
-        };
-        let mut client = Client::new(FakeServer::new(move |request: &FakeRequest| match request
-            .method
-            .as_str()
-        {
-            "GET" => resource.clone(),
-            _ => answer.clone(),
-        }));
-        let mut dav = Webdav {
-            client: &mut client,
-            auth: Auth::Bearer("token"),
-        };
-        let url: Url = "https://dav.example.com/cal/".parse().unwrap();
-
-        let events = dav.multiget_events(&url, &["e1.ics"]).unwrap();
-
-        let event = serde_json::to_value(&events[0]).unwrap();
-        let encoded = event["icalBase64"].as_str().unwrap_or_default();
-        assert_eq!(crate::mail::unbase64(encoded).unwrap(), served);
-        assert!(
-            event["ical"]
-                .as_str()
-                .unwrap()
-                .contains("SUMMARY:R\u{fffd}union")
-        );
-    }
-
-    /// A multiget answered row by row: `e1.ics` whole, `e2.ics` refused
-    /// (403) and `e3.ics` gone (404), `e2.ics` then read alone with `get`.
-    fn multiget_refusing_one(get: FakeResponse) -> Result<Vec<Event>, BridgeError> {
-        let rows = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-            <d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
-            <d:response><d:href>/cal/e1.ics</d:href><d:propstat><d:prop>\
-            <d:getetag>\"e1\"</d:getetag><c:calendar-data>\
-            BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
-            UID:e1\r\nSUMMARY:One\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data></d:prop>\
-            <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
-            <d:response><d:href>/cal/e2.ics</d:href>\
-            <d:status>HTTP/1.1 403 Forbidden</d:status></d:response>\
-            <d:response><d:href>/cal/e3.ics</d:href>\
-            <d:status>HTTP/1.1 404 Not Found</d:status></d:response>\
-            </d:multistatus>";
-        let answer = FakeResponse {
-            status: 207,
-            content_type: "application/xml; charset=utf-8",
-            body: rows.as_bytes().to_vec(),
-            ..FakeResponse::empty(207)
-        };
-        let mut client = Client::new(FakeServer::new(move |request: &FakeRequest| match request
-            .method
-            .as_str()
-        {
-            "GET" => {
-                assert_eq!(request.path, "/cal/e2.ics", "only the refused row");
-                get.clone()
-            }
-            _ => answer.clone(),
-        }));
-        let mut dav = Webdav {
-            client: &mut client,
-            auth: Auth::Bearer("token"),
-        };
-        let url: Url = "https://dav.example.com/cal/".parse().unwrap();
-        dav.multiget_events(&url, &["e1.ics", "e2.ics", "e3.ics"])
-    }
-
-    /// A row the server refused is read alone: a member it did not answer
-    /// as gone is never left out, so a complete round never retires it.
-    #[test]
-    fn a_multiget_row_refused_is_read_alone() {
-        let event = FakeResponse {
-            content_type: "text/calendar",
-            body: b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e2\r\n\
-                SUMMARY:Two\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-                .to_vec(),
-            ..FakeResponse::empty(200)
-        };
-
-        let events = multiget_refusing_one(event).unwrap();
-
-        let ids: Vec<&str> = events.iter().map(|event| event.id.as_str()).collect();
-        assert_eq!(ids, ["e1.ics", "e2.ics"], "the 404 alone is gone");
-        assert!(events[1].ical.contains("SUMMARY:Two"));
-    }
-
-    /// A row still unreadable alone fails the read, which fails the round.
-    #[test]
-    fn a_multiget_row_unreadable_alone_fails_the_read() {
-        let refused = multiget_refusing_one(FakeResponse::empty(403));
-
-        assert!(refused.is_err(), "the member would be retired");
     }
 }

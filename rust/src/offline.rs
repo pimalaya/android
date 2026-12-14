@@ -601,83 +601,23 @@ fn enumerate_json<'a>(collection: &'a str, request: &PimdirEnumerate) -> YieldJs
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use io_pimdir::{
         change::PimdirWriteOp,
         collection::{PimdirCheckpoint, PimdirCollectionId, PimdirCursor, PimdirScope},
-        coroutine::{PimdirArg, PimdirYield},
+        coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState, PimdirYield},
         object::{PimdirHash, PimdirObject},
         placement::PimdirHandle,
         remote::{PimdirEnumerate, PimdirFetchedBody, PimdirListing, PimdirTier},
+        sync::{PimdirPushRights, PimdirSync, PimdirSyncOptions},
     };
-    use serde_json::{Value, from_str, to_value};
-
-    use io_pimdir::{
-        coroutine::{PimdirCoroutine, PimdirCoroutineState},
-        sync::{PimdirSync, PimdirSyncOptions},
-    };
+    use serde_json::{Value, from_str, json, to_value};
 
     use crate::offline::{
-        enumerate_json, parse_arg,
-        wire::{MutationJson, WriteOpJson},
+        enumerate_json, mutating, parse_arg,
+        wire::{MutateFailureJson, MutationJson, SyncReportJson, WriteOpJson},
         yield_json,
     };
-
-    /// A file of the pimdir spec io-pimdir vendors ([`io_pimdir_spec_dir`]).
-    pub fn io_pimdir_spec(file: &str) -> std::path::PathBuf {
-        io_pimdir_spec_dir().join(file)
-    }
-
-    /// The pimdir spec io-pimdir vendors (spec/), so its vectors run against
-    /// the bridge: `PIMALAYA_IO_PIMDIR_SPEC`, else the source cargo fetched
-    /// of the io-pimdir rust/Cargo.lock locks, a git checkout or a registry
-    /// package.
-    pub fn io_pimdir_spec_dir() -> std::path::PathBuf {
-        use std::{env, fs, path::PathBuf};
-
-        if let Ok(dir) = env::var("PIMALAYA_IO_PIMDIR_SPEC") {
-            return PathBuf::from(dir);
-        }
-
-        let lock = include_str!("../Cargo.lock");
-        let package = lock
-            .split("[[package]]")
-            .find(|package| package.contains("\nname = \"io-pimdir\"\n"))
-            .expect("io-pimdir in Cargo.lock");
-        let field = |name: &str| {
-            package
-                .lines()
-                .find_map(|line| line.strip_prefix(name))
-                .map(|value| value.trim_matches('"'))
-                .unwrap_or_default()
-        };
-        let version = field("version = ");
-        let source = field("source = ");
-
-        let home = env::var("CARGO_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(env::var("HOME").unwrap()).join(".cargo"));
-        let (root, name) = match source.split_once('#') {
-            Some((_, commit)) => (home.join("git/checkouts"), commit[..7].to_string()),
-            None => (home.join("registry/src"), format!("io-pimdir-{version}")),
-        };
-        let found = fs::read_dir(&root)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path().join(&name).join("spec"))
-            .find(|spec| spec.join("vectors").is_dir());
-
-        found.unwrap_or_else(|| {
-            panic!(
-                "no io-pimdir {version} spec with its vectors under {}: the \
-                 published crate leaves them out, point \
-                 PIMALAYA_IO_PIMDIR_SPEC at a checkout's spec/ (the devshell \
-                 sets it from flake.nix's ioPimdirVersion)",
-                root.display()
-            )
-        })
-    }
 
     /// A round's last page asks its load with what the page states of its
     /// listing, for `list_unstamped_bindings`' `:narrowed` and
@@ -690,7 +630,7 @@ pub(crate) mod tests {
             collection: PimdirCollectionId::from("acct/INBOX"),
             selection,
         };
-        let narrowed: Value = serde_json::from_str(&yield_json(
+        let narrowed: Value = from_str(&yield_json(
             &load(PimdirLoadSelection::LastPage {
                 narrowed: true,
                 enumerated: Some(vec![PimdirHandle("7".into())]),
@@ -700,10 +640,10 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             narrowed["selection"],
-            serde_json::json!({"kind": "lastPage", "narrowed": true, "enumerated": ["7"]})
+            json!({"kind": "lastPage", "narrowed": true, "enumerated": ["7"]})
         );
 
-        let whole: Value = serde_json::from_str(&yield_json(
+        let whole: Value = from_str(&yield_json(
             &load(PimdirLoadSelection::LastPage {
                 narrowed: false,
                 enumerated: None,
@@ -713,7 +653,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             whole["selection"],
-            serde_json::json!({"kind": "lastPage", "narrowed": false}),
+            json!({"kind": "lastPage", "narrowed": false}),
             "no enumeration key, never a null"
         );
     }
@@ -724,9 +664,9 @@ pub(crate) mod tests {
     #[test]
     fn verify_and_write_replies_reach_the_engine() {
         let verify = PimdirYield::WantsVerify(vec![PimdirHash("a".into()), PimdirHash("b".into())]);
-        let envelope: Value = serde_json::from_str(&yield_json(&verify, None)).unwrap();
+        let envelope: Value = from_str(&yield_json(&verify, None)).unwrap();
         assert_eq!(envelope["op"], "verify");
-        assert_eq!(envelope["hashes"], serde_json::json!(["a", "b"]));
+        assert_eq!(envelope["hashes"], json!(["a", "b"]));
         let PimdirArg::Verified(verified) = parse_arg(&verify, r#"{"verified": ["b"]}"#).unwrap()
         else {
             panic!("a verification");
@@ -771,8 +711,8 @@ pub(crate) mod tests {
         );
         let json = to_value(ChangeJson::from(&change)).unwrap();
         assert_eq!(json["op"], "setFlags");
-        assert_eq!(json["add"], serde_json::json!(["\\Seen"]));
-        assert_eq!(json["remove"], serde_json::json!(["\\Flagged"]));
+        assert_eq!(json["add"], json!(["\\Seen"]));
+        assert_eq!(json["remove"], json!(["\\Flagged"]));
         assert_eq!(json.get("flags"), None);
     }
 
@@ -827,7 +767,7 @@ pub(crate) mod tests {
         };
         assert_eq!(bytes, &[0xff, 0x00, b'a']);
 
-        let stored = serde_json::to_value(WriteOpJson::from(&PimdirWriteOp::StoreObject {
+        let stored = to_value(WriteOpJson::from(&PimdirWriteOp::StoreObject {
             object: PimdirObject {
                 hash: PimdirHash("h".into()),
                 size: 3,
@@ -847,9 +787,9 @@ pub(crate) mod tests {
     fn a_pending_create_lands_on_its_arrival_rather_than_being_pushed() {
         let opts = PimdirSyncOptions {
             push: true,
-            rights: io_pimdir::sync::PimdirPushRights {
+            rights: PimdirPushRights {
                 content: false,
-                ..io_pimdir::sync::PimdirPushRights::all()
+                ..PimdirPushRights::all()
             },
             ..Default::default()
         };
@@ -876,11 +816,11 @@ pub(crate) mod tests {
                     break;
                 }
             };
-            let envelope: Value = serde_json::from_str(&yield_json(&yielded, None)).unwrap();
+            let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
             let reply = match envelope["op"].as_str().unwrap() {
                 "load" => loaded.to_string(),
                 "enumerate" => listed.to_string(),
-                "verify" => serde_json::json!({"verified": envelope["hashes"]}).to_string(),
+                "verify" => json!({"verified": envelope["hashes"]}).to_string(),
                 "push" => {
                     pushed.extend(envelope["changes"].as_array().unwrap().clone());
                     r#"{"results": []}"#.to_string()
@@ -929,11 +869,11 @@ pub(crate) mod tests {
                     break;
                 }
             };
-            let envelope: Value = serde_json::from_str(&yield_json(&yielded, None)).unwrap();
+            let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
             let reply = match envelope["op"].as_str().unwrap() {
                 "load" => loaded.to_string(),
                 "enumerate" => r#"{"items": [], "complete": true}"#.to_string(),
-                "verify" => serde_json::json!({"verified": envelope["hashes"]}).to_string(),
+                "verify" => json!({"verified": envelope["hashes"]}).to_string(),
                 "push" => {
                     pushed.extend(envelope["changes"].as_array().unwrap().clone());
                     r#"{"results": [{"handle": "\u0001gate.ics", "accepted": true,
@@ -949,7 +889,7 @@ pub(crate) mod tests {
         assert_eq!(pushed[0]["op"], "add");
         assert_eq!(
             pushed[0]["supersedes"],
-            serde_json::json!({"collection": "acct/work", "handle": "gate.ics", "ifMatch": "e0"}),
+            json!({"collection": "acct/work", "handle": "gate.ics", "ifMatch": "e0"}),
         );
     }
 
@@ -980,18 +920,18 @@ pub(crate) mod tests {
                     PimdirCoroutineState::Yielded(yielded) => yielded,
                     PimdirCoroutineState::Complete(done) => break done.unwrap(),
                 };
-                let envelope: Value = serde_json::from_str(&yield_json(&yielded, None)).unwrap();
+                let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
                 let reply = match envelope["op"].as_str().unwrap() {
                     "load" => loaded.clone(),
                     "enumerate" => r#"{"items": [], "complete": true}"#.to_string(),
-                    "verify" => serde_json::json!({"verified": envelope["hashes"]}).to_string(),
+                    "verify" => json!({"verified": envelope["hashes"]}).to_string(),
                     "write" => {
                         written.extend(envelope["writes"].as_array().unwrap().clone());
                         "{}".to_string()
                     }
                     "push" => {
                         pushed += envelope["changes"].as_array().unwrap().len();
-                        serde_json::json!({"results": [{"handle": "\u{1}m1",
+                        json!({"results": [{"handle": "\u{1}m1",
                             "accepted": false, "refused": reason}]})
                         .to_string()
                     }
@@ -999,7 +939,7 @@ pub(crate) mod tests {
                 };
                 arg = Some(parse_arg(&yielded, &reply).unwrap());
             };
-            let report = crate::offline::wire::SyncReportJson::from(&report);
+            let report = SyncReportJson::from(&report);
             (pushed, written, report.refusals)
         };
 
@@ -1016,7 +956,7 @@ pub(crate) mod tests {
         assert_eq!(refusals.len(), 1);
         assert_eq!(refusals[0].handle, "\u{1}m1");
 
-        let held = serde_json::json!({"handle": "\u{1}m1", "key": refusal["key"],
+        let held = json!({"handle": "\u{1}m1", "key": refusal["key"],
             "reason": recorded});
         let (pushed, written, refusals) = run(&held.to_string());
         assert_eq!(pushed, 0, "the same change is held");
@@ -1039,7 +979,7 @@ pub(crate) mod tests {
         let PimdirCoroutineState::Yielded(load) = mutate.resume(None) else {
             panic!("a load");
         };
-        let reply = serde_json::json!({"placements": [placement], "conflicted": conflicted});
+        let reply = json!({"placements": [placement], "conflicted": conflicted});
         let loaded = parse_arg(&load, &reply.to_string()).unwrap();
         match mutate.resume(Some(loaded)) {
             PimdirCoroutineState::Yielded(yielded) => {
@@ -1059,7 +999,7 @@ pub(crate) mod tests {
     /// A card's placement on the load reply's wire, its status and its
     /// binding's conflict as stated.
     fn card(status: &str, conflict: Option<(&str, &str)>) -> Value {
-        let mut placement = serde_json::json!({
+        let mut placement = json!({
             "collection": "acct/book", "handle": "a.vcf", "linkId": "uid-a",
             "object": "b1", "level": "full", "sortKey": "", "status": status,
             "base": {"revision": "e1", "object": "b1"},
@@ -1084,7 +1024,7 @@ pub(crate) mod tests {
             "body": "b2", "resolves": ["b9"]}"#;
         let overruling = r#"{"op": "edit", "handle": "a.vcf", "hash": "b2", "size": 2,
             "body": "b2", "overrule": true}"#;
-        let item = serde_json::json!([{"handle": "a.vcf", "object": "b9"}]);
+        let item = json!([{"handle": "a.vcf", "object": "b9"}]);
 
         for status in ["conflict", "tombstone"] {
             let refused = edit_over(ordinary, card(status, None), item.clone()).unwrap_err();
@@ -1125,7 +1065,7 @@ pub(crate) mod tests {
         };
         let binding = || card("conflict", Some(("e2", "b7")));
         let none = Value::Array(vec![]);
-        let item = serde_json::json!([{"handle": "a.vcf", "object": "b9"}]);
+        let item = json!([{"handle": "a.vcf", "object": "b9"}]);
 
         assert!(edit_over(&edit(""), binding(), none.clone()).is_err());
         assert_eq!(
@@ -1139,60 +1079,31 @@ pub(crate) mod tests {
         );
     }
 
-    /// A store answering every load with one placement, and nothing else.
-    struct Holding(Value);
-
-    impl crate::client::Host for Holding {
-        fn read(&mut self, _: &str, _: &mut [u8]) -> Result<usize, crate::error::BridgeError> {
-            unreachable!("a mutation reads no stream")
-        }
-
-        fn write(&mut self, _: &str, _: &[u8]) -> Result<(), crate::error::BridgeError> {
-            unreachable!("a mutation writes no stream")
-        }
-
-        fn begin(&mut self, _: &str) -> bool {
-            unreachable!("a mutation opens no request")
-        }
-
-        fn settle(&mut self, _: &str) {}
-
-        fn reset(&mut self, _: &str) {}
-
-        fn starttls(&mut self, _: &str) -> Result<(), crate::error::BridgeError> {
-            unreachable!("a mutation opens no stream")
-        }
-
-        fn serve(&mut self, request: &str) -> Result<String, crate::error::BridgeError> {
-            let request: Value = from_str(request).unwrap();
-            assert_eq!(request["op"], "load", "a refused edit writes nothing");
-            Ok(serde_json::json!({"placements": [self.0.clone()]}).to_string())
-        }
-    }
-
     /// An edit naming the body it was made over is refused once another
     /// write replaced it, the failure keeping io-pimdir's code for Java to
     /// branch on; a failure of the wire states none.
     #[test]
     fn an_edit_over_a_replaced_body_is_refused_with_its_code() {
-        let edit = |read: &str| {
-            format!(
-                r#"{{"op": "edit", "handle": "a.vcf", "hash": "b2", "size": 2,
-                "body": "b2", "ifMatch": "{read}"}}"#
-            )
+        let edit = r#"{"op": "edit", "handle": "a.vcf", "hash": "b2", "size": 2,
+            "body": "b2", "ifMatch": "b0"}"#;
+        let mut mutate = mutating("acct/book", edit).unwrap();
+        let PimdirCoroutineState::Yielded(load) = mutate.resume(None) else {
+            panic!("a load");
         };
-        let mut driver = crate::offline::Driver::new(Holding(card("clean", None)));
+        let reply = json!({"placements": [card("clean", None)]});
+        let loaded = parse_arg(&load, &reply.to_string()).unwrap();
 
-        let Err(failure) = driver.mutate("acct/book", &edit("b0")) else {
-            panic!("an edit over a replaced body is refused");
+        let PimdirCoroutineState::Complete(Err(err)) = mutate.resume(Some(loaded)) else {
+            panic!("an edit over a replaced body is refused, writing nothing");
         };
-        let reply = to_value(&failure).unwrap();
+        let reply = to_value(MutateFailureJson::from(&err)).unwrap();
         assert_eq!(reply["refused"], "body-replaced", "{reply}");
         assert!(reply["error"].as_str().unwrap().contains("b0"), "{reply}");
 
-        let Err(invalid) = driver.mutate("acct/book", "{}") else {
+        let Err(invalid) = mutating("acct/book", "{}") else {
             panic!("a mutation of no op is refused");
         };
+        let invalid = MutateFailureJson::from(invalid);
         assert_eq!(to_value(&invalid).unwrap().get("refused"), None);
     }
 }

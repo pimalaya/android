@@ -224,7 +224,11 @@ fn is_wall_time(value: &str) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use crate::calendar::{anchor::anchored, tests::object};
+    use crate::calendar::anchor::anchored;
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
 
     /// Paris from 2025 on, as Java's platform rules define it.
     const PARIS: &str = "BEGIN:VTIMEZONE\r\nTZID:Europe/Paris\r\n\

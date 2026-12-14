@@ -4,6 +4,7 @@
 
 use io_jmap::rfc8621::email_submission::JMAP_SUBMISSION_CAPABILITY;
 use io_msgraph::v1::send::{MsgraphRequest, msgraph_send};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -118,19 +119,7 @@ impl Identity {
                     .append_pair("$select", "mail,userPrincipalName,proxyAddresses");
                 let request = MsgraphRequest::get(&auth, url);
                 let me: GraphMe = Msgraph { client, token }.run(msgraph_send(IO, request))?;
-
-                let proxies = me.proxy_addresses.into_iter().flatten();
-                let smtp = proxies.filter_map(|proxy| {
-                    let (kind, address) = proxy.split_once(':')?;
-                    kind.eq_ignore_ascii_case("smtp")
-                        .then(|| address.to_string())
-                });
-                Ok(me
-                    .mail
-                    .or(me.user_principal_name)
-                    .into_iter()
-                    .chain(smtp)
-                    .collect())
+                Ok(graph_addresses(me))
             }
             Self::Mailbox => Ok(vec![Gmail { client, token }.address()?]),
             Self::Calendar => Ok(Gcal { client, token }.primary_id()?.into_iter().collect()),
@@ -192,31 +181,63 @@ impl<H: Host> Client<H> {
             return GrantCheck::default();
         };
 
-        let read = identity.read(self, token).unwrap_or_else(|err| {
-            log::warn!("grant identity unread: {err}");
-            Vec::new()
-        });
+        let read = identity.read(self, token);
+        judge(&identity, read, address, || identity.aliases(self, token))
+    }
+}
 
-        // NOTE: a username that is no address names no account to compare.
-        let Some(signed_as) = read.first().filter(|signed| signed.contains('@')) else {
-            return GrantCheck::default();
+/// Whether a grant whose `identity` read as `read` signed in as `address`,
+/// the addresses it also sends as read by `aliases` only when `read` names
+/// none of them.
+///
+/// An address unread, or a username that is no address, names no account
+/// to compare: the grant passes. Aliases unread refuse it.
+fn judge(
+    identity: &Identity,
+    read: Result<Vec<String>, BridgeError>,
+    address: &str,
+    aliases: impl FnOnce() -> Result<Vec<String>, BridgeError>,
+) -> GrantCheck {
+    let read = read.unwrap_or_else(|err| {
+        warn!("grant identity unread: {err}");
+        Vec::new()
+    });
+
+    // NOTE: a username that is no address names no account to compare.
+    let Some(signed_as) = read.first().filter(|signed| signed.contains('@')) else {
+        return GrantCheck::default();
+    };
+
+    let owns = |owned: &[String]| owned.iter().any(|own| identity.same(own, address));
+    let refused = !owns(&read)
+        && match aliases() {
+            Ok(aliases) => !owns(&aliases),
+            Err(err) => {
+                warn!("grant aliases unread: {err}");
+                true
+            }
         };
 
-        let owns = |owned: &[String]| owned.iter().any(|own| identity.same(own, address));
-        let refused = !owns(&read)
-            && match identity.aliases(self, token) {
-                Ok(aliases) => !owns(&aliases),
-                Err(err) => {
-                    log::warn!("grant aliases unread: {err}");
-                    true
-                }
-            };
-
-        GrantCheck {
-            signed_as: Some(signed_as.clone()),
-            refused,
-        }
+    GrantCheck {
+        signed_as: Some(signed_as.clone()),
+        refused,
     }
+}
+
+/// The addresses Graph's `/me` names: `mail`, else `userPrincipalName`,
+/// then the SMTP proxy addresses.
+fn graph_addresses(me: GraphMe) -> Vec<String> {
+    let proxies = me.proxy_addresses.into_iter().flatten();
+    let smtp = proxies.filter_map(|proxy| {
+        let (kind, address) = proxy.split_once(':')?;
+        kind.eq_ignore_ascii_case("smtp")
+            .then(|| address.to_string())
+    });
+    me.mail
+        .or(me.user_principal_name)
+        .into_iter()
+        .chain(smtp)
+        .collect()
 }
 
 /// Graph's `/me` as selected, its proxy addresses included.
@@ -244,14 +265,11 @@ fn gmail_mailbox(address: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::{Value, from_value, json};
 
     use crate::{
-        account::identity::{GrantCheck, Identity, MAIL_SCOPE},
-        client::{
-            Client,
-            fake::{BoxedServer, FakeResponse, FakeServer, jmap_session},
-        },
+        account::identity::{GrantCheck, Identity, graph_addresses, judge},
+        error::BridgeError,
     };
 
     /// The calendar scope the app's Google client asks for.
@@ -263,65 +281,6 @@ mod tests {
 
     fn bases(bases: &[&str]) -> Vec<String> {
         bases.iter().map(|base| base.to_string()).collect()
-    }
-
-    /// A Gmail mailbox at `address`, its send-as list `send_as`.
-    fn gmail(address: &'static str, send_as: Value) -> Client<BoxedServer<'static>> {
-        Client::new(BoxedServer::boxed(move |request| {
-            match request.path.as_str() {
-                "/gmail/v1/users/me/profile" => {
-                    FakeResponse::json(200, &json!({ "emailAddress": address }))
-                }
-                "/gmail/v1/users/me/settings/sendAs" => {
-                    FakeResponse::json(200, &json!({ "sendAs": send_as }))
-                }
-                other => panic!("unexpected request {other}"),
-            }
-        }))
-    }
-
-    /// Graph's `alice@corp.example`, its proxies named only when selected.
-    fn graph(proxies: Value) -> Client<BoxedServer<'static>> {
-        Client::new(BoxedServer::boxed(move |request| {
-            assert_eq!(request.path, "/v1.0/me");
-            let mut user = json!({
-                "mail": "alice@corp.example",
-                "userPrincipalName": "alice@corp.example",
-            });
-            let select = request.param("$select").unwrap_or_default();
-            if select.split(',').any(|name| name == "proxyAddresses") {
-                user["proxyAddresses"] = proxies.clone();
-            }
-            FakeResponse::json(200, &user)
-        }))
-    }
-
-    /// A JMAP session of `jane@example.com` that sends as `emails`.
-    fn jmap(emails: &'static [&'static str]) -> Client<BoxedServer<'static>> {
-        let session = jmap_session(
-            json!({
-                "urn:ietf:params:jmap:mail": {},
-                "urn:ietf:params:jmap:submission": {},
-            }),
-            json!({ "urn:ietf:params:jmap:mail": "a1" }),
-        );
-        Client::new(BoxedServer::boxed(move |request| {
-            if request.method == "GET" {
-                return FakeResponse::json(200, &session);
-            }
-            let call = &request.json::<Value>()["methodCalls"][0];
-            assert_eq!(call[0], "Identity/get");
-            let list: Vec<Value> = emails
-                .iter()
-                .map(|email| json!({ "id": email, "name": "", "email": email }))
-                .collect();
-            let get = json!({ "accountId": "a1", "state": "s1", "list": list, "notFound": [] });
-            let body = json!({
-                "methodResponses": [["Identity/get", get, call[2]]],
-                "sessionState": "s1",
-            });
-            FakeResponse::json(200, &body)
-        }))
     }
 
     /// The API a grant's address is read from, by its servers and scope.
@@ -365,16 +324,39 @@ mod tests {
         assert_eq!(Identity::of(&dav, "openid"), None);
     }
 
+    /// The addresses Graph's `/me` names, as it answers `body`.
+    fn graph(body: Value) -> Vec<String> {
+        graph_addresses(from_value(body).unwrap())
+    }
+
+    /// Owned addresses, as an API reads them.
+    fn read(addresses: &[&str]) -> Result<Vec<String>, BridgeError> {
+        Ok(addresses
+            .iter()
+            .map(|address| address.to_string())
+            .collect())
+    }
+
+    /// Aliases a test does not expect asked for, the read owning the
+    /// address already or naming no account.
+    fn unasked() -> Result<Vec<String>, BridgeError> {
+        panic!("the aliases are not asked")
+    }
+
+    /// A JMAP grant at a session URL.
+    fn jmap() -> Identity {
+        Identity::Jmap("https://api.example.com/jmap/session".parse().unwrap())
+    }
+
+    /// A mailbox profile and its send-as list both naming another mailbox
+    /// refuse the grant.
     #[test]
     fn a_grant_for_another_address_is_refused() {
-        let send_as = json!([{ "sendAsEmail": "bob@gmail.com", "isPrimary": true }]);
-        let mut client = gmail("bob@gmail.com", send_as);
-
-        let check = client.check_grant(
-            &bases(&["google://alice@gmail.com"]),
-            "https://mail.google.com/",
-            "token",
+        let check = judge(
+            &Identity::Mailbox,
+            read(&["bob@gmail.com"]),
             "alice@gmail.com",
+            || read(&["bob@gmail.com"]),
         );
 
         assert_eq!(
@@ -386,78 +368,69 @@ mod tests {
         );
     }
 
-    /// A calendar grant reads its address off the calendar list, under the
-    /// full scope or the older events and list.
+    /// A calendar grant naming another primary calendar is refused, its
+    /// identity sending as nothing more.
     #[test]
     fn a_calendar_grant_for_another_address_is_refused() {
-        for grant in [CALENDAR_GRANT, OLDER_CALENDAR_GRANT] {
-            let mut client = Client::new(FakeServer::new(|request| {
-                assert_eq!(request.path, "/calendar/v3/users/me/calendarList/primary");
-                FakeResponse::json(200, &json!({ "id": "bob@gmail.com" }))
-            }));
+        let check = judge(
+            &Identity::Calendar,
+            read(&["bob@gmail.com"]),
+            "alice@gmail.com",
+            || read(&[]),
+        );
 
-            let check = client.check_grant(
-                &bases(&["google://alice@gmail.com"]),
-                grant,
-                "token",
-                "alice@gmail.com",
-            );
-
-            assert_eq!(
-                check,
-                GrantCheck {
-                    signed_as: Some("bob@gmail.com".into()),
-                    refused: true,
-                }
-            );
-        }
+        assert_eq!(
+            check,
+            GrantCheck {
+                signed_as: Some("bob@gmail.com".into()),
+                refused: true,
+            }
+        );
     }
 
+    /// Dots, plus tags and googlemail all fold to one consumer mailbox.
     #[test]
     fn a_consumer_gmail_address_is_taken_in_any_spelling() {
-        let mut client = Client::new(FakeServer::new(|request| {
-            assert_eq!(request.path, "/gmail/v1/users/me/profile");
-            FakeResponse::json(200, &json!({ "emailAddress": "alice@gmail.com" }))
-        }));
-
         for typed in [
             "A.Lice@gmail.com",
             "alice+news@gmail.com",
             "a.l.ice+x.y@googlemail.com",
         ] {
-            let base = format!("google://{typed}");
-            let check = client.check_grant(&bases(&[&base]), MAIL_SCOPE, "token", typed);
+            let check = judge(
+                &Identity::Mailbox,
+                read(&["alice@gmail.com"]),
+                typed,
+                unasked,
+            );
 
             assert!(!check.refused, "{typed} is refused");
         }
     }
 
+    /// The Gmail folding stops at the consumer Gmail domains.
     #[test]
     fn the_gmail_spelling_stays_off_workspace_domains() {
-        let send_as = json!([{ "sendAsEmail": "alice@corp.example", "isPrimary": true }]);
-        let mut client = gmail("alice@corp.example", send_as);
-
         for typed in ["a.lice@corp.example", "alice+news@corp.example"] {
-            let base = format!("google://{typed}");
-            let check = client.check_grant(&bases(&[&base]), MAIL_SCOPE, "token", typed);
+            let check = judge(
+                &Identity::Mailbox,
+                read(&["alice@corp.example"]),
+                typed,
+                || read(&["alice@corp.example"]),
+            );
 
             assert!(check.refused, "{typed} is taken");
         }
     }
 
+    /// An address the mailbox sends as owns the address asked for, in any
+    /// case.
     #[test]
     fn a_gmail_send_as_address_is_taken() {
-        let send_as = json!([
-            { "sendAsEmail": "alice@corp.example", "isPrimary": true },
-            { "sendAsEmail": "Sales@Corp.Example", "verificationStatus": "accepted" },
-        ]);
-        let mut client = gmail("alice@corp.example", send_as);
-
-        let check = client.check_grant(
-            &bases(&["google://sales@corp.example"]),
-            MAIL_SCOPE,
-            "token",
+        let check = judge(
+            &Identity::Mailbox,
+            read(&["alice@corp.example"]),
             "sales@corp.example",
+            || read(&["alice@corp.example", "Sales@Corp.Example"]),
         );
 
         assert_eq!(
@@ -469,17 +442,17 @@ mod tests {
         );
     }
 
+    /// An SMTP proxy address owns the address asked for, compared without
+    /// case.
     #[test]
     fn a_graph_proxy_address_is_taken() {
-        let proxies = json!(["SMTP:alice@corp.example", "smtp:al@corp.example"]);
-        let mut client = graph(proxies);
+        let addresses = graph(json!({
+            "mail": "alice@corp.example",
+            "userPrincipalName": "alice@corp.example",
+            "proxyAddresses": ["SMTP:alice@corp.example", "smtp:al@corp.example"],
+        }));
 
-        let check = client.check_grant(
-            &bases(&["msgraph://al@corp.example"]),
-            "Mail.ReadWrite",
-            "token",
-            "AL@corp.example",
-        );
+        let check = judge(&Identity::Graph, Ok(addresses), "AL@corp.example", unasked);
 
         assert_eq!(
             check,
@@ -490,15 +463,14 @@ mod tests {
         );
     }
 
+    /// A JMAP identity's email owns the address asked for.
     #[test]
     fn a_jmap_identity_is_taken() {
-        let mut client = jmap(&["jane@example.com", "J@Alias.example"]);
-
-        let check = client.check_grant(
-            &bases(&["jmap://identities.example.com/jmap/session"]),
-            "",
-            "token",
+        let check = judge(
+            &jmap(),
+            read(&["jane@example.com"]),
             "j@alias.example",
+            || read(&["jane@example.com", "J@Alias.example"]),
         );
 
         assert_eq!(
@@ -510,103 +482,88 @@ mod tests {
         );
     }
 
+    /// A proxy address other than SMTP, an address no identity names, or
+    /// aliases unread do not own the address.
     #[test]
     fn an_address_on_no_alias_list_is_refused() {
-        let send_as = json!([
-            { "sendAsEmail": "alice@corp.example", "isPrimary": true },
-            { "sendAsEmail": "sales@corp.example", "verificationStatus": "pending" },
-        ]);
-        let check = gmail("alice@corp.example", send_as).check_grant(
-            &bases(&["google://sales@corp.example"]),
-            MAIL_SCOPE,
-            "token",
-            "sales@corp.example",
-        );
-        assert!(check.refused, "an unverified send-as address is taken");
-
-        let proxies = json!(["SMTP:alice@corp.example", "SIP:al@corp.example"]);
-        let check = graph(proxies).check_grant(
-            &bases(&["msgraph://al@corp.example"]),
-            "Mail.ReadWrite",
-            "token",
-            "al@corp.example",
-        );
+        let addresses = graph(json!({
+            "mail": "alice@corp.example",
+            "proxyAddresses": ["SMTP:alice@corp.example", "SIP:al@corp.example"],
+        }));
+        assert_eq!(addresses, ["alice@corp.example", "alice@corp.example"]);
+        let check = judge(&Identity::Graph, Ok(addresses), "al@corp.example", || {
+            read(&[])
+        });
         assert!(check.refused, "a proxy address other than SMTP is taken");
 
-        let check = jmap(&["jane@example.com", "j@alias.example"]).check_grant(
-            &bases(&["jmap://others.example.com/jmap/session"]),
-            "",
-            "token",
+        let check = judge(
+            &jmap(),
+            read(&["jane@example.com"]),
             "bob@alias.example",
+            || read(&["jane@example.com", "j@alias.example"]),
         );
         assert!(check.refused, "an address no identity names is taken");
+
+        let check = judge(
+            &Identity::Mailbox,
+            read(&["alice@corp.example"]),
+            "sales@corp.example",
+            || Err(BridgeError::from("Forbidden")),
+        );
+        assert!(check.refused, "aliases unread are taken as none");
     }
 
+    /// The JMAP username is compared without case.
     #[test]
     fn the_same_address_in_another_case_is_taken() {
-        let session = jmap_session(json!({}), json!({}));
-        let mut client = Client::new(FakeServer::new(move |_| FakeResponse::json(200, &session)));
-
-        let check = client.check_grant(
-            &bases(&["jmap://api.example.com/jmap/session"]),
-            "",
-            "token",
+        let check = judge(
+            &jmap(),
+            read(&["jane@example.com"]),
             "Jane@Example.com",
+            unasked,
         );
 
         assert_eq!(check.signed_as.as_deref(), Some("jane@example.com"));
         assert!(!check.refused);
     }
 
+    /// A username with no `@` names no account: the grant passes.
     #[test]
     fn a_username_naming_no_address_refuses_nothing() {
-        let mut session = jmap_session(json!({}), json!({}));
-        session.username = "jane".into();
-        let mut client = Client::new(FakeServer::new(move |_| FakeResponse::json(200, &session)));
-
-        let check = client.check_grant(
-            &bases(&["jmap://api.example.org/jmap/session"]),
-            "",
-            "token",
-            "jane@example.org",
-        );
+        let check = judge(&jmap(), read(&["jane"]), "jane@example.org", unasked);
 
         assert_eq!(check, GrantCheck::default());
     }
 
+    /// Graph names the principal where the mailbox has no mail.
     #[test]
     fn graph_names_the_principal_where_it_has_no_mail() {
-        let mut client = Client::new(FakeServer::new(|request| {
-            assert_eq!(request.path, "/v1.0/me");
-            FakeResponse::json(
-                200,
-                &json!({ "id": "1", "mail": null, "userPrincipalName": "bob@corp.example" }),
-            )
+        let addresses = graph(json!({
+            "id": "1",
+            "mail": null,
+            "userPrincipalName": "bob@corp.example",
         }));
 
-        let check = client.check_grant(
-            &bases(&["msgraph://alice@corp.example"]),
-            "Calendars.ReadWrite",
-            "token",
+        let check = judge(
+            &Identity::Graph,
+            Ok(addresses),
             "alice@corp.example",
+            || read(&[]),
         );
 
         assert_eq!(check.signed_as.as_deref(), Some("bob@corp.example"));
         assert!(check.refused);
     }
 
+    /// A failed read leaves the grant unjudged.
     #[test]
     fn an_unreadable_address_refuses_nothing() {
-        let mut client = Client::new(FakeServer::new(|_| {
-            FakeResponse::json(403, &json!({ "error": { "code": 403 } }))
-        }));
+        let unread = Err(BridgeError {
+            status: Some(403),
+            ..BridgeError::from("Forbidden")
+        });
 
-        let check = client.check_grant(
-            &bases(&["msgraph://alice@corp.example"]),
-            "Contacts.ReadWrite",
-            "token",
-            "alice@corp.example",
-        );
+        let check = judge(&Identity::Graph, unread, "alice@corp.example", unasked);
 
         assert_eq!(check, GrantCheck::default());
     }

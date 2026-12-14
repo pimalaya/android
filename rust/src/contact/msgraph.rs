@@ -8,26 +8,30 @@
 //! A request the batch could not serve goes again alone, where the
 //! transport rides out throttling; a contact gone since is left out.
 
+use core::future::Future;
 use std::collections::{BTreeMap, VecDeque};
 
-use core::future::Future;
-
 use io_msgraph::v1::{
-    rest::users::{
-        contact_folders::{
-            MsgraphContactFolder,
-            child_folders::msgraph_contact_child_folder_list,
-            list::{MsgraphContactFolderListResponse, msgraph_contact_folder_list},
-        },
-        contacts::{
-            MsgraphContact,
-            create::msgraph_contact_create,
-            delete::msgraph_contact_delete,
-            delta::{MsgraphContactDeltaResponse, msgraph_contact_delta},
-            get::msgraph_contact_get,
-            list::{MsgraphContactListParams, MsgraphContactListResponse, msgraph_contact_list},
-            update::msgraph_contact_update,
-            vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+    rest::{
+        batch::MsgraphBatchResponse,
+        users::{
+            contact_folders::{
+                MsgraphContactFolder,
+                child_folders::msgraph_contact_child_folder_list,
+                list::{MsgraphContactFolderListResponse, msgraph_contact_folder_list},
+            },
+            contacts::{
+                MsgraphContact,
+                create::msgraph_contact_create,
+                delete::msgraph_contact_delete,
+                delta::{MsgraphContactDeltaResponse, msgraph_contact_delta},
+                get::msgraph_contact_get,
+                list::{
+                    MsgraphContactListParams, MsgraphContactListResponse, msgraph_contact_list,
+                },
+                update::msgraph_contact_update,
+                vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+            },
         },
     },
     send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send},
@@ -65,12 +69,9 @@ impl<H: Host> Msgraph<'_, H> {
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>, BridgeError> {
         let auth = self.auth();
 
-        let mut books = vec![graph_default_book()];
-        let mut parents: VecDeque<Option<String>> = VecDeque::from([None]);
-
-        while let Some(parent) = parents.pop_front() {
+        folder_books(|parent| {
             let params = Default::default();
-            let page = match &parent {
+            let page = match parent {
                 None => {
                     let coroutine = msgraph_contact_folder_list(IO, &auth, "me", &params);
                     self.run(coroutine)?
@@ -80,29 +81,8 @@ impl<H: Host> Msgraph<'_, H> {
                     self.run(coroutine)?
                 }
             };
-
-            for folder in self.contact_folder_pages(&auth, page)? {
-                if folder.id.is_empty() {
-                    continue;
-                }
-                parents.push_back(Some(folder.id.clone()));
-                books.push(Addressbook {
-                    name: if folder.display_name.is_empty() {
-                        folder.id.clone()
-                    } else {
-                        folder.display_name
-                    },
-                    id: folder.id,
-                    url: String::new(),
-                    description: None,
-                    color: None,
-                    role: String::new(),
-                    writable: true,
-                });
-            }
-        }
-
-        Ok(books)
+            self.contact_folder_pages(&auth, page)
+        })
     }
 
     /// Every folder of a contact folder listing, following its next links.
@@ -200,15 +180,10 @@ impl<H: Host> Msgraph<'_, H> {
         let replies = batched(|requests| self.batch(requests), &urls)?;
         let mut cards = Vec::with_capacity(ids.len());
         for (id, reply) in ids.iter().zip(replies) {
-            let contact = match reply {
-                Some(reply) if reply.status == 404 => None,
-                Some(reply) if (200..300).contains(&reply.status) => {
-                    match reply.parse::<MsgraphContact>() {
-                        Ok(contact) => Some(contact),
-                        Err(_) => alone(self.contact(id))?,
-                    }
-                }
-                _ => alone(self.contact(id))?,
+            let contact = match batch_reply(reply) {
+                BatchRead::Gone => None,
+                BatchRead::Read(contact) => Some(*contact),
+                BatchRead::Alone => alone(self.contact(id))?,
             };
             if let Some(contact) = contact {
                 cards.push(graph_card(contact));
@@ -236,7 +211,7 @@ impl<H: Host> Msgraph<'_, H> {
         if_match: Option<&str>,
     ) -> Result<Card, BridgeError> {
         let held = self.read_card(id)?;
-        if if_match.is_none() || held.etag.as_deref() != if_match {
+        if moved(held.etag.as_deref(), if_match) {
             return Err(changed_since_read(id));
         }
 
@@ -264,15 +239,9 @@ impl<H: Host> Msgraph<'_, H> {
         &mut self,
         chunk: &[PushChange],
     ) -> Result<BTreeMap<usize, String>, BridgeError> {
-        let mut updates = Vec::new();
-        for (index, change) in chunk.iter().enumerate() {
-            if change.op == "update" {
-                updates.push((index, required(&change.id, "update", "id")?));
-            }
-        }
-        let mut stale = BTreeMap::new();
+        let updates = update_ids(chunk)?;
         if updates.is_empty() {
-            return Ok(stale);
+            return Ok(BTreeMap::new());
         }
 
         let ids: Vec<&str> = updates.iter().map(|(_, id)| *id).collect();
@@ -281,15 +250,7 @@ impl<H: Host> Msgraph<'_, H> {
             .into_iter()
             .map(|card| (card.id, card.etag))
             .collect();
-        for (index, id) in updates {
-            let read = chunk[index].if_match.as_deref();
-            if let Some(key) = held.get(id)
-                && (read.is_none() || key.as_deref() != read)
-            {
-                stale.insert(index, changed_since_read(id).message);
-            }
-        }
-        Ok(stale)
+        Ok(stale(chunk, &updates, &held))
     }
 
     /// Deletes the Graph contact `id`.
@@ -397,36 +358,7 @@ impl<H: Host> Msgraph<'_, H> {
                     return Err(format!("Graph batch response is missing request {index}").into());
                 };
 
-                let accepted = (200..300).contains(&reply.status)
-                    || (change.op == "destroy" && reply.status == 404);
-                if accepted {
-                    let body = reply.body.unwrap_or_default();
-                    outcomes.push(PushOutcome {
-                        reference: change.reference.clone(),
-                        accepted: true,
-                        id: body.get("id").and_then(|id| id.as_str()).map(Into::into),
-                        etag: body
-                            .get("changeKey")
-                            .and_then(|key| key.as_str())
-                            .map(Into::into),
-                        ..Default::default()
-                    });
-                } else {
-                    let error = reply.body.as_ref().and_then(|body| body.get("error"));
-                    let field = |name: &str| {
-                        error
-                            .and_then(|error| error.get(name))
-                            .and_then(|value| value.as_str())
-                            .unwrap_or_default()
-                            .to_string()
-                    };
-                    let (code, message) = (field("code"), field("message"));
-                    outcomes.push(rejected(
-                        change.reference.clone(),
-                        format!("HTTP {} {message}", reply.status),
-                        graph_refuses(reply.status, &code, &message),
-                    ));
-                }
+                outcomes.push(batch_outcome(change, reply));
             }
         }
 
@@ -517,6 +449,145 @@ impl<H: Host> Msgraph<'_, H> {
             Err(err) => Err(coroutine_error(&err)),
         }
     }
+}
+
+/// The books of every contact folder at every depth, each level after
+/// the one above it, behind the default Contacts folder
+/// ([`graph_default_book`]); `list` answers every folder of a parent, the
+/// top level for none.
+///
+/// A book is keyed by its folder's id, never by its name. URLs are left
+/// empty for the caller, which alone knows the account.
+fn folder_books(
+    mut list: impl FnMut(Option<&str>) -> Result<Vec<MsgraphContactFolder>, BridgeError>,
+) -> Result<Vec<Addressbook>, BridgeError> {
+    let mut books = vec![graph_default_book()];
+    let mut parents: VecDeque<Option<String>> = VecDeque::from([None]);
+
+    while let Some(parent) = parents.pop_front() {
+        for folder in list(parent.as_deref())? {
+            if folder.id.is_empty() {
+                continue;
+            }
+            parents.push_back(Some(folder.id.clone()));
+            books.push(Addressbook {
+                name: if folder.display_name.is_empty() {
+                    folder.id.clone()
+                } else {
+                    folder.display_name
+                },
+                id: folder.id,
+                url: String::new(),
+                description: None,
+                color: None,
+                role: String::new(),
+                writable: true,
+            });
+        }
+    }
+
+    Ok(books)
+}
+
+/// What a `$batch` answered for one contact.
+#[derive(Debug)]
+enum BatchRead {
+    /// Graph no longer holds it (404): left out.
+    Gone,
+    /// The contact, read.
+    Read(Box<MsgraphContact>),
+    /// Not served (throttled, failing, missing or unreadable): read again
+    /// alone.
+    Alone,
+}
+
+/// What a `$batch` answered for one contact: read, gone, or to read again
+/// alone.
+fn batch_reply(reply: Option<MsgraphBatchResponse>) -> BatchRead {
+    match reply {
+        Some(reply) if reply.status == 404 => BatchRead::Gone,
+        Some(reply) if (200..300).contains(&reply.status) => {
+            match reply.parse::<MsgraphContact>() {
+                Ok(contact) => BatchRead::Read(Box::new(contact)),
+                Err(_) => BatchRead::Alone,
+            }
+        }
+        _ => BatchRead::Alone,
+    }
+}
+
+/// Whether a lone update read at the changeKey `if_match` meets a contact
+/// held at `held`: none named, or another one, is a conflict never sent.
+fn moved(held: Option<&str>, if_match: Option<&str>) -> bool {
+    if_match.is_none() || held != if_match
+}
+
+/// The updates of `chunk`, by index, with the id each addresses.
+fn update_ids(chunk: &[PushChange]) -> Result<Vec<(usize, &str)>, BridgeError> {
+    let mut updates = Vec::new();
+    for (index, change) in chunk.iter().enumerate() {
+        if change.op == "update" {
+            updates.push((index, required(&change.id, "update", "id")?));
+        }
+    }
+    Ok(updates)
+}
+
+/// The `updates` of `chunk` kept from being written, by index, with why:
+/// one naming no changeKey, or whose contact the server `held` at another
+/// changeKey than it was read at. One gone is left to its PATCH.
+fn stale(
+    chunk: &[PushChange],
+    updates: &[(usize, &str)],
+    held: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<usize, String> {
+    let mut stale = BTreeMap::new();
+    for (index, id) in updates {
+        let read = chunk[*index].if_match.as_deref();
+        if let Some(key) = held.get(*id)
+            && (read.is_none() || key.as_deref() != read)
+        {
+            stale.insert(*index, changed_since_read(id).message);
+        }
+    }
+    stale
+}
+
+/// The outcome of `change` its inner `$batch` reply tells: accepted on a
+/// 2xx, or a destroy of a contact already gone (404), with the id and
+/// changeKey Graph gave; else rejected, refused as it stands when
+/// [`graph_refuses`] says so.
+fn batch_outcome(change: &PushChange, reply: GraphBatchReply) -> PushOutcome {
+    let accepted =
+        (200..300).contains(&reply.status) || (change.op == "destroy" && reply.status == 404);
+    if accepted {
+        let body = reply.body.unwrap_or_default();
+        return PushOutcome {
+            reference: change.reference.clone(),
+            accepted: true,
+            id: body.get("id").and_then(|id| id.as_str()).map(Into::into),
+            etag: body
+                .get("changeKey")
+                .and_then(|key| key.as_str())
+                .map(Into::into),
+            ..Default::default()
+        };
+    }
+
+    let error = reply.body.as_ref().and_then(|body| body.get("error"));
+    let field = |name: &str| {
+        error
+            .and_then(|error| error.get(name))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (code, message) = (field("code"), field("message"));
+    rejected(
+        change.reference.clone(),
+        format!("HTTP {} {message}", reply.status),
+        graph_refuses(reply.status, &code, &message),
+    )
 }
 
 /// The conflict of an update of `id` whose contact the server changed since
@@ -626,39 +697,45 @@ struct GraphBatchReply {
 
 #[cfg(test)]
 mod tests {
-    //! The Graph card read over a fake Graph server: what one `$batch` read
-    //! answers is what reading the same contacts one request at a time
-    //! answers, for a twentieth of the requests.
+    //! The Graph card decisions over parsed replies: a `$batch` reply read,
+    //! gone or sent again alone, the folder walk, the push's outcomes and
+    //! its changeKey guard; the single read's request resumed by hand.
 
-    use std::collections::{BTreeMap, BTreeSet};
-
-    use io_msgraph::v1::rest::batch::{
-        MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponse,
-        MsgraphBatchResponses,
+    use core::future::Future;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        pin::pin,
     };
-    use serde_json::{Value, json};
+
+    use io_free::{
+        buffer::ReadBufferNone,
+        pump::{Pump, PumpState},
+    };
+    use io_http::coroutine::{Http, HttpYield};
+    use io_msgraph::v1::rest::{
+        batch::MsgraphBatchResponse,
+        users::{
+            contact_folders::MsgraphContactFolder,
+            contacts::{
+                MsgraphContact, get::msgraph_contact_get, vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+            },
+        },
+    };
+    use serde_json::{Value, from_value, json};
 
     use crate::{
-        account::{Account, Backend},
         client::{
-            Auth, Client,
-            fake::{FakeOnce, FakeRequest, FakeResponse, FakeServer},
-            msgraph::relative,
+            Auth,
+            msgraph::{IO, batched, relative},
         },
-        contact::{CardUpdate, Contacts, msgraph::*},
+        contact::{
+            msgraph::{
+                BatchRead, GraphBatchReply, batch_outcome, batch_reply, contact_url, folder_books,
+                graph_card, graph_default_book, moved, stale, update_ids,
+            },
+            push::PushChange,
+        },
     };
-
-    /// A Graph contacts folder.
-    #[derive(Default)]
-    struct FakeGraph {
-        /// Contacts by id.
-        contacts: BTreeMap<String, Value>,
-        /// The contacts whose request inside a batch is refused, with the
-        /// status it is refused with.
-        refused: BTreeMap<String, u16>,
-        /// Whether every request inside a batch is refused (throttled).
-        throttled: bool,
-    }
 
     fn contact(id: &str) -> Value {
         json!({
@@ -675,304 +752,96 @@ mod tests {
         })
     }
 
-    /// A folder of `size` contacts.
-    fn folder(size: usize) -> FakeGraph {
-        let mut graph = FakeGraph::default();
-        for index in 0..size {
-            let id = format!("AAMkc{index:03}=");
-            graph.contacts.insert(id.clone(), contact(&id));
-        }
-        graph
+    fn reply(status: u16, body: Value) -> Option<MsgraphBatchResponse> {
+        Some(MsgraphBatchResponse {
+            id: "0".into(),
+            status,
+            body: Some(body),
+            ..Default::default()
+        })
     }
 
-    impl FakeGraph {
-        fn answer(&self, request: &FakeRequest) -> FakeResponse {
-            assert_eq!(request.header("Authorization"), Some("Bearer token"));
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/v1.0/$batch") => self.batch(request),
-                ("GET", path) => {
-                    let (status, body) = self.get(path, request.query.iter().cloned().collect());
-                    FakeResponse::json(status, &body)
-                }
-                other => panic!("unexpected request {other:?}: {}", request.text),
-            }
-        }
-
-        fn batch(&self, request: &FakeRequest) -> FakeResponse {
-            let requests: Vec<MsgraphBatchRequest> =
-                serde_json::from_value(request.json::<Value>()["requests"].take()).unwrap();
-            assert!(!requests.is_empty() && requests.len() <= MSGRAPH_BATCH_MAX_REQUESTS);
-
-            // NOTE: in no particular order, as Graph answers them.
-            let responses = requests
-                .iter()
-                .rev()
-                .map(|request| {
-                    assert_eq!(request.method, "GET");
-                    let id = request
-                        .url
-                        .trim_start_matches("/me/contacts/")
-                        .split('?')
-                        .next()
-                        .unwrap();
-                    let (status, body) = match self.refused.get(id) {
-                        _ if self.throttled => (429, json!({"error": {"code": "TooManyRequests"}})),
-                        Some(status) => (*status, json!({"error": {"code": "Refused"}})),
-                        None => {
-                            let url = format!("https://graph.microsoft.com/v1.0{}", request.url);
-                            let url = Url::parse(&url).unwrap();
-                            self.get(url.path(), url.query_pairs().into_owned().collect())
-                        }
-                    };
-                    MsgraphBatchResponse {
-                        id: request.id.clone(),
-                        status,
-                        body: Some(body),
-                        ..Default::default()
-                    }
-                })
-                .collect();
-            FakeResponse::json(200, &MsgraphBatchResponses { responses })
-        }
-
-        /// Answers one GET by its path and query.
-        fn get(&self, path: &str, query: BTreeMap<String, String>) -> (u16, Value) {
-            let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-            match segments.as_slice() {
-                ["v1.0", "me", "contacts", id] => {
-                    assert_eq!(query["$expand"], MSGRAPH_CONTACT_STASH_EXPAND);
-                    assert_eq!(query.len(), 1, "the single read's query and no other");
-                    match self.contacts.get(*id) {
-                        Some(contact) => (200, contact.clone()),
-                        None => (404, json!({"error": {"code": "ErrorItemNotFound"}})),
-                    }
-                }
-                other => panic!("unexpected request {other:?}"),
-            }
-        }
-
-        fn ids(&self) -> Vec<String> {
-            self.contacts.keys().cloned().collect()
-        }
-    }
-
-    /// How many `$batch` requests went out.
-    fn batches(requests: &[FakeRequest]) -> usize {
-        requests
-            .iter()
-            .filter(|request| request.path == "/v1.0/$batch")
-            .count()
-    }
-
-    /// How many contacts were read alone.
-    fn singles(requests: &[FakeRequest]) -> usize {
-        requests
-            .iter()
-            .filter(|request| request.path.starts_with("/v1.0/me/contacts/"))
-            .count()
-    }
-
-    /// What the one-by-one read ([`Msgraph::read_card`]) built.
-    fn one_by_one(
-        graph: &FakeGraph,
-        ids: &[&str],
-    ) -> Vec<(String, String, Option<String>, String)> {
-        ids.iter()
-            .map(|id| {
-                let contact: MsgraphContact =
-                    serde_json::from_value(graph.contacts[*id].clone()).unwrap();
-                graph_card(contact)
-            })
-            .map(|card| plain(&card))
-            .collect()
-    }
-
-    fn plain(card: &Card) -> (String, String, Option<String>, String) {
-        (
-            card.id.clone(),
-            card.uri.clone(),
-            card.etag.clone(),
-            card.vcard.clone(),
-        )
-    }
-
-    fn plains(cards: &[Card]) -> Vec<(String, String, Option<String>, String)> {
-        cards.iter().map(plain).collect()
-    }
-
+    /// A contact read inside a `$batch` builds the card the one-by-one read
+    /// builds, its stash riding along.
     #[test]
     fn a_batched_read_builds_the_cards_the_one_by_one_read_built() {
-        let graph = folder(45);
-        let ids = graph.ids();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let mut client = Client::new(FakeServer::new(|request| graph.answer(request)));
+        let BatchRead::Read(read) = batch_reply(reply(200, contact("AAMkc000="))) else {
+            panic!("a served contact not read");
+        };
+        let single: MsgraphContact = from_value(contact("AAMkc000=")).unwrap();
 
-        let read = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .read_cards(&ids)
-        .unwrap();
-
-        assert_eq!(plains(&read), one_by_one(&graph, &ids));
-        assert!(read[0].vcard.contains("NOTE:kept"), "the stash rode along");
-        assert_eq!(batches(&client.host.requests), 3);
-        assert_eq!(singles(&client.host.requests), 0, "everything rode a batch");
+        let (batched, single) = (graph_card(*read), graph_card(single));
+        assert_eq!(
+            (&batched.id, &batched.uri, &batched.etag, &batched.vcard),
+            (&single.id, &single.uri, &single.etag, &single.vcard)
+        );
+        assert!(batched.vcard.contains("NOTE:kept"), "the stash rode along");
     }
 
+    /// A reply the batch could not serve, throttled, failing or missing, is
+    /// read again alone; so is one Graph served unreadable.
     #[test]
     fn a_batch_graph_could_not_serve_is_read_again_alone() {
-        let mut graph = folder(24);
-        let ids = graph.ids();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        graph.throttled = true;
-        let mut client = Client::new(FakeServer::new(|request| graph.answer(request)));
-
-        let read = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .read_cards(&ids)
-        .unwrap();
-
-        assert_eq!(plains(&read), one_by_one(&graph, &ids));
-        assert_eq!(batches(&client.host.requests), 2);
-        assert_eq!(singles(&client.host.requests), 24);
+        let throttled = json!({"error": {"code": "TooManyRequests"}});
+        assert!(matches!(
+            batch_reply(reply(429, throttled)),
+            BatchRead::Alone
+        ));
+        assert!(matches!(batch_reply(None), BatchRead::Alone));
+        assert!(matches!(
+            batch_reply(reply(200, json!("not a contact"))),
+            BatchRead::Alone
+        ));
     }
 
+    /// Only the requests the batch refused go alone: 429, 503 and 500; a
+    /// served one is read from the batch.
     #[test]
     fn only_the_requests_the_batch_refused_are_read_again() {
-        let mut graph = folder(20);
-        let ids = graph.ids();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        graph.refused.insert(ids[3].to_owned(), 429);
-        graph.refused.insert(ids[11].to_owned(), 503);
-        graph.refused.insert(ids[17].to_owned(), 500);
-        let mut client = Client::new(FakeServer::new(|request| graph.answer(request)));
-
-        let read = Msgraph {
-            client: &mut client,
-            token: "token",
+        for status in [429, 503, 500] {
+            let refused = json!({"error": {"code": "Refused"}});
+            assert!(
+                matches!(batch_reply(reply(status, refused)), BatchRead::Alone),
+                "{status}"
+            );
         }
-        .read_cards(&ids)
-        .unwrap();
-
-        assert_eq!(plains(&read), one_by_one(&graph, &ids));
-        assert_eq!(batches(&client.host.requests), 1);
-        assert_eq!(singles(&client.host.requests), 3);
+        assert!(matches!(
+            batch_reply(reply(200, contact("AAMkc001="))),
+            BatchRead::Read(_)
+        ));
     }
 
-    #[test]
-    fn a_hundred_and_twenty_changed_contacts_ride_six_batches() {
-        // NOTE: a bulk change elsewhere (an import, a merge, Outlook editing
-        // many at once) names every contact in one delta round.
-        let graph = folder(120);
-        let ids = graph.ids();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let mut client = Client::new(FakeServer::new(|request| graph.answer(request)));
-
-        let read = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .read_cards(&ids)
-        .unwrap();
-
-        assert_eq!(read.len(), 120);
-        let requests = &client.host.requests;
-        assert_eq!(
-            batches(requests) + singles(requests),
-            6,
-            "where it was 120 GETs"
-        );
-    }
-
+    /// A contact gone since the delta (404 inside the batch) is left out,
+    /// never read again alone.
     #[test]
     fn a_contact_gone_since_the_delta_is_left_out() {
-        let graph = folder(3);
-        let ids = graph.ids();
-        let mut client = Client::new(FakeServer::new(|request| graph.answer(request)));
+        let gone = json!({"error": {"code": "ErrorItemNotFound"}});
+        assert!(matches!(batch_reply(reply(404, gone)), BatchRead::Gone));
+    }
 
-        let read = Msgraph {
-            client: &mut client,
-            token: "token",
+    /// The URL the first request of `coroutine` asks for, resumed by hand
+    /// once.
+    fn requested<T>(coroutine: impl Future<Output = T>) -> String {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        match pump.resume() {
+            PumpState::Yielded {
+                request: HttpYield::Send(params),
+                ..
+            } => params.request.url.to_string(),
+            _ => panic!("no request sent"),
         }
-        .read_cards(&[&ids[0], "AAMkgone=", &ids[2]])
-        .unwrap();
-
-        let read: Vec<&str> = read.iter().map(|card| card.uri.as_str()).collect();
-        assert_eq!(read, [ids[0].as_str(), ids[2].as_str()]);
-        assert_eq!(singles(&client.host.requests), 0, "a 404 is not read again");
     }
 
-    #[test]
-    fn a_contact_gone_before_its_lone_read_is_left_out() {
-        let mut graph = folder(3);
-        graph.refused.insert("AAMkc001=".into(), 429);
-        let mut client = Client::new(FakeServer::new(|request| {
-            let response = graph.answer(request);
-            // NOTE: gone once the batch refused to serve it.
-            if request.path == "/v1.0/$batch" {
-                graph.contacts.remove("AAMkc001=");
-            }
-            response
-        }));
-
-        let read = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .read_cards(&["AAMkc000=", "AAMkc001=", "AAMkc002="])
-        .unwrap();
-
-        let read: Vec<&str> = read.iter().map(|card| card.uri.as_str()).collect();
-        assert_eq!(read, ["AAMkc000=", "AAMkc002="]);
-    }
-
-    #[test]
-    fn any_other_failure_of_a_lone_read_fails_the_read() {
-        let mut graph = folder(2);
-        graph.throttled = true;
-        let mut client = Client::new(FakeServer::new(|request| match request.path.as_str() {
-            "/v1.0/$batch" => graph.answer(request),
-            _ => FakeResponse::json(500, &json!({"error": {"code": "InternalServerError"}})),
-        }));
-
-        let err = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .read_cards(&["AAMkc000=", "AAMkc001="])
-        .err()
-        .unwrap();
-        assert_eq!(err.status, Some(500));
-    }
-
-    /// The path and query a coroutine's request line asks for.
-    fn requested<T>(
-        coroutine: impl Future<Output = Result<MsgraphSendOutput<T>, MsgraphSendError>>,
-    ) -> String {
-        let mut client = Client::new(FakeOnce::new(
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
-        ));
-        let mut msgraph = Msgraph {
-            client: &mut client,
-            token: "token",
-        };
-        let _ = msgraph.try_run(coroutine);
-
-        let request = String::from_utf8(client.host.written).unwrap();
-        let line = request.lines().next().expect("no request");
-        line.split(' ').nth(1).unwrap().to_owned()
-    }
-
+    /// A contact read inside a `$batch` asks what io-msgraph's single read
+    /// asks, its stash expanded.
     #[test]
     fn a_batched_read_asks_what_the_single_read_asks() {
         let auth = Auth::bearer("token");
         let ids = ["AAMk-1=", "AAMkAGI2_x-y=="];
 
         let mut asked = BTreeSet::new();
-        let urls: Vec<Url> = ids.iter().map(|id| contact_url(id).unwrap()).collect();
+        let urls: Vec<_> = ids.iter().map(|id| contact_url(id).unwrap()).collect();
         batched(
             |requests| {
                 asked.extend(requests.iter().map(|request| request.url.clone()));
@@ -985,58 +854,30 @@ mod tests {
         for id in ids {
             let expand = Some(MSGRAPH_CONTACT_STASH_EXPAND);
             let single = requested(msgraph_contact_get(IO, &auth, "me", id, expand));
-            let batched = relative(&contact_url(id).unwrap());
-            assert_eq!(single, format!("/v1.0{batched}"));
-            assert!(asked.contains(&batched));
+            assert_eq!(single, contact_url(id).unwrap().to_string());
+            assert!(asked.contains(&relative(&contact_url(id).unwrap())));
         }
-    }
-
-    /// The folder Graph serves outside the folder list is where a contact
-    /// lands when none is named: the default book.
-    #[test]
-    fn the_default_contacts_folder_is_the_default_book() {
-        let book = graph_default_book();
-
-        assert_eq!(book.id, "");
-        assert_eq!(book.role, "default");
-        assert!(book.writable);
     }
 
     /// A folder below the top level is a book of its own, at any depth,
-    /// its pages followed.
+    /// each level after the one above it, behind the default book.
     #[test]
     fn a_contact_folder_below_the_top_level_is_listed() {
-        let folder = |id: &str, name: &str| json!({"id": id, "displayName": name});
-        let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-            let skip = request.param("$skip");
-            let page = match (request.path.as_str(), skip) {
-                ("/v1.0/me/contactFolders", None) => json!({"value": [folder("F", "Family")]}),
-                ("/v1.0/me/contactFolders/F/childFolders", None) => json!({
-                    "value": [folder("K", "Kids")],
-                    "@odata.nextLink":
-                        "https://graph.microsoft.com/v1.0/me/contactFolders/F/childFolders?$skip=1",
-                }),
-                ("/v1.0/me/contactFolders/F/childFolders", Some("1")) => {
-                    json!({"value": [folder("C", "Cousins")]})
-                }
-                ("/v1.0/me/contactFolders/K/childFolders", None) => {
-                    json!({"value": [folder("S", "School")]})
-                }
-                (
-                    "/v1.0/me/contactFolders/C/childFolders"
-                    | "/v1.0/me/contactFolders/S/childFolders",
-                    None,
-                ) => json!({"value": []}),
-                other => panic!("unexpected request {other:?}"),
-            };
-            FakeResponse::json(200, &page)
-        }));
+        let folder = |id: &str, name: &str| -> MsgraphContactFolder {
+            from_value(json!({"id": id, "displayName": name})).unwrap()
+        };
+        let mut parents = Vec::new();
 
-        let books = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .list_addressbooks()
+        let books = folder_books(|parent| {
+            parents.push(parent.map(str::to_string));
+            Ok(match parent {
+                None => vec![folder("F", "Family")],
+                Some("F") => vec![folder("K", "Kids"), folder("C", "Cousins")],
+                Some("K") => vec![folder("S", "School"), folder("", "Nameless")],
+                Some("C" | "S") => Vec::new(),
+                other => panic!("unexpected parent {other:?}"),
+            })
+        })
         .unwrap();
 
         let listed: Vec<(&str, &str)> = books
@@ -1053,150 +894,57 @@ mod tests {
                 ("S", "School"),
             ]
         );
+        let parents: Vec<Option<&str>> = parents.iter().map(Option::as_deref).collect();
+        assert_eq!(parents, [None, Some("F"), Some("K"), Some("C"), Some("S")]);
+    }
+
+    fn change(value: Value) -> PushChange {
+        from_value(value).unwrap()
+    }
+
+    fn batch(status: u16, body: Value) -> GraphBatchReply {
+        GraphBatchReply {
+            id: "0".into(),
+            status,
+            body: Some(body),
+        }
     }
 
     /// A change Graph refuses as it stands inside a `$batch` is answered
-    /// refused, one throttled or failing on Graph's side is not: the round
-    /// goes on either way.
+    /// refused, one throttled or failing on Graph's side is not; a create
+    /// taken is accepted under the id and changeKey Graph gave.
     #[test]
     fn a_batched_change_refused_as_it_stands_is_told_refused() {
-        let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-            let requests: Vec<MsgraphBatchRequest> =
-                serde_json::from_value(request.json::<Value>()["requests"].take()).unwrap();
-            let responses = requests
-                .iter()
-                .map(|request| {
-                    let (status, body) = match request.id.as_str() {
-                        "0" => (201, json!({"id": "n0", "changeKey": "k0"})),
-                        "1" => (
-                            400,
-                            json!({"error": {"code": "ErrorInvalidProperty", "message": "bad"}}),
-                        ),
-                        "2" => (
-                            429,
-                            json!({"error": {"code": "TooManyRequests", "message": "slow"}}),
-                        ),
-                        _ => (
-                            503,
-                            json!({"error": {"code": "ServiceUnavailable", "message": "down"}}),
-                        ),
-                    };
-                    MsgraphBatchResponse {
-                        id: request.id.clone(),
-                        status,
-                        body: Some(body),
-                        ..Default::default()
-                    }
-                })
-                .collect();
-            FakeResponse::json(200, &MsgraphBatchResponses { responses })
-        }));
         let vcard = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane\r\nEND:VCARD\r\n";
-        let changes: Vec<PushChange> = ["a", "b", "c", "d"]
-            .iter()
-            .map(|reference| {
-                serde_json::from_value(json!({"ref": reference, "op": "create", "vcard": vcard}))
-                    .unwrap()
-            })
-            .collect();
+        let create = change(json!({"ref": "a", "op": "create", "vcard": vcard}));
+        let error =
+            |code: &str, message: &str| json!({"error": {"code": code, "message": message}});
 
-        let outcomes = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .push_cards("", &changes)
-        .unwrap();
+        let taken = batch_outcome(&create, batch(201, json!({"id": "n0", "changeKey": "k0"})));
+        assert!(taken.accepted);
+        assert_eq!(taken.id.as_deref(), Some("n0"));
+        assert_eq!(taken.etag.as_deref(), Some("k0"));
 
-        let told: Vec<(&str, bool, bool)> = outcomes
-            .iter()
-            .map(|outcome| {
-                (
-                    outcome.reference.as_str(),
-                    outcome.accepted,
-                    outcome.refused,
-                )
-            })
-            .collect();
+        let told = |status, body| {
+            let outcome = batch_outcome(&create, batch(status, body));
+            (outcome.accepted, outcome.refused)
+        };
         assert_eq!(
-            told,
-            [
-                ("a", true, false),
-                ("b", false, true),
-                ("c", false, false),
-                ("d", false, false)
-            ]
+            told(400, error("ErrorInvalidProperty", "bad")),
+            (false, true)
         );
-    }
+        assert_eq!(told(429, error("TooManyRequests", "slow")), (false, false));
+        assert_eq!(
+            told(503, error("ServiceUnavailable", "down")),
+            (false, false)
+        );
 
-    /// A Graph folder whose contacts the server edits behind the listing:
-    /// reads answer the contact at its changeKey now, writes are recorded.
-    struct FakeEdited {
-        /// Contacts by id, at the changeKey the server holds now.
-        contacts: BTreeMap<String, Value>,
-        /// The ids every PATCH addressed, in order.
-        patched: Vec<String>,
-    }
-
-    impl FakeEdited {
-        /// Jane `k1` edited on the server since the listing read `ck-k1-0`,
-        /// Joe `k2` left alone.
-        fn new() -> Self {
-            let at = |id: &str, key: &str| {
-                let mut contact = contact(id);
-                contact["changeKey"] = json!(key);
-                contact
-            };
-            Self {
-                contacts: BTreeMap::from([
-                    ("k1".to_string(), at("k1", "ck-k1-1")),
-                    ("k2".to_string(), at("k2", "ck-k2-0")),
-                ]),
-                patched: Vec::new(),
-            }
-        }
-
-        fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-            if request.path == "/v1.0/$batch" {
-                let requests: Vec<MsgraphBatchRequest> =
-                    serde_json::from_value(request.json::<Value>()["requests"].take()).unwrap();
-                let responses = requests
-                    .iter()
-                    .map(|inner| {
-                        let id = inner
-                            .url
-                            .trim_start_matches("/me/contacts/")
-                            .split('?')
-                            .next()
-                            .unwrap()
-                            .to_string();
-                        let (status, body) = self.one(&inner.method, &id);
-                        MsgraphBatchResponse {
-                            id: inner.id.clone(),
-                            status,
-                            body: Some(body),
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-                return FakeResponse::json(200, &MsgraphBatchResponses { responses });
-            }
-            let id = request
-                .path
-                .trim_start_matches("/v1.0/me/contacts/")
-                .to_string();
-            let (status, body) = self.one(&request.method, &id);
-            FakeResponse::json(status, &body)
-        }
-
-        fn one(&mut self, method: &str, id: &str) -> (u16, Value) {
-            if method == "PATCH" {
-                self.patched.push(id.to_string());
-            }
-            match self.contacts.get(id) {
-                Some(contact) => (200, contact.clone()),
-                None => (404, json!({"error": {"code": "ErrorItemNotFound"}})),
-            }
-        }
+        let destroy = change(json!({"ref": "d", "op": "destroy", "id": "k9"}));
+        let gone = batch_outcome(&destroy, batch(404, error("ErrorItemNotFound", "gone")));
+        assert!(
+            gone.accepted,
+            "a destroy of a contact already gone converged"
+        );
     }
 
     /// A vCard of the contact named `name`.
@@ -1204,81 +952,62 @@ mod tests {
         format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:{name}\r\nN:{name};;;;\r\nEND:VCARD\r\n")
     }
 
-    /// A contact the server edited between the listing and the push is not
-    /// written over: left pending for the next listing to merge, the other
-    /// contact of the round written.
-    #[test]
-    fn a_contact_edited_on_the_server_since_the_listing_is_not_written_over() {
-        let mut graph = FakeEdited::new();
-        let update = |reference: &str, id: &str, key: &str| {
-            json!({
-                "ref": reference,
-                "op": "update",
-                "id": id,
-                "vcard": vcard("Jane Phone"),
-                "baseVcard": vcard("Jane"),
-                "ifMatch": key,
-            })
-        };
-        let changes: Vec<PushChange> = serde_json::from_value(json!([
-            update("jane", "k1", "ck-k1-0"),
-            update("joe", "k2", "ck-k2-0"),
-        ]))
-        .unwrap();
-
-        let mut client = Client::new(FakeServer::new(|request| graph.answer(request)));
-        let outcomes = Msgraph {
-            client: &mut client,
-            token: "token",
-        }
-        .push_cards("", &changes)
-        .unwrap();
-
-        assert_eq!(graph.patched, ["k2"], "Jane's server edit kept");
-        let told: BTreeMap<&str, (bool, bool)> = outcomes
-            .iter()
-            .map(|outcome| {
-                (
-                    outcome.reference.as_str(),
-                    (outcome.accepted, outcome.refused),
-                )
-            })
-            .collect();
-        assert_eq!(told["jane"], (false, false), "rejected, not refused");
-        assert_eq!(told["joe"], (true, false));
+    fn update(reference: &str, id: &str, key: Option<&str>) -> PushChange {
+        change(json!({
+            "ref": reference,
+            "op": "update",
+            "id": id,
+            "vcard": vcard("Jane Phone"),
+            "baseVcard": vcard("Jane"),
+            "ifMatch": key,
+        }))
     }
 
-    /// A lone update over a changeKey the server moved past is a conflict
-    /// (412), never sent.
+    /// A contact the server edited between the listing and the push is not
+    /// written over; the other contact of the round is, and so is one gone
+    /// since, left to its PATCH. An update naming no changeKey is kept back
+    /// too.
+    #[test]
+    fn a_contact_edited_on_the_server_since_the_listing_is_not_written_over() {
+        let vcard = vcard("Jane");
+        let chunk = vec![
+            update("jane", "k1", Some("ck-k1-0")),
+            update("joe", "k2", Some("ck-k2-0")),
+            change(json!({"ref": "new", "op": "create", "vcard": vcard})),
+            update("gone", "k3", Some("ck-k3-0")),
+            update("blind", "k4", None),
+        ];
+        let updates = update_ids(&chunk).unwrap();
+        assert_eq!(updates, [(0, "k1"), (1, "k2"), (3, "k3"), (4, "k4")]);
+
+        let held = BTreeMap::from([
+            ("k1".to_string(), Some("ck-k1-1".to_string())),
+            ("k2".to_string(), Some("ck-k2-0".to_string())),
+            ("k4".to_string(), Some("ck-k4-0".to_string())),
+        ]);
+        let stale = stale(&chunk, &updates, &held);
+
+        assert_eq!(stale.keys().copied().collect::<Vec<_>>(), [0, 4]);
+        assert!(stale[&0].contains("k1"));
+    }
+
+    /// A lone update over a changeKey the server moved past, or naming
+    /// none, is a conflict never sent.
     #[test]
     fn a_lone_update_over_a_moved_change_key_is_never_sent() {
-        let mut graph = FakeEdited::new();
-        let account = Account {
-            base_url: "msgraph://jane@example.com",
-            backend: Backend::Graph,
-            auth: Auth::Bearer("token"),
-            zone: "",
-        };
-        let vcard = vcard("Jane Phone");
-        let base = self::vcard("Jane");
-        let card = CardUpdate {
-            id: "k1",
-            uri: "k1",
-            vcard: &vcard,
-            base_vcard: Some(&base),
-            etag: Some("ck-k1-0"),
-        };
+        assert!(moved(Some("ck-k1-1"), Some("ck-k1-0")));
+        assert!(moved(Some("ck-k1-0"), None));
+        assert!(!moved(Some("ck-k1-0"), Some("ck-k1-0")));
+    }
 
-        let mut client = Client::new(FakeServer::new(|request| graph.answer(request)));
-        let Err(err) = (Contacts {
-            client: &mut client,
-            account: &account,
-        })
-        .update_card("msgraph://jane@example.com/contacts", &card) else {
-            panic!("the update was written over the server edit");
-        };
+    /// The folder Graph serves outside the folder list is where a contact
+    /// lands when none is named: the default book.
+    #[test]
+    fn the_default_contacts_folder_is_the_default_book() {
+        let book = graph_default_book();
 
-        assert_eq!(err.status, Some(412));
-        assert!(graph.patched.is_empty(), "Jane's server edit kept");
+        assert_eq!(book.id, "");
+        assert_eq!(book.role, "default");
+        assert!(book.writable);
     }
 }

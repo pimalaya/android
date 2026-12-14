@@ -6,10 +6,16 @@
 //! The session and [`JmapCalls`] are [`crate::client::jmap`]'s; the account
 //! step and the pool run its deltas share are [`crate::mail::jmap_step`]'s.
 
-use core::future::Future;
+mod send;
+
+use core::{future::Future, pin::pin};
 
 use std::{collections::BTreeMap, path::Path};
 
+use io_free::{
+    driver::{CoroutineState, Driver},
+    io::Io,
+};
 use io_jmap::{
     rfc8620::{
         blob_upload::jmap_blob_upload,
@@ -44,6 +50,7 @@ use io_pimdir::summary::{
     PimdirSummary,
     mail::{PimdirMailSummary, derive_meta},
 };
+use log::warn;
 use secrecy::SecretString;
 use url::Url;
 
@@ -56,6 +63,7 @@ use crate::{
     mail::{
         Mailbox, SendFailure,
         compose::Composed,
+        jmap::send::{JmapSendAsk, JmapSendCall, JmapSendReply, jmap_send},
         jmap_step::{JmapDelta, JmapRun, Sources},
         listing::{
             Floor, Listing, MailPage, MailRequest, Named, RECEIVED_MARGIN_DAYS, Scope, flags, utc,
@@ -149,21 +157,7 @@ impl<H: Host> Jmap<'_, H> {
         };
 
         let limit = page_size(&session);
-        let filter = JmapEmailFilter {
-            in_mailbox: Some(mailbox_id.to_string()),
-            after: scope
-                .received_since(RECEIVED_MARGIN_DAYS)
-                .map(|since| since.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
-            ..Default::default()
-        };
-        let opts = JmapEmailQueryOptions {
-            filter: Some(JmapFilter::Condition(filter)),
-            sort: Some(vec![JmapEmailComparator::received_at_desc()]),
-            position: Some(position),
-            limit: Some(limit),
-            properties: Some(SUMMARY_PROPERTIES.to_vec()),
-            ..Default::default()
-        };
+        let opts = round_query(mailbox_id, scope, position, limit);
         let coroutine = jmap_email_query(IO, &session, &auth, opts);
         let out = self.run(&api_url, coroutine)?;
         parsed(&out.unparsed, "Email/query")?;
@@ -207,17 +201,7 @@ impl<H: Host> Jmap<'_, H> {
     ) -> Result<Option<Vec<String>>, BridgeError> {
         let account = session.primary_account_id_for(JMAP_MAIL_CAPABILITY);
         let (ids, whole) = paged(|position| {
-            let filter = JmapEmailFilter {
-                in_mailbox: Some(mailbox_id.to_string()),
-                ..Default::default()
-            };
-            let opts = JmapQueryOptions::<_, JmapEmailComparator> {
-                filter: Some(JmapFilter::Condition(filter)),
-                position: Some(position),
-                limit: Some(limit),
-                calculate_total: true,
-                ..Default::default()
-            };
+            let opts = mailbox_ids_query(mailbox_id, position, limit);
             let coroutine = jmap_query(
                 IO,
                 account.to_string(),
@@ -232,7 +216,7 @@ impl<H: Host> Jmap<'_, H> {
         })?;
 
         if !whole {
-            log::warn!("mailbox {mailbox_id} enumerated short of its total");
+            warn!("mailbox {mailbox_id} enumerated short of its total");
             return Ok(None);
         }
         Ok(Some(ids))
@@ -390,29 +374,7 @@ impl<H: Host> Jmap<'_, H> {
         let coroutine = jmap_mailbox_get(IO, session, auth, opts);
         let out = self.run(api_url, coroutine)?;
         parsed(&out.unparsed, "Mailbox/get")?;
-
-        let named: BTreeMap<String, JmapMailbox> = out
-            .mailboxes
-            .into_iter()
-            .filter_map(|mailbox| mailbox.id.clone().map(|id| (id, mailbox)))
-            .collect();
-
-        Ok(named
-            .iter()
-            .map(|(id, mailbox)| {
-                // NOTE: RFC 8621's roles are pimdir's vocabulary already.
-                let role = match mailbox.role {
-                    Some(JmapMailboxRole::Inbox) => "inbox",
-                    Some(JmapMailboxRole::Sent) => "sent",
-                    Some(JmapMailboxRole::Drafts) => "drafts",
-                    Some(JmapMailboxRole::Junk) => "junk",
-                    Some(JmapMailboxRole::Trash) => "trash",
-                    Some(JmapMailboxRole::Archive) => "archive",
-                    _ => "",
-                };
-                (id.clone(), mailbox_path(&named, mailbox), role.into())
-            })
-            .collect())
+        Ok(roster(out.mailboxes))
     }
 
     /// Some messages read whole into files of `dir` ([`JmapCalls::sources`]).
@@ -634,123 +596,39 @@ impl<H: Host> JmapCalls<'_, '_, H> {
 
 /// JMAP submission requests (RFC 8621 sections 4.8, 6.1, 7.5, RFC 8620 6.1).
 impl<H: Host> JmapCalls<'_, '_, H> {
-    /// Sends one stored message over the session (RFC 8621 section 7).
-    ///
-    /// Imported into Drafts without `Bcc`, submitted as [`identity_for`] to
-    /// the envelope its intent states ([`compose::stated`]), the blind
-    /// recipients among them, moved to Sent. What no later pass changes is
-    /// refused for good ([`refused`]). Only the submission's own request may
-    /// have sent it ([`SendFailure::taken`]).
+    /// Sends one stored message over the session (RFC 8621 section 7),
+    /// [`jmap_send`] driven by one run of the session per call it asks.
     fn send(&mut self, composed: &Composed, max_upload: Option<u64>) -> Result<(), SendFailure> {
-        let Composed {
-            message,
-            sender,
-            recipients,
-        } = composed;
-
-        let identities = self.identities()?;
-        let identity = identity_for(&identities, sender)
-            .ok_or_else(|| refused(format!("No identity of this account sends as {sender}")))?;
-
-        let mailboxes =
-            self.jmap
-                .list_mailboxes(&self.session, &self.auth, &self.session.api_url)?;
-        let role = |wanted: &str| {
-            mailboxes
-                .iter()
-                .find(|(_, _, role)| role == wanted)
-                .map(|(id, _, _)| id.clone())
-        };
-        let drafts = role("drafts")
-            .ok_or_else(|| refused("This account has no Drafts mailbox to send from"))?;
-        let sent = role("sent");
-
-        if let Some(max) = max_upload.filter(|max| message.len() as u64 > *max) {
-            return Err(SendFailure::unsent(refused(format!(
-                "The message is larger than the {max} bytes the server takes"
-            ))));
-        }
-
-        let blob = self.upload_message(message.clone())?;
-        let imported = self.import_draft(&blob, &drafts)?;
-        if let Some(err) = imported.not_created.into_values().next() {
-            let message = format!("The server refused the message: {err}");
-            // NOTE: one already held may be an earlier try's, sent or not.
-            return Err(SendFailure::unsent(match err {
-                JmapEmailImportItemError::AlreadyExists { .. }
-                | JmapEmailImportItemError::OverQuota { .. }
-                | JmapEmailImportItemError::RateLimit { .. }
-                | JmapEmailImportItemError::Other { .. } => message.into(),
-                JmapEmailImportItemError::InvalidEmail { .. }
-                | JmapEmailImportItemError::NotFound { .. }
-                | JmapEmailImportItemError::InvalidProperties { .. }
-                | JmapEmailImportItemError::Forbidden { .. }
-                | JmapEmailImportItemError::TooLarge { .. } => refused(message),
-            }));
-        }
-        let email = imported
-            .created
-            .into_values()
-            .next()
-            .and_then(|email| email.id)
-            .ok_or_else(|| SendFailure::unsent("The server imported the message under no id"))?;
-
-        let address = |email: &str| JmapEmailAddressWithParameters {
-            email: email.to_string(),
-            parameters: None,
-        };
-        let create = JmapEmailSubmissionCreate {
-            identity_id: identity.id.clone(),
-            email_id: email.clone(),
-            envelope: Some(JmapEnvelope {
-                mail_from: address(sender),
-                rcpt_to: recipients.iter().map(|to| address(to)).collect(),
-            }),
-        };
-        let filed = match &sent {
-            Some(sent) => JmapEmailPatch::default()
-                .remove_from_mailbox(&drafts)
-                .add_to_mailbox(sent)
-                .unset_keyword(JMAP_KEYWORD_DRAFT),
-            None => JmapEmailPatch::default(),
-        };
-        let args = JmapEmailSubmissionSetArgs {
-            create: BTreeMap::from([("s0".to_string(), create)]),
-            on_success_update_email: sent
-                .is_some()
-                .then(|| BTreeMap::from([("#s0".to_string(), filed)])),
-            // NOTE: with no Sent, a sent message is destroyed, as on IMAP.
-            on_success_destroy_email: sent.is_none().then(|| vec!["#s0".to_string()]),
-        };
-
-        // NOTE: a submission never answered keeps its draft: the server may
-        // have sent and moved it already.
-        let out = self.submit(args)?;
-        if out.created.contains_key("s0") {
-            // NOTE: sent all the same, its draft staying where it was.
-            if let Some(reason) = unfiled(&out) {
-                log::warn!("sent message {email} not filed out of Drafts: {reason}");
+        let coroutine = pin!(jmap_send(Io::new(), composed, max_upload));
+        let mut driver = Driver::<JmapSendCall, _>::new(coroutine);
+        let mut reply = None;
+        loop {
+            match driver.resume(reply.take()) {
+                CoroutineState::Complete(sent) => return sent,
+                CoroutineState::Yielded(ask) => reply = Some(self.answer(ask)),
+                CoroutineState::Peeking(_) | CoroutineState::PeekingOr(..) => {
+                    return Err(SendFailure::unsent("JMAP send peeked at no stream"));
+                }
             }
-            return Ok(());
         }
+    }
 
-        // NOTE: never sent, so the draft imported for it is litter; one the
-        // destroy misses costs a row in Drafts and nothing else.
-        if let Err(err) = self.destroy_draft(&email) {
-            log::warn!("draft {email} left behind: {err}");
+    /// Runs one call a send asks ([`JmapSendAsk`]).
+    fn answer(&mut self, ask: JmapSendAsk) -> JmapSendReply {
+        match ask {
+            JmapSendAsk::Identities => JmapSendReply::Identities(self.identities()),
+            JmapSendAsk::Mailboxes => JmapSendReply::Mailboxes(self.jmap.list_mailboxes(
+                &self.session,
+                &self.auth,
+                &self.session.api_url,
+            )),
+            JmapSendAsk::Upload(message) => JmapSendReply::Upload(self.upload_message(message)),
+            JmapSendAsk::Import { blob, drafts } => {
+                JmapSendReply::Import(self.import_draft(&blob, &drafts))
+            }
+            JmapSendAsk::Submit(args) => JmapSendReply::Submit(self.submit(*args)),
+            JmapSendAsk::Destroy(email) => JmapSendReply::Destroy(self.destroy_draft(&email)),
         }
-        let Some(err) = out.not_created.into_values().next() else {
-            return Err(SendFailure::unsent(
-                "The server answered the submission with nothing",
-            ));
-        };
-        let message = format!("The server refused to send the message: {err}");
-        Err(SendFailure::unsent(match err {
-            JmapEmailSubmissionSetItemError::RateLimit { .. }
-            | JmapEmailSubmissionSetItemError::NotFound { .. }
-            | JmapEmailSubmissionSetItemError::Other { .. } => message.into(),
-            _ => refused(message),
-        }))
     }
 
     /// The identities the account may send as.
@@ -802,37 +680,181 @@ impl<H: Host> JmapCalls<'_, '_, H> {
     ) -> Result<JmapEmailSubmissionSetOutput, SendFailure> {
         let coroutine = jmap_email_submission_set(IO, &self.session, &self.auth, args);
         let api_url = self.session.api_url.clone();
-        let failed = match self.jmap.try_run(&api_url, coroutine) {
-            Ok(Ok(out)) => return Ok(out),
-            Ok(Err(err)) => {
-                sessions().forget(&api_url);
-                SendFailure {
-                    taken: !matches!(
-                        err,
-                        JmapEmailSubmissionSetError::Account(_)
-                            | JmapEmailSubmissionSetError::SerializeArgs(_)
-                            | JmapEmailSubmissionSetError::Method(_)
-                            | JmapEmailSubmissionSetError::Send(
-                                JmapSendError::HttpStatus(_)
-                                    | JmapSendError::Request { .. }
-                                    | JmapSendError::SerializeRequest(_)
-                            )
-                    ),
-                    error: coroutine_error(&err),
-                }
-            }
-            Err(error) => SendFailure {
-                taken: self.jmap.client.sent(),
-                error,
-            },
-        };
-        Err(failed)
+        let result = self.jmap.try_run(&api_url, coroutine);
+        if let Ok(Err(_)) = result {
+            sessions().forget(&api_url);
+        }
+        submission_failure(result, self.jmap.client.sent())
     }
 
     /// Destroys one draft; one gone already is destroyed ([`converged`]).
     fn destroy_draft(&mut self, id: &str) -> Result<(), BridgeError> {
         converged(self.run_email_set(destroy_args(id), id))?;
         Ok(())
+    }
+}
+
+/// Whether a failed `EmailSubmission/set` may have created the submission:
+/// any failure but a request never built or written (no account, arguments
+/// or a request that would not serialize) or a verdict read back (a status,
+/// a method error). A 2xx whose body does not parse may have.
+fn submission_taken(err: &JmapEmailSubmissionSetError) -> bool {
+    !matches!(
+        err,
+        JmapEmailSubmissionSetError::Account(_)
+            | JmapEmailSubmissionSetError::SerializeArgs(_)
+            | JmapEmailSubmissionSetError::Method(_)
+            | JmapEmailSubmissionSetError::Send(
+                JmapSendError::HttpStatus(_)
+                    | JmapSendError::Request { .. }
+                    | JmapSendError::SerializeRequest(_)
+            )
+    )
+}
+
+/// What a send goes by, read before anything is written
+/// ([`send_plan`]).
+#[derive(Debug, Eq, PartialEq)]
+struct SendPlan {
+    /// The identity it goes out as ([`identity_for`]).
+    identity: String,
+    /// The Drafts mailbox it is imported into.
+    drafts: String,
+    /// The Sent mailbox it is filed in once sent, if the account has one.
+    sent: Option<String>,
+}
+
+/// The identity a message from `sender` goes out as ([`identity_for`]),
+/// none refused for good ([`refused`]): no later pass changes it.
+fn sender_identity(identities: &[JmapIdentity], sender: &str) -> Result<String, BridgeError> {
+    identity_for(identities, sender)
+        .map(|identity| identity.id.clone())
+        .ok_or_else(|| refused(format!("No identity of this account sends as {sender}")))
+}
+
+/// What a send of `size` bytes as `identity` goes by, over the account's
+/// `(id, path, role)` mailboxes.
+///
+/// No Drafts, or more bytes than the server takes, is refused for good
+/// ([`refused`]): no later pass changes it.
+fn send_plan(
+    identity: String,
+    mailboxes: &[(String, String, String)],
+    size: usize,
+    max_upload: Option<u64>,
+) -> Result<SendPlan, BridgeError> {
+    let role = |wanted: &str| {
+        mailboxes
+            .iter()
+            .find(|(_, _, role)| role == wanted)
+            .map(|(id, _, _)| id.clone())
+    };
+    let drafts =
+        role("drafts").ok_or_else(|| refused("This account has no Drafts mailbox to send from"))?;
+    let sent = role("sent");
+
+    if let Some(max) = max_upload.filter(|max| size as u64 > *max) {
+        return Err(refused(format!(
+            "The message is larger than the {max} bytes the server takes"
+        )));
+    }
+
+    Ok(SendPlan {
+        identity,
+        drafts,
+        sent,
+    })
+}
+
+/// An `Email/import` refusal of the message as an error: refused for good
+/// ([`refused`]) unless a later pass may import it. One already held may
+/// be an earlier try's, sent or not.
+fn import_refusal(err: JmapEmailImportItemError) -> BridgeError {
+    let message = format!("The server refused the message: {err}");
+    match err {
+        JmapEmailImportItemError::AlreadyExists { .. }
+        | JmapEmailImportItemError::OverQuota { .. }
+        | JmapEmailImportItemError::RateLimit { .. }
+        | JmapEmailImportItemError::Other { .. } => message.into(),
+        JmapEmailImportItemError::InvalidEmail { .. }
+        | JmapEmailImportItemError::NotFound { .. }
+        | JmapEmailImportItemError::InvalidProperties { .. }
+        | JmapEmailImportItemError::Forbidden { .. }
+        | JmapEmailImportItemError::TooLarge { .. } => refused(message),
+    }
+}
+
+/// The `EmailSubmission/set` sending the imported `email` as the plan's
+/// identity to `recipients`, the blind ones among them, then moving it
+/// from Drafts to Sent, or destroying it with no Sent, as on IMAP.
+fn submission_args(
+    plan: &SendPlan,
+    email: &str,
+    sender: &str,
+    recipients: &[String],
+) -> JmapEmailSubmissionSetArgs {
+    let address = |email: &str| JmapEmailAddressWithParameters {
+        email: email.to_string(),
+        parameters: None,
+    };
+    let create = JmapEmailSubmissionCreate {
+        identity_id: plan.identity.clone(),
+        email_id: email.to_string(),
+        envelope: Some(JmapEnvelope {
+            mail_from: address(sender),
+            rcpt_to: recipients.iter().map(|to| address(to)).collect(),
+        }),
+    };
+    let filed = match &plan.sent {
+        Some(sent) => JmapEmailPatch::default()
+            .remove_from_mailbox(&plan.drafts)
+            .add_to_mailbox(sent)
+            .unset_keyword(JMAP_KEYWORD_DRAFT),
+        None => JmapEmailPatch::default(),
+    };
+    JmapEmailSubmissionSetArgs {
+        create: BTreeMap::from([("s0".to_string(), create)]),
+        on_success_update_email: plan
+            .sent
+            .is_some()
+            .then(|| BTreeMap::from([("#s0".to_string(), filed)])),
+        on_success_destroy_email: plan.sent.is_none().then(|| vec!["#s0".to_string()]),
+    }
+}
+
+/// What an answered `EmailSubmission/set` says of the send: sent, with why
+/// its draft was not filed if it says so ([`unfiled`]); else the refusal,
+/// for good ([`refused`]) unless a later pass may send it.
+fn submission_outcome(out: JmapEmailSubmissionSetOutput) -> Result<Option<String>, BridgeError> {
+    if out.created.contains_key("s0") {
+        return Ok(unfiled(&out));
+    }
+    let Some(err) = out.not_created.into_values().next() else {
+        return Err("The server answered the submission with nothing".into());
+    };
+    let message = format!("The server refused to send the message: {err}");
+    Err(match err {
+        JmapEmailSubmissionSetItemError::RateLimit { .. }
+        | JmapEmailSubmissionSetItemError::NotFound { .. }
+        | JmapEmailSubmissionSetItemError::Other { .. } => message.into(),
+        _ => refused(message),
+    })
+}
+
+/// A run of `EmailSubmission/set` as the send takes it: a failure of the
+/// coroutine as [`submission_taken`] reads it, one of the transport taken
+/// when its request was `sent` whole.
+fn submission_failure(
+    result: Result<Result<JmapEmailSubmissionSetOutput, JmapEmailSubmissionSetError>, BridgeError>,
+    sent: bool,
+) -> Result<JmapEmailSubmissionSetOutput, SendFailure> {
+    match result {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(SendFailure {
+            taken: submission_taken(&err),
+            error: coroutine_error(&err),
+        }),
+        Err(error) => Err(SendFailure { taken: sent, error }),
     }
 }
 
@@ -844,6 +866,78 @@ fn unfiled(out: &JmapEmailSubmissionSetOutput) -> Option<String> {
             let mut refused = set.not_updated.values().chain(set.not_destroyed.values());
             refused.next().map(ToString::to_string)
         }
+    }
+}
+
+/// The mailboxes of a `Mailbox/get` as `(id, path, role)`, each named by
+/// its path ([`mailbox_path`]), one stating no id left out.
+fn roster(mailboxes: Vec<JmapMailbox>) -> Vec<(String, String, String)> {
+    let named: BTreeMap<String, JmapMailbox> = mailboxes
+        .into_iter()
+        .filter_map(|mailbox| mailbox.id.clone().map(|id| (id, mailbox)))
+        .collect();
+
+    named
+        .iter()
+        .map(|(id, mailbox)| {
+            // NOTE: RFC 8621's roles are pimdir's vocabulary already.
+            let role = match mailbox.role {
+                Some(JmapMailboxRole::Inbox) => "inbox",
+                Some(JmapMailboxRole::Sent) => "sent",
+                Some(JmapMailboxRole::Drafts) => "drafts",
+                Some(JmapMailboxRole::Junk) => "junk",
+                Some(JmapMailboxRole::Trash) => "trash",
+                Some(JmapMailboxRole::Archive) => "archive",
+                _ => "",
+            };
+            (id.clone(), mailbox_path(&named, mailbox), role.into())
+        })
+        .collect()
+}
+
+/// A round page's `Email/query`: the mailbox's emails newest `receivedAt`
+/// first from `position`, `limit` at most, from the scope's floor less
+/// [`RECEIVED_MARGIN_DAYS`] alone, named by [`SUMMARY_PROPERTIES`].
+fn round_query(
+    mailbox_id: &str,
+    scope: &Scope,
+    position: u64,
+    limit: u64,
+) -> JmapEmailQueryOptions {
+    let filter = JmapEmailFilter {
+        in_mailbox: Some(mailbox_id.to_string()),
+        after: scope
+            .received_since(RECEIVED_MARGIN_DAYS)
+            .map(|since| since.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        ..Default::default()
+    };
+    JmapEmailQueryOptions {
+        filter: Some(JmapFilter::Condition(filter)),
+        sort: Some(vec![JmapEmailComparator::received_at_desc()]),
+        position: Some(position),
+        limit: Some(limit),
+        properties: Some(SUMMARY_PROPERTIES.to_vec()),
+        ..Default::default()
+    }
+}
+
+/// A page of a mailbox's every id: `Email/query` filtered by the mailbox
+/// alone from `position`, `limit` at most, its total asked for.
+fn mailbox_ids_query(
+    mailbox_id: &str,
+    position: u64,
+    limit: u64,
+) -> JmapQueryOptions<JmapFilter<JmapEmailFilter>, JmapEmailComparator> {
+    let filter = JmapEmailFilter {
+        in_mailbox: Some(mailbox_id.to_string()),
+        ..Default::default()
+    };
+    JmapQueryOptions {
+        filter: Some(JmapFilter::Condition(filter)),
+        position: Some(position),
+        limit: Some(limit),
+        calculate_total: true,
+        ..Default::default()
     }
 }
 

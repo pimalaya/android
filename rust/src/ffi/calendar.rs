@@ -15,7 +15,7 @@ use jni::{
     objects::{JClass, JObject, JString},
 };
 use serde::Serialize;
-use serde_json::{from_str, to_string};
+use serde_json::{from_str, json, to_string};
 
 use crate::{
     calendar::{
@@ -547,7 +547,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_overlayTask<'local>(
         let local = read_string(env, &local);
 
         let json = match overlay(&remote, &local) {
-            Ok(ical) => serde_json::json!({ "ical": ical }).to_string(),
+            Ok(ical) => json!({ "ical": ical }).to_string(),
             Err(err) => error_json(err),
         };
 
@@ -570,7 +570,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_sameTask<'local>(
         let left = read_string(env, &left);
         let right = read_string(env, &right);
 
-        let json = serde_json::json!({ "same": same_task(&left, &right) }).to_string();
+        let json = json!({ "same": same_task(&left, &right) }).to_string();
 
         Ok(env.new_string(json)?.into())
     })

@@ -8,17 +8,114 @@ use io_pimdir::{
     change::PimdirWriteOp,
     client::PimdirStore,
     collection::{PimdirCollectionId, PimdirScope},
-    object::PimdirObject,
-    placement::PimdirFlags,
-    summary,
+    object::{PimdirHash, PimdirObject},
+    placement::{
+        PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement, PimdirSortKey,
+        PimdirStatus,
+    },
+    summary::{self, PimdirSummary},
 };
+use jiff::Timestamp;
+use tempfile::{TempDir, tempdir};
 
 use crate::search::{
     coverage::{self, MailCollection, MailCoverage, MailHits, MailScope},
     find::Answer,
     floor::Floor,
-    tests::{index, placement, refreshed, unix},
+    held::{self, Held},
+    refresh, shape,
 };
+
+/// An index.db beside a store at `dir`, the store attached, on the floor.
+fn index(dir: &Path) -> Floor {
+    let mut floor = Floor::open(&dir.join("index.db"));
+    let store = dir.join("pimdir.db");
+    floor.exec(&format!(
+        "ATTACH DATABASE '{}' AS store",
+        store.to_str().unwrap()
+    ));
+    floor
+}
+
+/// The text of a statement the owner runs itself, as Java runs it.
+fn served(name: &str) -> String {
+    shape::steps(shape::text(name).unwrap())
+        .into_iter()
+        .next()
+        .unwrap()
+        .sql
+}
+
+/// Builds the index if empty and folds the whole feed, a run a
+/// transaction, at `now`; answers the runs.
+fn refreshed(floor: &mut Floor, dir: &Path, now: i64, batch: usize) -> usize {
+    refreshed_in(floor, dir, now, batch, "UTC")
+}
+
+/// [`refreshed`], floating times and dates read in `zone`.
+fn refreshed_in(floor: &mut Floor, dir: &Path, now: i64, batch: usize, zone: &str) -> usize {
+    match held::held(floor).unwrap() {
+        Held::Empty => {
+            floor.exec(&served("BEGIN_RUN"));
+            held::init(floor).unwrap();
+            floor.exec(&served("COMMIT_RUN"));
+        }
+        Held::Current => (),
+        other => panic!("index held as {other:?}"),
+    }
+    assert_eq!(held::held(floor).unwrap(), Held::Current);
+    let blobs = dir.join("objects");
+    let mut runs = 0;
+    loop {
+        floor.exec(&served("BEGIN_RUN"));
+        let output = refresh::run(floor, &blobs, now, batch, runs == 0, zone).unwrap();
+        floor.exec(&served("COMMIT_RUN"));
+        runs += 1;
+        if output.exhausted {
+            return runs;
+        }
+        assert!(runs < 10_000, "the refresh never exhausts the feed");
+    }
+}
+
+/// One placement, the owner's write of what a source listed.
+fn placement(
+    collection: &str,
+    handle: &str,
+    link_id: &str,
+    object: Option<PimdirHash>,
+    summary: PimdirSummary,
+    sort_key: &str,
+    flags: PimdirFlags,
+) -> PimdirPlacement {
+    PimdirPlacement {
+        sort_key: PimdirSortKey(sort_key.into()),
+        collection: PimdirCollectionId(collection.into()),
+        handle: PimdirHandle(handle.into()),
+        link_id: Some(PimdirLinkId(link_id.into())),
+        level: match object {
+            Some(_) => PimdirLevel::Full,
+            None => PimdirLevel::Meta,
+        },
+        object,
+        summary: Some(summary),
+        flags,
+        status: PimdirStatus::Clean,
+        conflict_revision: None,
+        conflict_object: None,
+        base: None,
+        origin: None,
+        server_object_id: None,
+    }
+}
+
+/// An RFC 3339 instant in UTC as Unix seconds.
+fn unix(instant: &str) -> i64 {
+    Timestamp::strptime("%Y-%m-%dT%H:%M:%SZ", instant)
+        .or_else(|_| instant.parse::<Timestamp>())
+        .unwrap()
+        .as_second()
+}
 
 /// The source the mailboxes' rounds are written by.
 const SERVER: &str = "server";
@@ -28,13 +125,13 @@ const NOW: &str = "2026-11-19T12:00:00Z";
 
 /// A store at a temporary directory and its index, built by the owner.
 struct Store {
-    dir: tempfile::TempDir,
+    dir: TempDir,
     _held: PimdirStore,
 }
 
 impl Store {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let held = PimdirStore::open(dir.path()).unwrap();
         Self { dir, _held: held }
     }

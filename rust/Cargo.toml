@@ -19,7 +19,6 @@ opt-level = "s"
 
 [dev-dependencies]
 io-pimdir = { version = "1.0.0", features = ["client", "vendored", "search"] }
-io-random = { version = "0.1", default-features = false }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 tempfile = { version = "3", default-features = false }
 

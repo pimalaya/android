@@ -237,15 +237,15 @@ fn binding(held: HeldBindingJson) -> PimdirBinding {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, from_value, json};
 
     use crate::offline::merge::{MergedJson, merge};
 
-    fn run(input: serde_json::Value) -> MergedJson {
-        merge(serde_json::from_value(input).unwrap())
+    fn run(input: Value) -> MergedJson {
+        merge(from_value(input).unwrap())
     }
 
-    fn placement(object: &str, base: serde_json::Value) -> serde_json::Value {
+    fn placement(object: &str, base: Value) -> Value {
         json!({
             "collection": "acct/book",
             "handle": "a.vcf",
@@ -384,7 +384,7 @@ mod tests {
 
     /// The item conflict two sources left: the phone's edit kept, the
     /// server's recorded, the server agreeing still on the ancestor.
-    fn item_conflict(source: &str, handle: &str, object: &str, base: &str) -> serde_json::Value {
+    fn item_conflict(source: &str, handle: &str, object: &str, base: &str) -> Value {
         json!({
             "source": source,
             "item": { "object": "phone2", "conflicted": true, "conflictObject": "server2" },

@@ -119,20 +119,8 @@ impl<H: Host> Gtasks<'_, H> {
         list: &str,
         cursor: Option<&str>,
     ) -> Result<Option<EventDelta>, BridgeError> {
-        let now = self.client.host.now();
-        let (since, listed) = match cursor {
-            None => (None, now),
-            Some(cursor) => {
-                let mut parts = cursor.split(' ');
-                let since = parts.next().filter(|part| !part.is_empty());
-                let listed = parts.next().and_then(|part| part.parse::<Timestamp>().ok());
-                match listed {
-                    Some(listed) if since.is_some() && !stale(listed, now) => {
-                        (since.map(str::to_string), listed)
-                    }
-                    _ => return Ok(None),
-                }
-            }
+        let Some((since, listed)) = read_cursor(cursor, Timestamp::now()) else {
+            return Ok(None);
         };
 
         let auth = Auth::bearer(self.token);
@@ -397,6 +385,24 @@ pub fn same_task(left: &str, right: &str) -> bool {
     }
 }
 
+/// What a round lists from `cursor` at `now`: the `updated` it lists
+/// since, none for every task, and when the list was last listed in
+/// full. [`None`] when the cursor is unreadable or stale ([`stale`]).
+fn read_cursor(cursor: Option<&str>, now: Timestamp) -> Option<(Option<String>, Timestamp)> {
+    let Some(cursor) = cursor else {
+        return Some((None, now));
+    };
+    let mut parts = cursor.split(' ');
+    let since = parts.next().filter(|part| !part.is_empty());
+    let listed = parts.next().and_then(|part| part.parse::<Timestamp>().ok());
+    match listed {
+        Some(listed) if since.is_some() && !stale(listed, now) => {
+            Some((since.map(str::to_string), listed))
+        }
+        _ => None,
+    }
+}
+
 /// Whether the last full listing is a day old or more.
 fn stale(listed: Timestamp, now: Timestamp) -> bool {
     now.duration_since(listed).as_secs() >= FULL_EVERY_HOURS * 3600
@@ -406,7 +412,7 @@ fn stale(listed: Timestamp, now: Timestamp) -> bool {
 mod tests {
     use jiff::{Timestamp, ToSpan};
 
-    use super::{later, overlay, same_task, stale};
+    use crate::calendar::gtasks::{later, overlay, read_cursor, same_task, stale};
 
     fn todo(lines: &str) -> String {
         format!(
@@ -533,6 +539,24 @@ mod tests {
             "2026-11-06T09:59:59.999Z"
         ));
         assert!(!later("2026-11-06T09:00:00Z", "2026-11-06T09:00:00Z"));
+    }
+
+    /// A first round lists every task from now; a later one lists what
+    /// changed since its watermark, until its full listing is a day old.
+    #[test]
+    fn a_round_lists_from_its_cursor_until_it_ages_out() {
+        let now: Timestamp = "2026-11-06T09:00:00Z".parse().unwrap();
+        let cursor = "2026-11-06T08:30:00.000Z 2026-11-05T10:00:00Z";
+        let listed: Timestamp = "2026-11-05T10:00:00Z".parse().unwrap();
+
+        assert_eq!(read_cursor(None, now), Some((None, now)));
+        assert_eq!(
+            read_cursor(Some(cursor), now),
+            Some((Some("2026-11-06T08:30:00.000Z".into()), listed))
+        );
+        assert_eq!(read_cursor(Some(cursor), listed + 24.hours()), None);
+        assert_eq!(read_cursor(Some(" 2026-11-05T10:00:00Z"), now), None);
+        assert_eq!(read_cursor(Some("2026-11-06T08:30:00Z"), now), None);
     }
 
     #[test]

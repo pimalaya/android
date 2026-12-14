@@ -4,65 +4,200 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 
-import org.junit.Test;
+import android.content.Context;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.pimalaya.account.MergedFilter;
+import org.pimalaya.account.PimDomain;
+import org.pimalaya.client.AccountClient;
+import org.pimalaya.client.CalendarClient;
+import org.pimalaya.client.Clients;
+import org.pimalaya.client.ContactClient;
+import org.pimalaya.client.FloorReply;
+import org.pimalaya.client.MailClient;
+import org.pimalaya.client.MailPage;
+import org.pimalaya.client.MailRequest;
+import org.pimalaya.client.MailSession;
+import org.pimalaya.client.MailWire;
+import org.pimalaya.client.Mailbox;
+import org.pimalaya.client.OfflineClient;
+import org.pimalaya.pimdir.PimdirAccount;
+import org.pimalaya.pimdir.PimdirDb;
+import org.pimalaya.pimdir.PimdirSummary;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * The background fill's listing queue.
  *
  * <p>Which mailbox a free job lists next, that one under way is never taken
  * twice, and that the queue stops when it may not run and resumes from the
- * floors it reached.
+ * floors it reached: over the app's store, each chunk widened by the real
+ * engine against a fake bridge client.
  */
+@RunWith(RobolectricTestRunner.class)
 public class MailFillTest {
+    private static final String EMAIL = "jane@example.com";
+    private static final Instant TOP = Instant.parse("2026-10-01T00:00:00Z");
+
+    private Context context;
+    private PimdirDb pimdir;
+    private MailStore store;
+
+    @Before
+    public void setUp() {
+        context = RuntimeEnvironment.getApplication();
+        pimdir = new PimdirDb(context);
+        store = new MailStore(context, pimdir);
+    }
+
     private static MailStore.Edge edge(String name, String role, boolean listed, String limit) {
         return new MailStore.Edge("jane@example.com", name, name, role, listed, limit, false);
     }
 
     /**
-     * A fill host over edges in memory.
-     *
-     * <p>Each widening moves a mailbox's floor a day down; a mailbox reaching
-     * the first of the month is whole.
+     * A server of dated mailboxes, newest on top: each of {@code size}
+     * messages, UIDs 1 to {@code size}, each {@code spacing} hours older than
+     * the one above it; a mailbox named failing fails every request.
      */
-    private static final class Host implements MailFill.Host {
-        final List<MailStore.Edge> edges = new ArrayList<>();
-        final List<String> widened = new ArrayList<>();
-        boolean allowed = true;
+    private final class Server extends MailClient {
+        final Map<String, Integer> sizes = new HashMap<>();
+        final Map<String, Integer> spacings = new HashMap<>();
         String failing;
 
-        @Override
-        public boolean allowed() {
-            return allowed;
-        }
+        /** The account's driver, on this server. */
+        final MailEngine engine =
+                new MailEngine(
+                        pimdir,
+                        new Clients(
+                                new AccountClient(), new ContactClient(),
+                                new CalendarClient(), this, new OfflineClient()),
+                        null,
+                        new PimdirAccount(context).idOf(EMAIL));
 
-        @Override
-        public List<MailStore.Edge> edges() {
-            return new ArrayList<>(edges);
-        }
-
-        /** Widens one mailbox as a job does; answers whether it landed. */
-        boolean widen(MailStore.Edge edge) {
-            if (edge.mailbox.equals(failing)) {
-                return false;
+        /**
+         * Files the mailboxes in the store, each ticked in the filter (a first
+         * roster ticks the inbox alone) and listed a first time.
+         */
+        Server(Object... mailboxes) {
+            List<Mailbox> boxes = new ArrayList<>();
+            for (int at = 0; at < mailboxes.length; at += 4) {
+                String name = (String) mailboxes[at];
+                boxes.add(new Mailbox(name, (String) mailboxes[at + 1]));
+                sizes.put(name, (Integer) mailboxes[at + 2]);
+                spacings.put(name, (Integer) mailboxes[at + 3]);
             }
-            widened.add(edge.mailbox);
-            int day = edge.limit == null ? 10 : Integer.parseInt(edge.limit.substring(8, 10)) - 1;
-            String limit = day <= 1 ? null : String.format("2026-09-%02dT00:00:00Z", day);
-            edges.set(edges.indexOf(edge), edge(edge.mailbox, edge.role, true, limit));
-            return true;
+            store.replaceMailboxes(EMAIL, boxes);
+            MergedFilter filter = MergedFilter.of(context, PimDomain.MAIL);
+            for (Mailbox box : boxes) {
+                String collection = store.collectionOf(EMAIL, box.name());
+                if (!filter.chosen(collection)) {
+                    filter.toggleCollection(collection);
+                }
+                engine.sync(collection);
+            }
+        }
+
+        String dateOf(String mailbox, int uid) {
+            long hours = (long) (sizes.get(mailbox) - uid) * spacings.get(mailbox);
+            return TOP.minusSeconds(hours * 3600).toString();
+        }
+
+        private void refuse(String mailbox) {
+            if (mailbox.equals(failing)) {
+                throw new IllegalStateException(mailbox + " is down");
+            }
+        }
+
+        @Override
+        public FloorReply floor(MailSession session, String mailbox, String before, int count) {
+            refuse(mailbox);
+            List<String> dates = new ArrayList<>();
+            for (int uid = sizes.get(mailbox); uid >= 1 && dates.size() < count; uid--) {
+                String date = dateOf(mailbox, uid);
+                if (before == null || date.compareTo(before) < 0) {
+                    dates.add(date);
+                }
+            }
+            String floor = dates.size() < count ? null : dates.get(dates.size() - 1);
+            return new FloorReply(floor, dates.size(), dates);
+        }
+
+        @Override
+        public MailPage enumerateMailbox(MailSession session, String mailbox, MailRequest request) {
+            refuse(mailbox);
+            try {
+                MailRequest.Listing listing = request.listing();
+                String since = request.scope().since();
+                String until = request.scope().until();
+                JSONObject page =
+                        new JSONObject().put("vanished", new JSONArray()).put("last", true);
+                if (!listing.round()) {
+                    return MailWire.page(page.put("items", new JSONArray()).put("complete", false)
+                            .put("checkpoint", "cp"));
+                }
+                JSONArray items = new JSONArray();
+                for (int uid = sizes.get(mailbox); uid >= 1; uid--) {
+                    String date = dateOf(mailbox, uid);
+                    if ((since == null || date.compareTo(since) >= 0)
+                            && (until == null || date.compareTo(until) < 0)) {
+                        items.put(named(String.valueOf(uid), date));
+                    }
+                }
+                page.put("items", items).put("complete", true);
+                if (!listing.band()) {
+                    page.put("checkpoint", "cp");
+                }
+                return MailWire.page(page);
+            } catch (JSONException failure) {
+                throw new AssertionError(failure);
+            }
         }
     }
 
-    /** One job taking from the queue until it has nothing for it. */
-    private static MailFill.Step drain(Host host, MailFill.Queue queue) {
-        MailStore.Edge edge;
-        while ((edge = queue.take()) != null) {
-            queue.done(edge.collection, host.widen(edge));
+    private static JSONObject named(String handle, String date) throws JSONException {
+        return new JSONObject()
+                .put("handle", handle)
+                .put("flags", new JSONArray())
+                .put("linkId", handle)
+                .put(
+                        "summary",
+                        PimdirSummary.mail(
+                                null, "Subject " + handle, "", "a@example.org", null, date, 0,
+                                false))
+                .put("sortKey", PimdirSummary.mailSortKey(date));
+    }
+
+    /** One fill job's chunk, as the listing pool runs it: whether it landed. */
+    private static boolean widen(Server server, MailStore.Edge edge, List<String> widened) {
+        try {
+            server.engine.widen(edge.collection, MailEngine.FILL_CHUNK);
+        } catch (RuntimeException failure) {
+            return false;
         }
-        return queue.outcome();
+        widened.add(edge.mailbox);
+        return true;
+    }
+
+    /** One job taking from the queue until it has nothing for it. */
+    private static MailFill.Step drain(
+            Server server, MailFill.Queue queue, List<String> widened) {
+        MailStore.Edge edge;
+        while ((edge = queue.take(true)) != null) {
+            queue.done(edge.collection, widen(server, edge, widened));
+        }
+        return queue.outcome(true);
     }
 
     @Test
@@ -99,64 +234,76 @@ public class MailFillTest {
 
     @Test
     public void aMailboxUnderWayIsNotTakenTwice() {
-        Host host = new Host();
-        host.edges.add(edge("INBOX", "inbox", true, "2026-09-08T00:00:00Z"));
-        host.edges.add(edge("Projets", "", true, "2026-09-03T00:00:00Z"));
-        MailFill.Queue queue = new MailFill.Queue(host);
+        Server server = new Server("INBOX", "inbox", 1000, 1, "Projets", "", 1000, 2);
+        List<String> widened = new ArrayList<>();
+        MailFill.Queue queue = new MailFill.Queue(context, store, EMAIL);
 
-        MailStore.Edge slow = queue.take();
-        MailStore.Edge other = queue.take();
+        MailStore.Edge slow = queue.take(true);
+        MailStore.Edge other = queue.take(true);
         assertEquals("INBOX", slow.mailbox);
         assertNotEquals(slow.mailbox, other.mailbox);
-        assertNull("nothing left for a third job", queue.take());
+        assertNull("nothing left for a third job", queue.take(true));
 
         // NOTE: the other job lands first and takes again while the inbox's
         // chunk is under way: the queue answers what is left, never the inbox.
-        queue.done(other.collection, host.widen(other));
-        assertEquals("Projets", queue.take().mailbox);
+        queue.done(other.collection, widen(server, other, widened));
+        assertEquals("Projets", queue.take(true).mailbox);
     }
 
     @Test
     public void theFillStopsWhenItMayNotRunAndResumesFromItsFloors() {
-        Host host = new Host();
-        host.edges.add(edge("INBOX", "inbox", true, "2026-09-03T00:00:00Z"));
-        host.edges.add(edge("Projets", "", true, "2026-09-03T00:00:00Z"));
-        host.edges.add(edge("Sent", "sent", true, "2026-09-02T00:00:00Z"));
+        Server server =
+                new Server(
+                        "INBOX", "inbox", 1000, 1, "Projets", "", 1000, 1, "Sent", "sent", 300, 2);
+        List<String> widened = new ArrayList<>();
 
-        MailFill.Queue queue = new MailFill.Queue(host);
-        MailStore.Edge first = queue.take();
-        queue.done(first.collection, host.widen(first));
-        assertEquals(List.of("INBOX"), host.widened);
+        MailFill.Queue queue = new MailFill.Queue(context, store, EMAIL);
+        MailStore.Edge first = queue.take(true);
+        queue.done(first.collection, widen(server, first, widened));
+        assertEquals(List.of("INBOX"), widened);
 
         // NOTE: backgrounded, or the network turned metered: nothing widens.
-        host.allowed = false;
-        assertNull(queue.take());
-        assertEquals(MailFill.Step.PAUSED, queue.outcome());
-        assertEquals(List.of("INBOX"), host.widened);
+        assertNull(queue.take(false));
+        assertEquals(MailFill.Step.PAUSED, queue.outcome(false));
+        assertEquals(List.of("INBOX"), widened);
 
-        host.allowed = true;
-        assertEquals(MailFill.Step.DONE, drain(host, new MailFill.Queue(host)));
         assertEquals(
-                "resumed where it stopped, the inbox and the sent mail whole first",
-                List.of("INBOX", "INBOX", "Sent", "Projets", "Projets"),
-                host.widened);
+                MailFill.Step.DONE,
+                drain(server, new MailFill.Queue(context, store, EMAIL), widened));
+        assertEquals(
+                "resumed where it stopped, the inbox and the sent mail whole first, each "
+                        + "by its most recent floor",
+                List.of("INBOX", "Sent", "INBOX", "Projets", "Projets"),
+                widened);
+    }
+
+    @Test
+    public void aMailboxTheFilterUnticksIsNotFilled() {
+        Server server = new Server("INBOX", "inbox", 500, 1, "Projets", "", 500, 1);
+        List<String> widened = new ArrayList<>();
+        MergedFilter.of(context, PimDomain.MAIL)
+                .toggleCollection(store.collectionOf(EMAIL, "Projets"));
+
+        assertEquals(
+                MailFill.Step.DONE,
+                drain(server, new MailFill.Queue(context, store, EMAIL), widened));
+        assertEquals(List.of("INBOX"), widened);
     }
 
     @Test
     public void aFailedChunkStopsTheFill() {
-        Host host = new Host();
-        host.edges.add(edge("INBOX", "inbox", true, "2026-09-03T00:00:00Z"));
-        host.edges.add(edge("Projets", "", true, "2026-09-03T00:00:00Z"));
-        host.failing = "INBOX";
+        Server server = new Server("INBOX", "inbox", 1000, 1, "Projets", "", 1000, 1);
+        List<String> widened = new ArrayList<>();
+        server.failing = "INBOX";
 
-        MailFill.Queue queue = new MailFill.Queue(host);
-        assertEquals(MailFill.Step.FAILED, drain(host, queue));
-        assertEquals("nothing taken after the failure", List.of(), host.widened);
+        MailFill.Queue queue = new MailFill.Queue(context, store, EMAIL);
+        assertEquals(MailFill.Step.FAILED, drain(server, queue, widened));
+        assertEquals("nothing taken after the failure", List.of(), widened);
 
-        host.failing = null;
+        server.failing = null;
         assertEquals(
                 "and the next start picks it up",
                 MailFill.Step.DONE,
-                drain(host, new MailFill.Queue(host)));
+                drain(server, new MailFill.Queue(context, store, EMAIL), widened));
     }
 }

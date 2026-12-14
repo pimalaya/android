@@ -14,7 +14,7 @@
 //! One unfiltered history per account replays what moved since a
 //! `historyId`, which is what keeps a quiet pass one request.
 
-use core::future::Future;
+use core::{any::type_name, future::Future, mem};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs,
@@ -46,7 +46,10 @@ use io_gmail::v1::{
             trash::gmail_message_trash,
             untrash::gmail_message_untrash,
         },
-        settings::{GmailVerificationStatus, send_as::list::gmail_send_as_list},
+        settings::{
+            GmailVerificationStatus,
+            send_as::{GmailSendAs, list::gmail_send_as_list},
+        },
         users::get_profile::gmail_profile_get,
     },
     send::{GMAIL_API_BASE, GmailSendError},
@@ -56,6 +59,8 @@ use io_pimdir::summary::{
     PimdirSummary, derive,
     mail::{PimdirMailSummary, derive_meta},
 };
+use log::debug;
+use rand::random_range;
 
 use crate::{
     client::{Auth, Client, Host, http::HttpWay, throttle},
@@ -265,6 +270,49 @@ pub fn relocation(from: &str, to: &str) -> GmailRelocation {
     }
 }
 
+/// The addresses of the send-as `aliases` Gmail lets the user send from:
+/// those verified, or needing no verification.
+fn send_as_addresses(aliases: Vec<GmailSendAs>) -> Vec<String> {
+    aliases
+        .into_iter()
+        .filter(|alias| {
+            matches!(
+                alias.verification_status,
+                None | Some(GmailVerificationStatus::Accepted)
+            )
+        })
+        .map(|alias| alias.send_as_email)
+        .collect()
+}
+
+/// The refusal of a copy into the label `to`, before any request: Gmail
+/// takes none into a fixed label ([`FIXED_LABELS`]).
+fn copy_refusal(to: &str) -> Option<BridgeError> {
+    FIXED_LABELS.contains(&to).then(|| fixed_label(to))
+}
+
+/// How a message is taken out of one label alone.
+#[derive(Debug, Eq, PartialEq)]
+pub enum GmailDetachment {
+    /// `messages.trash`, the one way out of a fixed label.
+    Trash,
+    /// `messages.untrash`, which owns the trash label.
+    Untrash,
+    /// The label removed, every other one kept.
+    Modify,
+}
+
+/// How a message is taken out of the label `from` alone.
+pub fn detachment(from: &str) -> GmailDetachment {
+    if FIXED_LABELS.contains(&from) {
+        return GmailDetachment::Trash;
+    }
+    if from == TRASH {
+        return GmailDetachment::Untrash;
+    }
+    GmailDetachment::Modify
+}
+
 /// The refusal of a change of the fixed label `label` ([`FIXED_LABELS`]),
 /// as it stands: no attempt makes Gmail take it.
 fn fixed_label(label: &str) -> BridgeError {
@@ -275,6 +323,28 @@ fn fixed_label(label: &str) -> BridgeError {
         ),
         refused: true,
         ..Default::default()
+    }
+}
+
+/// What a listing asks of `messages.list`.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ListFilter {
+    /// The one label listed, none for the account's listing.
+    pub label_ids: Vec<String>,
+    /// The `after:` query of a listing narrowed by reception.
+    pub query: Option<String>,
+    /// Whether spam and trash are listed: in their own views and in the
+    /// marker labels, never in the account's listing.
+    pub spam_and_trash: bool,
+}
+
+/// What a listing of `label` (none for the account's) received after
+/// `since` (in seconds) asks.
+pub fn list_filter(label: Option<&str>, since: Option<i64>) -> ListFilter {
+    ListFilter {
+        label_ids: label.map(String::from).into_iter().collect(),
+        query: since.map(|since| format!("after:{since}")),
+        spam_and_trash: label.is_some_and(|label| matches!(label, TRASH | SPAM | UNREAD | STARRED)),
     }
 }
 
@@ -380,7 +450,7 @@ pub fn inner(result: Result<GmailMessage, GmailBatchResponseError>) -> Inner {
 ///
 /// So the next batch does not land on the same instant.
 fn busy_pause() -> Duration {
-    Duration::from_millis(rand::random_range(1_000..=2_000))
+    Duration::from_millis(random_range(1_000..=2_000))
 }
 
 /// The wait after a read's `count`th per-minute refusal: 2 s up to 5 s.
@@ -389,6 +459,138 @@ fn busy_pause() -> Duration {
 /// 2 s: waiting for the next minute would only stall the run.
 pub fn minute_pause(count: u32) -> Duration {
     Duration::from_secs(u64::from(count.clamp(1, 4)) + 1)
+}
+
+/// What a [`ReadQueue`] asks next.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Next {
+    /// Every id was answered.
+    Done,
+    /// Wait this long before the next request.
+    Pause(Duration),
+    /// Read this message alone, past [`ALONE_BYTES`].
+    Alone(String),
+    /// Read these in one batch.
+    Batch(Vec<String>),
+}
+
+/// What one batch's answers hand on, in order.
+#[derive(Debug)]
+pub enum Taken {
+    /// A message read, [`None`] if gone.
+    Read(String, Option<Box<GmailMessage>>),
+    /// The read stops with this failure, nothing after it.
+    Stop(BridgeError),
+}
+
+/// The ids a read still owes, as [`Gmail::read_all`] walks them: batches
+/// of at most [`BATCH`], a raw batch about [`RAW_BATCH_BYTES`], a message
+/// past [`ALONE_BYTES`] alone, a refused read heading the next batch after
+/// its pause ([`Inner`]), at most [`MAX_TRIES`] times.
+pub struct ReadQueue {
+    queue: VecDeque<String>,
+    tries: HashMap<String, u32>,
+    minutes: u32,
+    pause: Duration,
+}
+
+impl ReadQueue {
+    /// A queue of `ids`, in order.
+    pub fn new(ids: &[String]) -> Self {
+        Self {
+            queue: ids.iter().cloned().collect(),
+            tries: HashMap::new(),
+            minutes: 0,
+            pause: Duration::ZERO,
+        }
+    }
+
+    /// What to ask next, each id weighing `size` octets.
+    pub fn next(&mut self, size: impl Fn(&str) -> u64) -> Next {
+        let Some(front) = self.queue.front() else {
+            return Next::Done;
+        };
+        if !self.pause.is_zero() {
+            return Next::Pause(mem::take(&mut self.pause));
+        }
+        if size(front) > ALONE_BYTES {
+            return Next::Alone(self.queue.pop_front().unwrap_or_default());
+        }
+
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while let Some(id) = self.queue.front() {
+            let next = size(id);
+            if batch.len() == BATCH
+                || next > ALONE_BYTES
+                || (!batch.is_empty() && bytes + next > RAW_BATCH_BYTES)
+            {
+                break;
+            }
+            bytes += next;
+            batch.extend(self.queue.pop_front());
+        }
+        Next::Batch(batch)
+    }
+
+    /// Takes the `answers` to `batch`, by id, a concurrency refusal
+    /// pausing for `busy`: the reads in order, a failure last.
+    pub fn answer(
+        &mut self,
+        batch: Vec<String>,
+        mut answers: HashMap<String, Result<GmailMessage, GmailBatchResponseError>>,
+        mut busy: impl FnMut() -> Duration,
+    ) -> Vec<Taken> {
+        let mut taken = Vec::with_capacity(batch.len());
+        let mut again = Vec::new();
+        for id in batch {
+            let answer = answers
+                .remove(&id)
+                .unwrap_or(Err(GmailBatchResponseError::Missing));
+            match inner(answer) {
+                Inner::Read(message) => taken.push(Taken::Read(id, Some(message))),
+                Inner::Gone => taken.push(Taken::Read(id, None)),
+                Inner::Busy => {
+                    self.pause = self.pause.max(busy());
+                    again.push(id);
+                }
+                Inner::Minute => {
+                    self.minutes += 1;
+                    self.pause = self.pause.max(minute_pause(self.minutes));
+                    again.push(id);
+                }
+                Inner::Daily => {
+                    taken.push(Taken::Stop(BridgeError {
+                        message: "Gmail's daily quota is spent".into(),
+                        status: Some(403),
+                        ..Default::default()
+                    }));
+                    return taken;
+                }
+                Inner::Failed(err) => {
+                    taken.push(Taken::Stop(err));
+                    return taken;
+                }
+            }
+        }
+        if !again.is_empty() {
+            debug!(
+                "gmail batch: {} refused, sent again in {} ms",
+                again.len(),
+                self.pause.as_millis()
+            );
+        }
+        for id in again.into_iter().rev() {
+            let tried = self.tries.entry(id.clone()).or_default();
+            *tried += 1;
+            if *tried >= MAX_TRIES {
+                taken.push(Taken::Stop(format!("Gmail kept refusing `{id}`").into()));
+                return taken;
+            }
+            self.queue.push_front(id);
+        }
+        taken
+    }
 }
 
 /// One raw read written to its file in `dir`.
@@ -483,16 +685,7 @@ impl<H: Host> Gmail<'_, H> {
         let coroutine = gmail_send_as_list(IO, &auth, "me");
         let aliases = self.run(quota::SEND_AS_LIST, coroutine)?.send_as;
 
-        Ok(aliases
-            .into_iter()
-            .filter(|alias| {
-                matches!(
-                    alias.verification_status,
-                    None | Some(GmailVerificationStatus::Accepted)
-                )
-            })
-            .map(|alias| alias.send_as_email)
-            .collect())
+        Ok(send_as_addresses(aliases))
     }
 
     /// The account's labels that file mail, as `(id, mailbox)` pairs.
@@ -541,15 +734,13 @@ impl<H: Host> Gmail<'_, H> {
         page_token: Option<&str>,
     ) -> Result<GmailIds, BridgeError> {
         let auth = Auth::bearer(self.token);
-        let label_ids: Vec<String> = label.map(String::from).into_iter().collect();
-        let query = since.map(|since| format!("after:{since}"));
+        let filter = list_filter(label, since);
         let params = GmailMessageListParams {
-            q: query.as_deref(),
-            label_ids: &label_ids,
+            q: filter.query.as_deref(),
+            label_ids: &filter.label_ids,
             max_results: Some(GMAIL_PAGE),
             page_token,
-            include_spam_trash: label
-                .is_some_and(|label| matches!(label, TRASH | SPAM | UNREAD | STARRED)),
+            include_spam_trash: filter.spam_and_trash,
         };
 
         let coroutine = gmail_message_list(IO, &auth, "me", &params);
@@ -701,86 +892,33 @@ impl<H: Host> Gmail<'_, H> {
             Read::Raw => sizes.get(id).copied().unwrap_or_default(),
             _ => 0,
         };
-        let mut queue: VecDeque<String> = ids.iter().cloned().collect();
-        let mut tries: HashMap<String, u32> = HashMap::new();
-        let mut minutes = 0;
-        let mut pause = Duration::ZERO;
-
-        while let Some(front) = queue.front() {
-            if !pause.is_zero() {
-                self.client.host.sleep(pause)?;
-                pause = Duration::ZERO;
-            }
-            if size(front) > ALONE_BYTES {
-                let id = queue.pop_front().unwrap_or_default();
-                let message = self.message(&id, read)?;
-                each(id, message)?;
-                continue;
-            }
-
-            let mut batch = Vec::new();
-            let mut bytes = 0;
-            while let Some(id) = queue.front() {
-                let next = size(id);
-                if batch.len() == BATCH
-                    || next > ALONE_BYTES
-                    || (!batch.is_empty() && bytes + next > RAW_BATCH_BYTES)
-                {
-                    break;
+        let mut queue = ReadQueue::new(ids);
+        loop {
+            let batch = match queue.next(size) {
+                Next::Done => return Ok(()),
+                Next::Pause(pause) => {
+                    self.client.host.sleep(pause)?;
+                    continue;
                 }
-                bytes += next;
-                batch.extend(queue.pop_front());
-            }
-
-            let mut answers: HashMap<String, Result<GmailMessage, GmailBatchResponseError>> = self
+                Next::Alone(id) => {
+                    let message = self.message(&id, read)?;
+                    each(id, message)?;
+                    continue;
+                }
+                Next::Batch(batch) => batch,
+            };
+            let answers = self
                 .batch(&batch, read)?
                 .into_iter()
                 .map(|answer| (answer.id, answer.result))
                 .collect();
-            let mut again = Vec::new();
-            for id in batch {
-                let answer = answers
-                    .remove(&id)
-                    .unwrap_or(Err(GmailBatchResponseError::Missing));
-                match inner(answer) {
-                    Inner::Read(message) => each(id, Some(*message))?,
-                    Inner::Gone => each(id, None)?,
-                    Inner::Busy => {
-                        pause = pause.max(busy_pause());
-                        again.push(id);
-                    }
-                    Inner::Minute => {
-                        minutes += 1;
-                        pause = pause.max(minute_pause(minutes));
-                        again.push(id);
-                    }
-                    Inner::Daily => {
-                        return Err(BridgeError {
-                            message: "Gmail's daily quota is spent".into(),
-                            status: Some(403),
-                            ..Default::default()
-                        });
-                    }
-                    Inner::Failed(err) => return Err(err),
+            for taken in queue.answer(batch, answers, busy_pause) {
+                match taken {
+                    Taken::Read(id, message) => each(id, message.map(|message| *message))?,
+                    Taken::Stop(err) => return Err(err),
                 }
-            }
-            if !again.is_empty() {
-                log::debug!(
-                    "gmail batch: {} refused, sent again in {} ms",
-                    again.len(),
-                    pause.as_millis()
-                );
-            }
-            for id in again.into_iter().rev() {
-                let tried = tries.entry(id.clone()).or_default();
-                *tried += 1;
-                if *tried >= MAX_TRIES {
-                    return Err(format!("Gmail kept refusing `{id}`").into());
-                }
-                queue.push_front(id);
             }
         }
-        Ok(())
     }
 
     /// One batch of reads, answered in any order.
@@ -867,8 +1005,8 @@ impl<H: Host> Gmail<'_, H> {
     /// A message gone fails with its 404: a copy of nothing has no
     /// arrival to wait for, so the caller refuses it.
     pub fn copy_message(&mut self, id: &str, to: &str) -> Result<(), BridgeError> {
-        if FIXED_LABELS.contains(&to) {
-            return Err(fixed_label(to));
+        if let Some(refusal) = copy_refusal(to) {
+            return Err(refusal);
         }
         self.modify_labels(id, &[to.to_string()], &[])
     }
@@ -880,19 +1018,20 @@ impl<H: Host> Gmail<'_, H> {
     ///
     /// A message gone stays gone ([`converged`]).
     pub fn detach_message(&mut self, id: &str, from: &str) -> Result<(), BridgeError> {
-        if FIXED_LABELS.contains(&from) {
-            let auth = Auth::bearer(self.token);
-            let coroutine = gmail_message_trash(IO, &auth, "me", id);
-            converged(self.run(quota::MESSAGES_TRASH, coroutine))?;
-            return Ok(());
+        let auth = Auth::bearer(self.token);
+        match detachment(from) {
+            GmailDetachment::Trash => {
+                let coroutine = gmail_message_trash(IO, &auth, "me", id);
+                converged(self.run(quota::MESSAGES_TRASH, coroutine))?;
+            }
+            GmailDetachment::Untrash => {
+                let coroutine = gmail_message_untrash(IO, &auth, "me", id);
+                converged(self.run(quota::MESSAGES_UNTRASH, coroutine))?;
+            }
+            GmailDetachment::Modify => {
+                converged(self.modify_labels(id, &[], &[from.to_string()]))?;
+            }
         }
-        if from == TRASH {
-            let auth = Auth::bearer(self.token);
-            let coroutine = gmail_message_untrash(IO, &auth, "me", id);
-            converged(self.run(quota::MESSAGES_UNTRASH, coroutine))?;
-            return Ok(());
-        }
-        converged(self.modify_labels(id, &[], &[from.to_string()]))?;
         Ok(())
     }
 
@@ -972,7 +1111,7 @@ impl<H: Host> Gmail<'_, H> {
         let coroutine = pin!(coroutine);
         let answer = self.client.http(HttpWay::fixed(url), coroutine)?;
 
-        log::debug!(
+        debug!(
             "gmail {}: {units} units, paced {} ms, answered in {} ms{}",
             call_name::<C>(),
             paced.as_millis(),
@@ -989,7 +1128,7 @@ impl<H: Host> Gmail<'_, H> {
 /// A coroutine's type as a call's name for the log (`gmail_batch`): the
 /// function an `async fn` future comes from.
 fn call_name<C>() -> &'static str {
-    let name = std::any::type_name::<C>();
+    let name = type_name::<C>();
     let name = name.strip_suffix("::{{closure}}").unwrap_or(name);
     let bare = name.split('<').next().unwrap_or(name);
     bare.rsplit("::").next().unwrap_or(bare)
@@ -1041,4 +1180,4 @@ fn send_taken(err: &GmailSendError) -> bool {
 }
 
 #[cfg(test)]
-pub mod tests;
+mod tests;

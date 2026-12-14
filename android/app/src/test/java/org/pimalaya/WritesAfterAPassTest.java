@@ -78,18 +78,6 @@ public class WritesAfterAPassTest {
                     + "DTSTART:20261120T120000Z\r\nDTEND:20261120T130000Z\r\n"
                     + "SUMMARY:Lunch\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
-    /** The app's screen, its syncs counted rather than run. */
-    public static class PagesHost extends MainActivity {
-        @Override
-        void syncCalendars() {}
-
-        @Override
-        void syncContacts() {}
-
-        @Override
-        void syncAll() {}
-    }
-
     /** One calendar or task list, filing each create under an id of its own. */
     private static final class Server extends CalendarClient {
         /** The members by id, as (ETag, the server's copy). */
@@ -130,7 +118,7 @@ public class WritesAfterAPassTest {
     }
 
     private Context context;
-    private PagesHost host;
+    private MainActivity host;
     private PimdirDb pimdir;
     private Server server;
     private Clients clients;
@@ -140,7 +128,7 @@ public class WritesAfterAPassTest {
     public void setUp() {
         FakeAndroidKeyStore.install();
         context = RuntimeEnvironment.getApplication();
-        host = Robolectric.buildActivity(PagesHost.class).create().get();
+        host = Robolectric.buildActivity(MainActivity.class).create().get();
         pimdir = App.of(context).pimdir();
         server = new Server();
         clients =

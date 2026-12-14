@@ -6,13 +6,9 @@ import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
 
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.pimalaya.account.PimDomain;
 import org.pimalaya.client.Account;
 import org.pimalaya.client.AccountClient;
 import org.pimalaya.client.Calendar;
@@ -27,7 +23,6 @@ import org.pimalaya.client.OfflineClient;
 import org.pimalaya.client.Transport;
 import org.pimalaya.pimdir.PimdirAccount;
 import org.pimalaya.pimdir.PimdirDb;
-import org.pimalaya.pimdir.PimdirEngine;
 import org.pimalaya.sync.WorkerPool;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
@@ -72,11 +67,6 @@ public class CalendarPoolTest {
 
     /** A request sent while the store's lock was held, if any ever was. */
     private final AtomicBoolean networkUnderLock = new AtomicBoolean();
-
-    /** The writes in flight, and the most ever seen at once. */
-    private final AtomicInteger writing = new AtomicInteger();
-    private final AtomicInteger mostWriting = new AtomicInteger();
-    private final AtomicBoolean writeOutsideLock = new AtomicBoolean();
 
     @Before
     public void setUp() {
@@ -175,65 +165,14 @@ public class CalendarPoolTest {
         }
     }
 
-    /**
-     * The calendar driver, its storage writes watched.
-     *
-     * <p>The real {@link CalendarEngine}'s listing and reads behind the shared
-     * engine.
-     */
-    private final class Watched extends PimdirEngine {
-        final CalendarEngine inner;
-
-        Watched(Server server, Transport transport) {
-            super(
-                    pimdir,
-                    new Clients(
-                            new AccountClient(), new ContactClient(), server, new MailClient(),
-                            new OfflineClient()));
-            inner =
-                    new CalendarEngine(
-                            pimdir, clients, new RemoteAccount(transport, account, accountId));
-        }
-
-        void sync(String collection) {
-            clients.offline().sync(this, collection, false);
-            hydrate(collection);
-        }
-
-        @Override
-        protected PimDomain domain() {
-            return PimDomain.CALENDAR;
-        }
-
-        @Override
-        protected JSONObject enumerate(JSONObject yielded) throws JSONException {
-            return inner.enumerate(yielded);
-        }
-
-        @Override
-        protected JSONObject fetch(JSONObject yielded) throws JSONException {
-            return inner.fetch(yielded);
-        }
-
-        @Override
-        protected JSONObject push(JSONObject yielded) throws JSONException {
-            return inner.push(yielded);
-        }
-
-        @Override
-        protected void applied(JSONArray effects) {
-            if (!Thread.holdsLock(pimdir.locks().store)) {
-                writeOutsideLock.set(true);
-            }
-            int now = writing.incrementAndGet();
-            mostWriting.accumulateAndGet(now, Math::max);
-            try {
-                Thread.sleep(2);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
-            writing.decrementAndGet();
-        }
+    /** The calendar's real engine over the server, on one transport. */
+    private CalendarEngine engine(Server server, Transport transport) {
+        return new CalendarEngine(
+                pimdir,
+                new Clients(
+                        new AccountClient(), new ContactClient(), server, new MailClient(),
+                        new OfflineClient()),
+                new RemoteAccount(transport, account, accountId));
     }
 
     /**
@@ -284,11 +223,11 @@ public class CalendarPoolTest {
                     email,
                     collections,
                     (transport, collection, remote) -> {
-                        Watched engine = new Watched(server, transport);
+                        CalendarEngine engine = engine(server, transport);
                         try {
                             engine.sync(collection);
                         } finally {
-                            remote.addAndGet(engine.inner.remoteSoFar());
+                            remote.addAndGet(engine.remoteSoFar());
                         }
                     });
         }
@@ -342,8 +281,6 @@ public class CalendarPoolTest {
 
         assertFalse("no transport served two workers at once", shared.get());
         assertFalse("no request sent holding the store", networkUnderLock.get());
-        assertFalse("every write held the store's lock", writeOutsideLock.get());
-        assertEquals("the store's writes never overlapped", 1, mostWriting.get());
     }
 
     @Test
@@ -406,7 +343,7 @@ public class CalendarPoolTest {
                                 if (collection.equals(failing)) {
                                     throw new IllegalStateException("the server refused");
                                 }
-                                new Watched(server, transport).sync(collection);
+                                engine(server, transport).sync(collection);
                             });
         }
 

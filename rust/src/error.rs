@@ -344,16 +344,14 @@ mod tests {
     use io_webdav::{
         rfc4918::send::WebdavSendError, rfc6578::sync_collection::WebdavSyncCollectionError,
     };
+    use serde_json::{Value, from_slice, to_string};
 
     use crate::error::{BridgeError, REFUSED, coroutine_error, parts_failure, refused_for_good};
 
     #[test]
     fn bridge_error_serializes_the_wire_shape() {
         let plain: BridgeError = "Invalid URL".into();
-        assert_eq!(
-            serde_json::to_string(&plain).unwrap(),
-            r#"{"error":"Invalid URL"}"#,
-        );
+        assert_eq!(to_string(&plain).unwrap(), r#"{"error":"Invalid URL"}"#,);
 
         let http = BridgeError {
             message: "WebDAV server returned HTTP 412".into(),
@@ -361,7 +359,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            serde_json::to_string(&http).unwrap(),
+            to_string(&http).unwrap(),
             r#"{"error":"WebDAV server returned HTTP 412","status":412}"#,
         );
     }
@@ -406,13 +404,48 @@ mod tests {
         }
     }
 
+    /// A create or update refused for a `UID` the collection already holds
+    /// crosses with the status the server wrapped it in: Java tells that
+    /// item's refusal from a failed pass by the status alone.
+    #[test]
+    fn a_duplicate_uid_refusal_crosses_with_its_status() {
+        for status in [403, 409] {
+            let send = WebdavSendError::DuplicateUid {
+                status,
+                body: String::new(),
+            };
+            let err = coroutine_error(&send);
+            assert_eq!(err.status, Some(status));
+            assert!(err.message.contains("same UID"), "{}", err.message);
+        }
+    }
+
+    /// Java tells a move the server cannot do (Google answers 404, others
+    /// 405 or 501), which it meets by an upload, from one refused for the
+    /// member's ETag or its `UID`, which refuses the create: by the status.
+    #[test]
+    fn a_refused_move_crosses_with_its_status() {
+        for status in [404, 405, 412, 501] {
+            let send = WebdavSendError::HttpStatus {
+                status,
+                body: String::new(),
+            };
+            assert_eq!(coroutine_error(&send).status, Some(status));
+        }
+        let send = WebdavSendError::DuplicateUid {
+            status: 409,
+            body: String::new(),
+        };
+        assert_eq!(coroutine_error(&send).status, Some(409));
+    }
+
     /// A coroutine failure crosses with its causes, one level each, as the
     /// libraries' messages held them before they stopped printing them.
     #[test]
     fn a_coroutine_failure_crosses_with_its_causes() {
         use io_msgraph::v1::send::MsgraphSendError;
 
-        let cause = serde_json::from_slice::<serde_json::Value>(b"").unwrap_err();
+        let cause = from_slice::<Value>(b"").unwrap_err();
         let failure = coroutine_error(&MsgraphSendError::ParseResponse(cause));
 
         assert_eq!(

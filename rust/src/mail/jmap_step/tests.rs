@@ -1,31 +1,19 @@
 //! # JMAP read tests
 //!
-//! Blob reads over a fake account; a run's changes shared.
-//!
-//! The fake answers the real [`JmapCalls`] as a server does where it
-//! matters: `Email/get` by ids, blob downloads (RFC 8620 §6.2).
+//! Blob reads over hand-built gets and downloads; a run's changes shared.
 
 use std::{
     collections::BTreeMap,
+    fs,
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use io_jmap::rfc8620::session::JmapSession;
 use jiff::{SignedDuration, Timestamp};
-use secrecy::SecretString;
-use serde_json::{Map, Value, from_value, json};
+use serde_json::{from_value, json};
 use tempfile::TempDir;
-use url::Url;
 
-use crate::{
-    client::{
-        Auth, Client,
-        fake::{BoxedServer, FakeRequest, FakeResponse, FakeServer, jmap_session},
-        jmap::{Jmap, JmapCalls},
-    },
-    mail::jmap_step::*,
-};
+use crate::{error::BridgeError, mail::jmap_step::*};
 
 /// The `n`th newest message's date, an hour apart, received a minute
 /// after it was written.
@@ -54,172 +42,118 @@ fn email(n: usize, mailboxes: &[&str]) -> JmapEmail {
     .unwrap()
 }
 
-/// A JMAP account, newest first, and what was asked of it.
-struct FakeAccount {
-    emails: Vec<JmapEmail>,
-    /// Blobs whose download fails, with the status it fails with.
-    failing: BTreeMap<String, u16>,
-    downloads: Vec<String>,
-    gets: Vec<Vec<String>>,
-}
-
-fn account(size: usize) -> FakeAccount {
-    FakeAccount {
-        emails: (0..size).map(|n| email(n, &["inbox"])).collect(),
-        failing: BTreeMap::new(),
-        downloads: Vec::new(),
-        gets: Vec::new(),
-    }
-}
-
-/// The session of the account `a1`, downloading by an RFC 8620 section 6.2
-/// template.
-fn session() -> JmapSession {
-    let mut session = jmap_session(json!({}), json!({ "urn:ietf:params:jmap:mail": "a1" }));
-    session.download_url =
-        "https://api.example.com/jmap/download/{accountId}/{blobId}/{name}?accept={type}".into();
-    session
-}
-
-impl FakeAccount {
-    /// Runs `verb` over the calls of a session on this account.
-    fn serve<T>(&mut self, verb: impl FnOnce(&mut JmapCalls<'_, '_, BoxedServer<'_>>) -> T) -> T {
-        let server = FakeServer::boxed(|request| self.answer(request));
-        let mut client = Client::new(server);
-        let mut jmap = Jmap {
-            client: &mut client,
-            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-            auth: Auth::Bearer("token"),
-        };
-        let mut calls = JmapCalls {
-            jmap: &mut jmap,
-            session: session(),
-            auth: SecretString::from("Bearer token"),
-        };
-        verb(&mut calls)
-    }
-
-    /// Answers one request: a blob download, or one JMAP API request, its
-    /// method calls in order (RFC 8620 section 3.4).
-    fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-        assert_eq!(request.header("Authorization"), Some("Bearer token"));
-        if let Some(blob) = request.path.strip_prefix("/jmap/download/a1/") {
-            assert_eq!(request.method, "GET");
-            let (blob, name) = blob.split_once('/').unwrap();
-            assert_eq!(name, "message.eml");
-            assert_eq!(request.param("accept"), Some("message/rfc822"));
-            return self.download(blob);
-        }
-        assert_eq!(
-            (request.method.as_str(), request.path.as_str()),
-            ("POST", "/jmap/")
-        );
-
-        let calls: Vec<(String, Map<String, Value>, String)> =
-            from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-        let mut responses = Vec::new();
-        for (name, args, id) in calls {
-            assert_eq!(args["accountId"], "a1");
-            let (name, result) = match name.as_str() {
-                "Email/get" => {
-                    let ids: Vec<String> = from_value(args["ids"].clone()).unwrap();
-                    let properties = &args["properties"];
-                    assert_eq!(properties, &json!(["id", "blobId"]));
-                    self.gets.push(ids.clone());
-                    let list: Vec<JmapEmail> = self
-                        .emails
-                        .iter()
-                        .filter(|email| ids.contains(email.id.as_ref().unwrap()))
-                        .cloned()
-                        .collect();
-                    let gone = ids
-                        .into_iter()
-                        .filter(|id| !list.iter().any(|email| email.id.as_ref() == Some(id)))
-                        .collect();
-                    ("Email/get", self.got(list, gone))
-                }
-                other => panic!("unexpected method {other}"),
-            };
-            responses.push(json!([name, result, id]));
-        }
-
-        let body = json!({ "methodResponses": responses, "sessionState": "s0" });
-        FakeResponse::json(200, &body)
-    }
-
-    /// An `Email/get` response listing `list`, `gone` not found.
-    fn got(&self, list: Vec<JmapEmail>, gone: Vec<String>) -> Value {
-        json!({ "accountId": "a1", "state": "s1", "list": list, "notFound": gone })
-    }
-
-    /// One blob's download: its message, or the status it fails with.
-    fn download(&mut self, blob: &str) -> FakeResponse {
-        self.downloads.push(blob.to_string());
-        if let Some(status) = self.failing.get(blob) {
-            return FakeResponse::empty(*status);
-        }
-        FakeResponse {
-            content_type: "message/rfc822",
-            body: format!("Subject: {blob}\r\n\r\nBody\r\n").into_bytes(),
-            ..FakeResponse::empty(200)
-        }
-    }
-}
-
 fn ids(range: Range<usize>) -> Vec<String> {
     range.map(|n| format!("e{n:03}")).collect()
 }
 
+/// What a read asked: its `Email/get` chunks and its downloads.
+#[derive(Default)]
+struct Asked {
+    gets: Vec<Vec<String>>,
+    downloads: Vec<String>,
+}
+
+/// Reads `asked` over an account of `size` emails, `chunk` ids a get, the
+/// downloads of `failing` blobs failing with their status.
+fn read(
+    size: usize,
+    asked: &[String],
+    chunk: usize,
+    failing: &[(&str, u16)],
+    dir: &TempDir,
+) -> (Result<Sources, BridgeError>, Asked) {
+    let emails: Vec<JmapEmail> = (0..size).map(|n| email(n, &["inbox"])).collect();
+    let mut calls = Asked::default();
+    let read = read_sources(
+        &mut calls,
+        asked,
+        chunk,
+        dir.path(),
+        |calls, ids| {
+            calls.gets.push(ids.clone());
+            Ok(emails
+                .iter()
+                .filter(|email| ids.contains(email.id.as_ref().unwrap()))
+                .cloned()
+                .collect())
+        },
+        |calls, blob| {
+            calls.downloads.push(blob.to_string());
+            match failing.iter().find(|(failed, _)| *failed == blob) {
+                Some((_, status)) => Err(BridgeError {
+                    message: "refused".into(),
+                    status: Some(*status),
+                    ..Default::default()
+                }),
+                None => Ok(format!("Subject: {blob}\r\n\r\nBody\r\n").into_bytes()),
+            }
+        },
+    );
+    (read, calls)
+}
+
 #[test]
 fn blobs_are_named_in_one_get_then_downloaded_one_by_one() {
-    let mut account = account(20);
-    account.failing.insert("b004".into(), 500);
     let dir = TempDir::new().unwrap();
     let mut asked = ids(0..10);
     asked.push("gone".into());
 
-    let read = account
-        .serve(|calls| calls.sources(&asked, 50, dir.path()))
-        .unwrap();
+    let (read, calls) = read(20, &asked, 50, &[("b004", 500)], &dir);
+    let read = read.unwrap();
 
-    assert_eq!(account.gets.len(), 1);
-    assert_eq!(account.downloads.len(), 10);
+    assert_eq!(calls.gets.len(), 1);
+    assert_eq!(calls.downloads.len(), 10);
     assert_eq!(read.gone, ["gone"], "gone, not failed");
-    let read: Vec<&str> = read
+    let fetched: Vec<&str> = read
         .fetched
         .iter()
         .map(|source| source.id.as_str())
         .collect();
-    assert_eq!(read.len(), 9);
-    assert!(!read.contains(&"e004"));
+    assert_eq!(fetched.len(), 9);
+    assert!(!fetched.contains(&"e004"), "a failed download is left out");
+    let written = fs::read(&read.fetched[0].path).unwrap();
+    assert_eq!(written, b"Subject: b000\r\n\r\nBody\r\n");
 }
 
 #[test]
 fn blobs_are_named_a_chunk_at_a_time() {
-    let mut account = account(20);
     let dir = TempDir::new().unwrap();
 
-    let read = account
-        .serve(|calls| calls.sources(&ids(0..10), 4, dir.path()))
-        .unwrap()
-        .fetched;
+    let (read, calls) = read(20, &ids(0..10), 4, &[], &dir);
 
-    assert_eq!(read.len(), 10);
-    let chunks: Vec<usize> = account.gets.iter().map(Vec::len).collect();
+    assert_eq!(read.unwrap().fetched.len(), 10);
+    let chunks: Vec<usize> = calls.gets.iter().map(Vec::len).collect();
     assert_eq!(chunks, [4, 4, 2]);
 }
 
 #[test]
 fn an_expired_token_fails_the_sources() {
-    let mut account = account(5);
-    account.failing.insert("b001".into(), 401);
     let dir = TempDir::new().unwrap();
 
-    let err = account
-        .serve(|calls| calls.sources(&ids(0..5), 50, dir.path()))
-        .unwrap_err();
+    let (read, calls) = read(5, &ids(0..5), 50, &[("b001", 401)], &dir);
 
-    assert_eq!(err.status, Some(401));
+    assert_eq!(read.unwrap_err().status, Some(401));
+    assert_eq!(calls.downloads, ["b000", "b001"], "nothing after it");
+}
+
+#[test]
+fn only_an_expired_token_fails_a_download_for_the_read() {
+    let failed = |status| BridgeError {
+        status: Some(status),
+        ..Default::default()
+    };
+    assert_eq!(download_failure(&failed(401)), Download::Fail);
+    for status in [403, 404, 500, 503] {
+        assert_eq!(
+            download_failure(&failed(status)),
+            Download::Skip,
+            "{status}"
+        );
+    }
+    assert_eq!(
+        gone_ids(&ids(0..3), &[email(1, &["inbox"])]),
+        ["e000", "e002"]
+    );
 }
 
 #[test]

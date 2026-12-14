@@ -19,28 +19,40 @@
 //! written as its master, then each occurrence held otherwise as its
 //! instance: patched, deleted, or patched back, Graph having no reset.
 
-use core::future::Future;
+use core::{future::Future, pin::pin};
 use std::collections::BTreeMap;
 
+use io_free::{
+    driver::{CoroutineState, Driver},
+    io::Io,
+};
+
 use io_msgraph::v1::{
-    rest::users::{
-        calendars::{
-            MsgraphCalendar,
-            list::{MsgraphCalendarListParams, MsgraphCalendarListResponse, msgraph_calendar_list},
-        },
-        events::{
-            MsgraphEvent, MsgraphEventType,
-            delete::msgraph_event_delete,
-            get::msgraph_event_get,
-            ical::{MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND},
-            instances::msgraph_event_instance_list,
-            list::{MsgraphEventListParams, MsgraphEventListResponse, msgraph_event_list},
-            update::msgraph_event_update,
+    rest::{
+        batch::MsgraphBatchResponse,
+        users::{
+            calendars::{
+                MsgraphCalendar,
+                list::{
+                    MsgraphCalendarListParams, MsgraphCalendarListResponse, msgraph_calendar_list,
+                },
+            },
+            events::{
+                MsgraphEvent, MsgraphEventType,
+                delete::msgraph_event_delete,
+                get::msgraph_event_get,
+                ical::{MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND},
+                instances::msgraph_event_instance_list,
+                list::{MsgraphEventListParams, MsgraphEventListResponse, msgraph_event_list},
+                update::msgraph_event_update,
+            },
         },
     },
     send::{MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send},
 };
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
+use log::{debug, warn};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, to_value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -48,16 +60,19 @@ use url::Url;
 use crate::{
     calendar::{
         Calendar, Event, EventRef,
+        msgraph::write::{
+            GraphAsk, GraphCall, GraphReply, graph_entry_update, graph_series_create,
+        },
         occurrence::{
-            OccurrenceChange, OccurrenceWrite, no_instance, occurrence_changes, occurrence_window,
-            occurrences, refuse_ranges, set_apart, unattended,
+            OccurrenceChange, OccurrenceWrite, no_instance, occurrence_changes, occurrences,
+            refuse_ranges, set_apart, unattended,
         },
     },
     client::{
         Host,
         msgraph::{IO, Msgraph, alone, batched, graph_url, parse_graph_url},
     },
-    error::{BridgeError, REFUSED, chain, parts_failure},
+    error::{BridgeError, REFUSED, chain},
     offline::default_role,
 };
 
@@ -148,53 +163,7 @@ impl<H: Host> Msgraph<'_, H> {
     /// failure 412, the create staying staged. An override of this and
     /// future occurrences is refused before anything is written.
     pub fn create_event(&mut self, calendar: &str, ical: &str) -> Result<EventRef, BridgeError> {
-        refuse_ranges(ical, "Microsoft Graph")?;
-        let (overridden, excluded) = set_apart(ical)?;
-        let quiet = match overridden || excluded {
-            true => unattended(ical)?,
-            false => None,
-        };
-        let created = self.create_master(calendar, quiet.as_deref().unwrap_or(ical))?;
-        if !overridden && !excluded {
-            return Ok(created);
-        }
-
-        let mut entry = GraphEntry {
-            msgraph: Msgraph {
-                client: self.client,
-                token: self.token,
-            },
-            id: &created.id,
-        };
-        let written = entry
-            .write_occurrences(quiet.as_deref().unwrap_or(ical), None)
-            .and_then(|change_key| match &quiet {
-                Some(_) => entry.invite(ical),
-                None => Ok(change_key),
-            });
-        match written {
-            Ok(change_key) => Ok(EventRef {
-                id: created.id,
-                etag: change_key,
-            }),
-            Err(err) => {
-                if let Err(undo) = entry.msgraph.remove_event(&created.id) {
-                    log::warn!("cannot delete series {} again: {undo}", created.id);
-                }
-                let message = format!(
-                    "Graph took the series created in {calendar} without all its \
-                     occurrences, so it was deleted again: {err}"
-                );
-                Err(match err.status {
-                    Some(REFUSED) => BridgeError::refusal(message),
-                    _ => BridgeError {
-                        message,
-                        status: Some(412),
-                        ..Default::default()
-                    },
-                })
-            }
-        }
+        self.drive(graph_series_create(Io::new(), calendar, ical))
     }
 
     /// Files an iCalendar object's master as an event ([`Self::create_event`]).
@@ -214,7 +183,7 @@ impl<H: Host> Msgraph<'_, H> {
         if uid.is_some() && stored.stashed_uid() != uid {
             let coroutine = msgraph_event_delete(IO, &auth, "me", &created.id);
             if let Err(err) = self.run(coroutine) {
-                log::warn!(
+                warn!(
                     "cannot delete event {} that lost its UID: {err}",
                     created.id
                 );
@@ -255,23 +224,15 @@ impl<H: Host> Msgraph<'_, H> {
     /// `if_match`; one read or answered gone (404, 410) is deleted already.
     pub fn delete_event(&mut self, id: &str, if_match: Option<&str>) -> Result<(), BridgeError> {
         let auth = self.auth();
-        let gone = |err: &BridgeError| matches!(err.status, Some(404 | 410));
         if if_match.is_some() {
-            let current = match self.fetch_event(id) {
-                Err(err) if gone(&err) => {
-                    log::debug!("event {id} gone already");
-                    return Ok(());
-                }
-                read => read?,
+            let Some(current) = delete_read(id, self.fetch_event(id))? else {
+                return Ok(());
             };
             check_revision(id, &current, if_match)?;
         }
 
         let coroutine = msgraph_event_delete(IO, &auth, "me", id);
-        match self.run(coroutine) {
-            Err(err) if gone(&err) => Ok(()),
-            deleted => deleted.map(|_| ()),
-        }
+        deleted(self.run(coroutine).map(drop))
     }
 
     /// Reads one event with everything the projection reads, its stash
@@ -292,14 +253,9 @@ impl<H: Host> Msgraph<'_, H> {
             return Ok((master, Vec::new()));
         }
 
-        let today = self
-            .client
-            .host
-            .now()
-            .to_zoned_datetime(TimeZone::UTC)
-            .date();
+        let today = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
         let Some(windows) = series_windows(&master, today) else {
-            log::warn!("series {id} has no readable range, its exceptions are skipped");
+            warn!("series {id} has no readable range, its exceptions are skipped");
             return Ok((master, Vec::new()));
         };
         let auth = self.auth();
@@ -332,22 +288,8 @@ impl<H: Host> Msgraph<'_, H> {
             Output = Result<MsgraphSendOutput<MsgraphEventListResponse>, MsgraphSendError>,
         >,
     ) -> Result<Vec<MsgraphEvent>, BridgeError> {
-        let auth = self.auth();
-        let mut page = self.run(coroutine)?;
-
-        let mut events = Vec::new();
-        loop {
-            events.extend(page.value);
-
-            let Some(next) = page.next_link else {
-                break;
-            };
-            let url = parse_graph_url(&next)?;
-            let request = MsgraphRequest::get(&auth, url);
-            page = self.run(msgraph_send::<_, MsgraphEventListResponse>(IO, request))?;
-        }
-
-        Ok(events)
+        let page = self.run(coroutine)?;
+        pages(page, |next| self.event_page(next))
     }
 }
 
@@ -409,151 +351,53 @@ pub struct GraphEntry<'w, H> {
 }
 
 impl<H: Host> GraphEntry<'_, H> {
-    /// Writes the master, patched from the server copy, then each occurrence.
-    ///
-    /// The patch is what changed against the copy `if_match` checked. An
-    /// occurrence not landing answers 412 once the rest is written, the edit
-    /// staying staged; refused for good alone, [`REFUSED`], not a wait.
+    /// Writes the master, patched from the server copy, then each
+    /// occurrence ([`graph_entry_update`]).
     pub fn update(
         &mut self,
         ical: &str,
         if_match: Option<&str>,
     ) -> Result<Option<String>, BridgeError> {
-        let id = self.id;
-        refuse_ranges(ical, "Microsoft Graph")?;
-        let (current, exceptions) = self.msgraph.fetch_series(id)?;
-        check_revision(id, &current, if_match)?;
-
-        let held: Vec<&MsgraphEvent> = exceptions.iter().collect();
-        let base = current.to_ical_series(&held);
-        let patch = MsgraphEvent::update_from_ical(ical.as_bytes(), base.as_bytes())
-            .map_err(|err| err.to_string())?;
-        let pending = occurrence_changes(ical, &base)?;
-
-        // NOTE: an edit of occurrences alone leaves the master as it is.
-        let wrote = patch != MsgraphEvent::default();
-        let mut change_key = current.change_key.clone();
-        if wrote {
-            change_key = self.msgraph.patch_event(id, &patch)?.change_key;
-        }
-        if pending.is_empty() {
-            return Ok(change_key);
-        }
-
-        let read = (!wrote).then_some((current, exceptions));
-        self.write_occurrences(ical, read)
-            .map_err(|err| match err.status {
-                Some(REFUSED) => BridgeError::refusal(format!(
-                    "Graph refuses an occurrence of event {id} for good: {err}"
-                )),
-                _ => BridgeError {
-                    message: format!(
-                        "Event {id} was written to Graph without all its occurrences: {err}"
-                    ),
-                    status: Some(412),
-                    ..Default::default()
-                },
-            })
+        let coroutine = graph_entry_update(Io::new(), self.id, ical, if_match);
+        self.msgraph.drive(coroutine)
     }
+}
 
-    /// Writes each occurrence the object holds otherwise than its series,
-    /// answering the master's revision once all landed, else the first error.
-    ///
-    /// The series is the one `read`, unless the master was written since:
-    /// Exchange discards the exceptions when a series' pattern moves.
-    fn write_occurrences(
+/// The driver of the entry writes ([`GraphCall`]): each call they ask run
+/// as one read or one request.
+impl<H: Host> Msgraph<'_, H> {
+    /// Drives an entry write to completion.
+    fn drive<T>(
         &mut self,
-        ical: &str,
-        read: Option<(MsgraphEvent, Vec<MsgraphEvent>)>,
-    ) -> Result<Option<String>, BridgeError> {
-        let id = self.id;
-        let (master, exceptions) = match read {
-            Some(read) => read,
-            None => self.msgraph.fetch_series(id)?,
-        };
-        let held: Vec<&MsgraphEvent> = exceptions.iter().collect();
-        let server = master.to_ical_series(&held);
-
-        let mut failures = Vec::new();
-        for change in occurrence_changes(ical, &server)? {
-            if let Err(err) = self.write_occurrence(&master, &exceptions, &change) {
-                log::warn!(
-                    "cannot write occurrence {} of event {id}: {err}",
-                    change.stamp()
-                );
-                failures.push(err);
-            }
-        }
-
-        match parts_failure(failures) {
-            None => Ok(self.msgraph.fetch_event(id)?.change_key),
-            Some(err) => Err(err),
-        }
-    }
-
-    /// Adds the attendees `ical` names to the series, Graph inviting them
-    /// to it and to each occurrence it sets apart; answers its revision.
-    fn invite(&mut self, ical: &str) -> Result<Option<String>, BridgeError> {
-        let event =
-            MsgraphEvent::create_from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
-        let patch = MsgraphEvent {
-            attendees: event.attendees,
-            ..Default::default()
-        };
-        Ok(self.msgraph.patch_event(self.id, &patch)?.change_key)
-    }
-
-    /// Writes one occurrence through its instance: among the exceptions read
-    /// with the series, else among the instances of a window around it, each
-    /// told by the identity its projection gives it.
-    fn write_occurrence(
-        &mut self,
-        master: &MsgraphEvent,
-        exceptions: &[MsgraphEvent],
-        change: &OccurrenceChange,
-    ) -> Result<(), BridgeError> {
-        let id = self.id;
-        let told = |instance: &MsgraphEvent| {
-            occurrences(&master.to_ical_series(&[instance]))
-                .is_ok_and(|ids| ids.first() == Some(&change.id))
-        };
-
-        let instance = match exceptions.iter().find(|instance| told(instance)) {
-            Some(instance) => Some(instance.id.clone()),
-            None => {
-                let (start, end) = occurrence_window(change.id);
-                self.msgraph
-                    .instances(id, &start, &end)?
-                    .into_iter()
-                    .find(|instance| told(instance))
-                    .map(|instance| instance.id)
-            }
-        };
-
-        // NOTE: an occurrence with no instance is gone already, which is all
-        // a removal asks, or an override of no occurrence the series has,
-        // which Graph has nowhere to keep.
-        let Some(instance) = instance else {
-            return match change.write {
-                OccurrenceWrite::Delete => Ok(()),
-                OccurrenceWrite::Update { .. } => Err(no_instance("Graph", id, change)),
-            };
-        };
-
-        match &change.write {
-            OccurrenceWrite::Delete => match self.msgraph.remove_event(&instance) {
-                Err(err) if err.status == Some(404) => Ok(()),
-                deleted => deleted,
-            },
-            OccurrenceWrite::Update { staged, server } => {
-                let patch =
-                    MsgraphEvent::instance_update_from_ical(staged.as_bytes(), server.as_bytes())
-                        .map_err(|err| err.to_string())?;
-                match patch {
-                    Some(patch) => self.msgraph.patch_event(&instance, &patch).map(drop),
-                    None => Ok(()),
+        coroutine: impl Future<Output = Result<T, BridgeError>>,
+    ) -> Result<T, BridgeError> {
+        let coroutine = pin!(coroutine);
+        let mut driver = Driver::<GraphCall, _>::new(coroutine);
+        let mut reply = None;
+        loop {
+            match driver.resume(reply.take()) {
+                CoroutineState::Complete(written) => return written,
+                CoroutineState::Yielded(ask) => reply = Some(self.answer(ask)),
+                CoroutineState::Peeking(_) | CoroutineState::PeekingOr(..) => {
+                    return Err("Graph entry write peeked at no stream".into());
                 }
             }
+        }
+    }
+
+    /// Runs one call an entry write asks ([`GraphAsk`]).
+    fn answer(&mut self, ask: GraphAsk) -> GraphReply {
+        match ask {
+            GraphAsk::CreateMaster { calendar, ical } => {
+                GraphReply::Created(self.create_master(&calendar, &ical))
+            }
+            GraphAsk::Series(id) => GraphReply::Series(self.fetch_series(&id)),
+            GraphAsk::Event(id) => GraphReply::Event(self.fetch_event(&id)),
+            GraphAsk::Instances { id, start, end } => {
+                GraphReply::Instances(self.instances(&id, &start, &end))
+            }
+            GraphAsk::Patch { id, patch } => GraphReply::Event(self.patch_event(&id, &patch)),
+            GraphAsk::Remove(id) => GraphReply::Removed(self.remove_event(&id)),
         }
     }
 }
@@ -641,39 +485,15 @@ impl<H: Host> Msgraph<'_, H> {
             .into_iter()
             .enumerate()
         {
-            let read = match reply {
-                Some(reply) if reply.status == 404 => None,
-                Some(reply) if (200..300).contains(&reply.status) => {
-                    match reply.parse::<MsgraphEvent>() {
-                        Ok(event) => Some(event),
-                        Err(_) => alone(self.fetch_event(ids[index]))?,
-                    }
-                }
-                _ => alone(self.fetch_event(ids[index]))?,
+            let read = match batch_reply(reply) {
+                BatchReply::Gone => None,
+                BatchReply::Read(event) => Some(event),
+                BatchReply::Alone => alone(self.fetch_event(ids[index]))?,
             };
             masters.push(read);
         }
 
-        // NOTE: one job per window of every series, kept in window order, so
-        // the exceptions are gathered as the one-by-one read gathered them.
-        let mut jobs: Vec<(usize, Url)> = Vec::new();
-        for (index, master) in masters.iter().enumerate() {
-            let Some(master) = master else { continue };
-            if master.event_type != Some(MsgraphEventType::SeriesMaster) {
-                continue;
-            }
-            let Some(windows) = series_windows(master, today) else {
-                log::warn!(
-                    "series {} has no readable range, its exceptions are skipped",
-                    ids[index]
-                );
-                continue;
-            };
-            for (start, end) in windows {
-                jobs.push((index, instances_url(ids[index], &start, &end)?));
-            }
-        }
-
+        let jobs = jobs(ids, &masters, today)?;
         let urls: Vec<Url> = jobs.iter().map(|(_, url)| url.clone()).collect();
         let mut instances: Vec<Vec<MsgraphEvent>> = Vec::with_capacity(ids.len());
         instances.resize_with(ids.len(), Vec::new);
@@ -685,52 +505,127 @@ impl<H: Host> Msgraph<'_, H> {
             if gone[*index] {
                 continue;
             }
-            let page = match reply {
-                Some(reply) if reply.status == 404 => None,
-                Some(reply) if (200..300).contains(&reply.status) => {
-                    match reply.parse::<MsgraphEventListResponse>() {
-                        Ok(page) => Some(page),
-                        Err(_) => alone(self.event_page(url.as_str()))?,
-                    }
-                }
-                _ => alone(self.event_page(url.as_str()))?,
+            let page = match batch_reply(reply) {
+                BatchReply::Gone => None,
+                BatchReply::Read(page) => Some(page),
+                BatchReply::Alone => alone(self.event_page(url.as_str()))?,
             };
-            let Some(mut page) = page else {
+            let Some(page) = page else {
                 gone[*index] = true;
                 continue;
             };
-            loop {
-                instances[*index].extend(page.value);
-                let Some(next) = page.next_link else {
-                    break;
-                };
-                page = self.event_page(&next)?;
-            }
+            instances[*index].extend(pages(page, |next| self.event_page(next))?);
         }
 
-        let mut events = Vec::with_capacity(ids.len());
-        for (index, (master, instances)) in masters.into_iter().zip(instances).enumerate() {
-            let Some(master) = master else { continue };
-            if gone[index] {
-                continue;
-            }
-            let exceptions = unique(
-                instances
-                    .into_iter()
-                    .filter(|event| event.event_type == Some(MsgraphEventType::Exception))
-                    .collect(),
-            )?;
-            let exceptions: Vec<&MsgraphEvent> = exceptions.iter().collect();
-            events.push(Event {
-                id: master.id.clone(),
-                etag: master.change_key.clone(),
-                ical: master.to_ical_series(&exceptions),
-                ical_base64: None,
-            });
-        }
-
-        Ok(events)
+        entries(masters, instances, &gone)
     }
+}
+
+/// What one reply of a `$batch` read answers for.
+enum BatchReply<T> {
+    /// The resource is gone (404): left out.
+    Gone,
+    /// The resource, as the batch served it.
+    Read(T),
+    /// The batch could not serve it (a reply missing, failed or
+    /// unreadable): sent again alone.
+    Alone,
+}
+
+/// The reply of a `$batch` read for one resource, [`None`] when the batch
+/// had none for it.
+fn batch_reply<T: DeserializeOwned>(reply: Option<MsgraphBatchResponse>) -> BatchReply<T> {
+    match reply {
+        Some(reply) if reply.status == 404 => BatchReply::Gone,
+        Some(reply) if (200..300).contains(&reply.status) => match reply.parse() {
+            Ok(read) => BatchReply::Read(read),
+            Err(_) => BatchReply::Alone,
+        },
+        _ => BatchReply::Alone,
+    }
+}
+
+/// The instance listings an entry read sends: one per window of each
+/// series `masters` read, by the index of its id in `ids`.
+///
+/// They keep window order, so the exceptions are gathered as the
+/// one-by-one read ([`Msgraph::fetch_series`]) gathers them.
+fn jobs(
+    ids: &[&str],
+    masters: &[Option<MsgraphEvent>],
+    today: Date,
+) -> Result<Vec<(usize, Url)>, BridgeError> {
+    let mut jobs = Vec::new();
+    for (index, master) in masters.iter().enumerate() {
+        let Some(master) = master else { continue };
+        if master.event_type != Some(MsgraphEventType::SeriesMaster) {
+            continue;
+        }
+        let Some(windows) = series_windows(master, today) else {
+            warn!(
+                "series {} has no readable range, its exceptions are skipped",
+                ids[index]
+            );
+            continue;
+        };
+        for (start, end) in windows {
+            jobs.push((index, instances_url(ids[index], &start, &end)?));
+        }
+    }
+    Ok(jobs)
+}
+
+/// Every event of a listing from its first `page`, each `nextLink` read
+/// by `next` until none is left.
+fn pages(
+    mut page: MsgraphEventListResponse,
+    mut next: impl FnMut(&str) -> Result<MsgraphEventListResponse, BridgeError>,
+) -> Result<Vec<MsgraphEvent>, BridgeError> {
+    let mut events = Vec::new();
+    loop {
+        events.extend(page.value);
+        let Some(link) = page.next_link else {
+            break;
+        };
+        page = next(&link)?;
+    }
+    Ok(events)
+}
+
+/// The entries an entry read built: each master read, with the instances
+/// listed for it, but those gone (404) and the series `gone` marks.
+fn entries(
+    masters: Vec<Option<MsgraphEvent>>,
+    instances: Vec<Vec<MsgraphEvent>>,
+    gone: &[bool],
+) -> Result<Vec<Event>, BridgeError> {
+    let mut events = Vec::with_capacity(masters.len());
+    for (index, (master, instances)) in masters.into_iter().zip(instances).enumerate() {
+        let Some(master) = master else { continue };
+        if gone[index] {
+            continue;
+        }
+        events.push(entry(master, instances)?);
+    }
+    Ok(events)
+}
+
+/// One entry: its master at its `changeKey`, with the exceptions among
+/// the `instances` of its windows, each once.
+fn entry(master: MsgraphEvent, instances: Vec<MsgraphEvent>) -> Result<Event, BridgeError> {
+    let exceptions = unique(
+        instances
+            .into_iter()
+            .filter(|event| event.event_type == Some(MsgraphEventType::Exception))
+            .collect(),
+    )?;
+    let exceptions: Vec<&MsgraphEvent> = exceptions.iter().collect();
+    Ok(Event {
+        ical: master.to_ical_series(&exceptions),
+        id: master.id,
+        etag: master.change_key,
+        ical_base64: None,
+    })
 }
 
 /// Drops the events a page boundary repeated, Graph overlapping
@@ -797,6 +692,178 @@ fn series_windows(master: &MsgraphEvent, today: Date) -> Option<Vec<(String, Str
     Some(windows)
 }
 
+/// How a new object is created: alone, or `whole`, its occurrences set
+/// apart written through their instances after it.
+struct CreatePlan {
+    /// Whether the object sets occurrences apart (overrides, exclusions).
+    whole: bool,
+    /// The object without its attendees, the master filed first, when
+    /// whole.
+    quiet: Option<String>,
+}
+
+/// How [`Msgraph::create_event`] files `ical`; an override of this and
+/// future occurrences is refused ([`refuse_ranges`]).
+fn create_plan(ical: &str) -> Result<CreatePlan, BridgeError> {
+    refuse_ranges(ical, "Microsoft Graph")?;
+    let (overridden, excluded) = set_apart(ical)?;
+    let whole = overridden || excluded;
+    let quiet = match whole {
+        true => unattended(ical)?,
+        false => None,
+    };
+    Ok(CreatePlan { whole, quiet })
+}
+
+/// What a series created in `calendar` without all its occurrences, and
+/// deleted again, answers: [`REFUSED`] when an occurrence was refused for
+/// good, 412 otherwise, the create staying staged.
+fn create_failure(calendar: &str, err: BridgeError) -> BridgeError {
+    let message = format!(
+        "Graph took the series created in {calendar} without all its \
+         occurrences, so it was deleted again: {err}"
+    );
+    match err.status {
+        Some(REFUSED) => BridgeError::refusal(message),
+        _ => BridgeError {
+            message,
+            status: Some(412),
+            ..Default::default()
+        },
+    }
+}
+
+/// Whether Graph answered the event gone (404, 410).
+fn gone(err: &BridgeError) -> bool {
+    matches!(err.status, Some(404 | 410))
+}
+
+/// The revision read of a delete of `id`: [`None`] when the event is gone
+/// already, nothing being left to delete.
+fn delete_read(
+    id: &str,
+    read: Result<MsgraphEvent, BridgeError>,
+) -> Result<Option<MsgraphEvent>, BridgeError> {
+    match read {
+        Err(err) if gone(&err) => {
+            debug!("event {id} gone already");
+            Ok(None)
+        }
+        read => read.map(Some),
+    }
+}
+
+/// A delete answered gone is done.
+fn deleted(answer: Result<(), BridgeError>) -> Result<(), BridgeError> {
+    match answer {
+        Err(err) if gone(&err) => Ok(()),
+        answer => answer,
+    }
+}
+
+/// What an entry write sends before its occurrences.
+#[derive(Debug)]
+struct EntryPlan {
+    /// The master's patch, [`None`] when the master is as Graph holds it.
+    patch: Option<MsgraphEvent>,
+    /// Whether occurrences are held otherwise than Graph holds them.
+    occurrences: bool,
+}
+
+/// What [`GraphEntry::update`] writes of `ical` over the series `current`
+/// with its `exceptions`, once its revision checks against `if_match`.
+///
+/// The patch is what changed against that copy; an edit of occurrences
+/// alone leaves the master as it is.
+fn entry_plan(
+    id: &str,
+    ical: &str,
+    current: &MsgraphEvent,
+    exceptions: &[MsgraphEvent],
+    if_match: Option<&str>,
+) -> Result<EntryPlan, BridgeError> {
+    check_revision(id, current, if_match)?;
+
+    let held: Vec<&MsgraphEvent> = exceptions.iter().collect();
+    let base = current.to_ical_series(&held);
+    let patch = MsgraphEvent::update_from_ical(ical.as_bytes(), base.as_bytes())
+        .map_err(|err| err.to_string())?;
+    let pending = occurrence_changes(ical, &base)?;
+
+    Ok(EntryPlan {
+        patch: (patch != MsgraphEvent::default()).then_some(patch),
+        occurrences: !pending.is_empty(),
+    })
+}
+
+/// What an entry write of event `id` answers when an occurrence did not
+/// land: [`REFUSED`] when refused for good, 412 otherwise, the edit
+/// staying staged.
+fn entry_failure(id: &str, err: BridgeError) -> BridgeError {
+    match err.status {
+        Some(REFUSED) => BridgeError::refusal(format!(
+            "Graph refuses an occurrence of event {id} for good: {err}"
+        )),
+        _ => BridgeError {
+            message: format!("Event {id} was written to Graph without all its occurrences: {err}"),
+            status: Some(412),
+            ..Default::default()
+        },
+    }
+}
+
+/// The instance among `instances` of the series `master` that stands for
+/// the occurrence `change` writes, told by the identity its projection
+/// gives it.
+fn held_instance<'a>(
+    master: &MsgraphEvent,
+    instances: &'a [MsgraphEvent],
+    change: &OccurrenceChange,
+) -> Option<&'a MsgraphEvent> {
+    instances.iter().find(|instance| {
+        occurrences(&master.to_ical_series(&[instance]))
+            .is_ok_and(|ids| ids.first() == Some(&change.id))
+    })
+}
+
+/// One occurrence write, sent to the instance standing for it.
+#[derive(Debug)]
+enum InstanceWrite {
+    /// The instance named is deleted.
+    Delete(String),
+    /// The instance named is patched.
+    Patch(String, Box<MsgraphEvent>),
+}
+
+/// What writing `change` sends the `instance` of series `id` standing for
+/// it, [`None`] when nothing.
+///
+/// An occurrence with no instance is gone already, which is all a removal
+/// asks, or an override of no occurrence the series has, which Graph has
+/// nowhere to keep ([`no_instance`]).
+fn occurrence_write(
+    id: &str,
+    instance: Option<String>,
+    change: &OccurrenceChange,
+) -> Result<Option<InstanceWrite>, BridgeError> {
+    let Some(instance) = instance else {
+        return match change.write {
+            OccurrenceWrite::Delete => Ok(None),
+            OccurrenceWrite::Update { .. } => Err(no_instance("Graph", id, change)),
+        };
+    };
+
+    match &change.write {
+        OccurrenceWrite::Delete => Ok(Some(InstanceWrite::Delete(instance))),
+        OccurrenceWrite::Update { staged, server } => {
+            let patch =
+                MsgraphEvent::instance_update_from_ical(staged.as_bytes(), server.as_bytes())
+                    .map_err(|err| err.to_string())?;
+            Ok(patch.map(|patch| InstanceWrite::Patch(instance, Box::new(patch))))
+        }
+    }
+}
+
 /// Refuses a write when the event moved on Graph since `if_match`, with
 /// the status a CalDAV server answers a failed precondition with.
 fn check_revision(
@@ -813,6 +880,8 @@ fn check_revision(
         _ => Ok(()),
     }
 }
+
+mod write;
 
 #[cfg(test)]
 mod tests;

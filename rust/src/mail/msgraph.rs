@@ -13,6 +13,7 @@
 //! list only the band they lack by `/messages` on `sentDateTime`, named by
 //! the summary `$select`.
 
+use core::cmp::Ordering;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -60,8 +61,10 @@ use io_pimdir::summary::{
     PimdirAddress, PimdirSummary,
     mail::{PimdirMailSummary, derive_meta, message_id},
 };
+use log::{debug, warn};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_str, to_string};
 use url::Url;
 
 use crate::{
@@ -131,7 +134,7 @@ impl<H: Host> Msgraph<'_, H> {
             let coroutine = msgraph_mail_folder_get(IO, &auth, "me", known);
             match self.run(coroutine) {
                 Ok(folder) => roles.push((folder.id, role)),
-                Err(err) => log::debug!("no well-known folder {known}: {err}"),
+                Err(err) => debug!("no well-known folder {known}: {err}"),
             }
         }
 
@@ -142,41 +145,12 @@ impl<H: Host> Msgraph<'_, H> {
 
         let coroutine = msgraph_mail_folder_list(IO, &auth, "me", &params);
         let first = self.run(coroutine)?;
-        let mut pending: Vec<(String, MsgraphMailFolder)> = self
-            .folder_pages(&auth, first)?
-            .into_iter()
-            .map(|folder| (path_segment(&folder.display_name), folder))
-            .collect();
-
-        let mut mailboxes = Vec::new();
-        while let Some((path, folder)) = pending.pop() {
-            if folder.child_folder_count.unwrap_or(0) > 0 {
-                let coroutine =
-                    msgraph_mail_child_folder_list(IO, &auth, "me", &folder.id, &params);
-                let first = self.run(coroutine)?;
-                for child in self.folder_pages(&auth, first)? {
-                    pending.push((
-                        format!("{path}/{}", path_segment(&child.display_name)),
-                        child,
-                    ));
-                }
-            }
-
-            let role = roles
-                .iter()
-                .find(|(id, _)| *id == folder.id)
-                .map_or("", |(_, role)| *role);
-            mailboxes.push((
-                folder.id,
-                Mailbox {
-                    label: path_label(&path),
-                    name: path,
-                    role: role.into(),
-                },
-            ));
-        }
-
-        Ok(mailboxes)
+        let top = self.folder_pages(&auth, first)?;
+        graph_roster(top, &roles, |folder| {
+            let coroutine = msgraph_mail_child_folder_list(IO, &auth, "me", &folder.id, &params);
+            let first = self.run(coroutine)?;
+            self.folder_pages(&auth, first)
+        })
     }
 
     /// Every folder of a listing, following its next links.
@@ -290,7 +264,8 @@ impl<H: Host> Msgraph<'_, H> {
         Ok(())
     }
 
-    /// Whether the folder `to` holds the `internetMessageId` of message `id`.
+    /// Whether the folder `to` holds the `internetMessageId` of message `id`
+    /// ([`copy_probe`]).
     fn holds_copy(&mut self, id: &str, to: &str) -> Result<bool, BridgeError> {
         let auth = self.auth();
         let mut url = graph_url(&format!("me/messages/{id}"))?;
@@ -302,13 +277,7 @@ impl<H: Host> Msgraph<'_, H> {
             return Ok(false);
         };
 
-        let filter = format!("internetMessageId eq '{}'", internet.replace('\'', "''"));
-        let mut url = graph_url(&format!("me/mailFolders/{to}/messages"))?;
-        url.query_pairs_mut()
-            .append_pair("$filter", &filter)
-            .append_pair("$select", "id")
-            .append_pair("$top", "1");
-        let request = MsgraphRequest::get(&auth, url);
+        let request = MsgraphRequest::get(&auth, copy_probe(to, &internet)?);
         let page = self.run(msgraph_send::<_, MsgraphMessageListResponse>(IO, request))?;
         Ok(!page.value.is_empty())
     }
@@ -346,6 +315,60 @@ impl<H: Host> Msgraph<'_, H> {
             }),
         }
     }
+}
+
+/// The folders of a mailbox roster as `(id, mailbox)`, from the top-level
+/// `folders` down, each folder's children read by `children`, each named
+/// by its `/`-joined path of escaped names ([`path_segment`]), its role by
+/// its id among `roles`.
+fn graph_roster(
+    folders: Vec<MsgraphMailFolder>,
+    roles: &[(String, &str)],
+    mut children: impl FnMut(&MsgraphMailFolder) -> Result<Vec<MsgraphMailFolder>, BridgeError>,
+) -> Result<Vec<(String, Mailbox)>, BridgeError> {
+    let mut pending: Vec<(String, MsgraphMailFolder)> = folders
+        .into_iter()
+        .map(|folder| (path_segment(&folder.display_name), folder))
+        .collect();
+
+    let mut mailboxes = Vec::new();
+    while let Some((path, folder)) = pending.pop() {
+        if folder.child_folder_count.unwrap_or(0) > 0 {
+            for child in children(&folder)? {
+                pending.push((
+                    format!("{path}/{}", path_segment(&child.display_name)),
+                    child,
+                ));
+            }
+        }
+
+        let role = roles
+            .iter()
+            .find(|(id, _)| *id == folder.id)
+            .map_or("", |(_, role)| *role);
+        mailboxes.push((
+            folder.id,
+            Mailbox {
+                label: path_label(&path),
+                name: path,
+                role: role.into(),
+            },
+        ));
+    }
+
+    Ok(mailboxes)
+}
+
+/// The listing of the folder `to` that holds a message whose
+/// `internetMessageId` is `internet`, its quotes doubled (OData).
+fn copy_probe(to: &str, internet: &str) -> Result<Url, BridgeError> {
+    let filter = format!("internetMessageId eq '{}'", internet.replace('\'', "''"));
+    let mut url = graph_url(&format!("me/mailFolders/{to}/messages"))?;
+    url.query_pairs_mut()
+        .append_pair("$filter", &filter)
+        .append_pair("$select", "id")
+        .append_pair("$top", "1");
+    Ok(url)
 }
 
 /// Whether a failed send may have gone out: any failure but a request
@@ -449,11 +472,9 @@ impl<H: Host> Msgraph<'_, H> {
     ) -> Result<MailPage, BridgeError> {
         let scope = &request.scope;
 
-        match &request.listing {
-            Listing::Delta { checkpoint } => {
-                let Some(link) = checkpoint.strip_prefix(DELTA_CHECKPOINT) else {
-                    return Ok(MailPage::rejected());
-                };
+        match route(request) {
+            Route::Rejected => Ok(MailPage::rejected()),
+            Route::Delta(link) => {
                 let mut items = Vec::new();
                 let mut vanished = Vec::new();
                 let mut next = link.to_string();
@@ -474,29 +495,8 @@ impl<H: Host> Msgraph<'_, H> {
                     }
                 }
             }
-            Listing::Round { cursor: None, band } if !band && request.covered => {
-                self.delta_page(folder, None, scope)
-            }
-            Listing::Round { cursor: None, .. } => {
-                self.band_page(folder, scope, Ceiling::default())
-            }
-            Listing::Round {
-                cursor: Some(cursor),
-                ..
-            } => {
-                if let Some(link) = cursor.strip_prefix(DELTA_CURSOR) {
-                    return self.delta_page(folder, Some(link), scope);
-                }
-                match cursor
-                    .strip_prefix(BAND_CURSOR)
-                    .and_then(|ceiling| serde_json::from_str::<Ceiling>(ceiling).ok())
-                {
-                    Some(ceiling) => self.band_page(folder, scope, ceiling),
-                    // NOTE: a cursor from before (a filtered delta's next
-                    // link) restarts the round.
-                    None => Ok(MailPage::rejected()),
-                }
-            }
+            Route::DeltaPage(link) => self.delta_page(folder, link, scope),
+            Route::Band(ceiling) => self.band_page(folder, scope, ceiling),
         }
     }
 
@@ -518,72 +518,9 @@ impl<H: Host> Msgraph<'_, H> {
         scope: &Scope,
         ceiling: Ceiling,
     ) -> Result<MailPage, BridgeError> {
-        let band = Band {
-            since: scope.since.clone(),
-            until: ceiling.until.clone(),
-            inclusive: ceiling.inclusive,
-        };
+        let band = band_of(scope, &ceiling);
         let page = self.band_messages(folder, &band, GRAPH_PAGE)?;
-
-        let mut items = Vec::with_capacity(page.value.len());
-        let mut fresh = 0;
-        let mut oldest: Option<String> = None;
-        let mut at_oldest: Vec<String> = Vec::new();
-        for message in page.value {
-            if ceiling.seen.contains(&message.id) {
-                continue;
-            }
-            fresh += 1;
-            if let Some(date) = message.sent_date_time.as_deref().and_then(utc) {
-                match oldest.as_deref().map(|oldest| date.as_str().cmp(oldest)) {
-                    None | Some(core::cmp::Ordering::Less) => {
-                        oldest = Some(date);
-                        at_oldest = vec![message.id.clone()];
-                    }
-                    Some(core::cmp::Ordering::Equal) => at_oldest.push(message.id.clone()),
-                    Some(core::cmp::Ordering::Greater) => (),
-                }
-            }
-            named(message, scope, &mut items);
-        }
-
-        if !page.more {
-            let ids = self.folder_ids(folder)?;
-            return Ok(MailPage::round(items, None, None).narrowed(true, Some(ids)));
-        }
-        let next = match oldest {
-            Some(oldest) if fresh > 0 => {
-                // NOTE: the ones listed at that second on the pages before
-                // stay listed, when the ceiling did not move.
-                let mut seen = at_oldest;
-                if ceiling.inclusive && ceiling.until.as_deref() == Some(oldest.as_str()) {
-                    seen.extend(ceiling.seen);
-                }
-                Ceiling {
-                    until: Some(oldest),
-                    inclusive: true,
-                    seen,
-                }
-            }
-            // NOTE: a whole page of one second listed already (over a page
-            // that second, or Graph reordered it): on below it, never by
-            // offset; the delta's first pass names what this misses.
-            _ if ceiling.inclusive && fresh == 0 => Ceiling {
-                until: ceiling.until,
-                ..Default::default()
-            },
-            // NOTE: a page of undated messages alone, which no ceiling
-            // resumes below; the delta's first pass names the rest.
-            _ => {
-                let ids = self.folder_ids(folder)?;
-                return Ok(MailPage::round(items, None, None).narrowed(true, Some(ids)));
-            }
-        };
-        let cursor = serde_json::to_string(&next).map_err(|err| err.to_string())?;
-        Ok(
-            MailPage::round(items, Some(format!("{BAND_CURSOR}{cursor}")), None)
-                .narrowed(true, None),
-        )
+        band_round_page(ceiling, page, scope, || self.folder_ids(folder))
     }
 
     /// Every message id a folder holds, `/messages` selecting the id alone
@@ -591,22 +528,16 @@ impl<H: Host> Msgraph<'_, H> {
     /// round hands on its last page (SYNC §4).
     fn folder_ids(&mut self, folder: &str) -> Result<Vec<String>, BridgeError> {
         let auth = self.auth();
-        let mut ids = Vec::new();
-        loop {
+        enumerate_ids(|skip| {
             let params = MsgraphMessageListParams {
                 top: Some(GRAPH_PAGE),
-                skip: (!ids.is_empty()).then_some(ids.len() as u32),
+                skip,
                 select: Some("id"),
                 ..Default::default()
             };
             let coroutine = msgraph_message_list(IO, &auth, "me", Some(folder), &params, None);
-            let page = self.run(coroutine)?;
-            let more = page.next_link.is_some() && !page.value.is_empty();
-            ids.extend(page.value.into_iter().map(|message| message.id));
-            if !more {
-                return Ok(ids);
-            }
-        }
+            self.run(coroutine)
+        })
     }
 
     /// One page of the unfiltered delta's first pass, as a round page: the
@@ -629,25 +560,7 @@ impl<H: Host> Msgraph<'_, H> {
             return Err("Graph refused a new message delta".into());
         };
 
-        let mut items = Vec::new();
-        let mut vanished = Vec::new();
-        changes(page.value, scope, &mut items, &mut vanished);
-        let narrowed = scope.since.is_some() || scope.until.is_some();
-        let mut reply = match (page.next_link, page.delta_link) {
-            (Some(next), _) => MailPage::round(items, Some(format!("{DELTA_CURSOR}{next}")), None)
-                .narrowed(narrowed, None),
-            (None, Some(link)) => {
-                let ids = match narrowed {
-                    true => Some(self.folder_ids(folder)?),
-                    false => None,
-                };
-                MailPage::round(items, None, Some(format!("{DELTA_CHECKPOINT}{link}")))
-                    .narrowed(narrowed, ids)
-            }
-            (None, None) => return Err("Graph delta page with no link".into()),
-        };
-        reply.vanished = vanished;
-        Ok(reply)
+        delta_round_page(page, scope, || self.folder_ids(folder))
     }
 
     /// Names the messages a delta listed by id alone, as the summary
@@ -671,14 +584,7 @@ impl<H: Host> Msgraph<'_, H> {
     ) -> Result<MessagesPage, BridgeError> {
         let auth = self.auth();
         let filter = band.filter();
-        let params = MsgraphMessageListParams {
-            top: Some(top),
-            select: Some(MESSAGE_SELECT),
-            expand: Some(MESSAGE_EXPAND),
-            filter: filter.as_deref(),
-            orderby: Some("sentDateTime desc"),
-            ..Default::default()
-        };
+        let params = band_params(filter.as_deref(), top);
         let coroutine = msgraph_message_list(IO, &auth, "me", Some(folder), &params, None);
         let page = self.run(coroutine)?;
         Ok(MessagesPage {
@@ -716,7 +622,7 @@ impl<H: Host> Msgraph<'_, H> {
         };
         match page {
             Ok(page) => Ok(Some(page)),
-            Err(err) if err.status == Some(410) && link.is_some() => Ok(None),
+            Err(err) if delta_expired(err.status, link) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -754,13 +660,10 @@ impl<H: Host> Msgraph<'_, H> {
                 else {
                     continue;
                 };
-                match reply.status {
-                    404 => (),
-                    200..300 => match reply.parse::<MsgraphMessage>() {
-                        Ok(message) => read.push(message),
-                        Err(_) => again.push(id.clone()),
-                    },
-                    _ => again.push(id.clone()),
+                match batch_item(reply) {
+                    Item::Read(message) => read.push(*message),
+                    Item::Gone => (),
+                    Item::Again => again.push(id.clone()),
                 }
             }
         }
@@ -774,6 +677,222 @@ impl<H: Host> Msgraph<'_, H> {
             }
         }
         Ok(read)
+    }
+}
+
+/// Where a page of a folder's listing is read from ([`route`]).
+#[derive(Debug, Eq, PartialEq)]
+enum Route<'a> {
+    /// A checkpoint or a cursor from before: the round restarts.
+    Rejected,
+    /// A delta from the link a checkpoint holds.
+    Delta(&'a str),
+    /// A page of the unfiltered delta's first pass, its first or the one
+    /// its next link names.
+    DeltaPage(Option<&'a str>),
+    /// A page of a band listed by `/messages`, below its ceiling.
+    Band(Ceiling),
+}
+
+/// Where the page `request` asks is read from: a delta from its checkpoint
+/// (one made under a reception filter refused), the delta's first pass for
+/// a round the coverage holds, a band for a first chunk, a widening or a
+/// band round, a round resuming where its cursor says.
+fn route(request: &MailRequest) -> Route<'_> {
+    match &request.listing {
+        Listing::Delta { checkpoint } => match checkpoint.strip_prefix(DELTA_CHECKPOINT) {
+            Some(link) => Route::Delta(link),
+            None => Route::Rejected,
+        },
+        Listing::Round { cursor: None, band } if !band && request.covered => Route::DeltaPage(None),
+        Listing::Round { cursor: None, .. } => Route::Band(Ceiling::default()),
+        Listing::Round {
+            cursor: Some(cursor),
+            ..
+        } => {
+            if let Some(link) = cursor.strip_prefix(DELTA_CURSOR) {
+                return Route::DeltaPage(Some(link));
+            }
+            match cursor
+                .strip_prefix(BAND_CURSOR)
+                .and_then(|ceiling| from_str::<Ceiling>(ceiling).ok())
+            {
+                Some(ceiling) => Route::Band(ceiling),
+                // NOTE: a cursor from before (a filtered delta's next
+                // link) restarts the round.
+                None => Route::Rejected,
+            }
+        }
+    }
+}
+
+/// Whether a delta failing with `status` failed on a link Graph expired
+/// (410), which a new first pass replaces; a first page failing so fails.
+fn delta_expired(status: Option<u16>, link: Option<&str>) -> bool {
+    status == Some(410) && link.is_some()
+}
+
+/// The band a page lists: from the scope's floor alone below the ceiling.
+///
+/// The first page has none: a message is submitted after its `Date`, so a
+/// ceiling on `sentDateTime` would miss one the band holds by its `Date`.
+fn band_of(scope: &Scope, ceiling: &Ceiling) -> Band {
+    Band {
+        since: scope.since.clone(),
+        until: ceiling.until.clone(),
+        inclusive: ceiling.inclusive,
+    }
+}
+
+/// One band page's members, those `ceiling` saw left out, and the ceiling
+/// the next page resumes below: [`None`] on the band's last page.
+fn next_ceiling(
+    ceiling: Ceiling,
+    page: MessagesPage,
+    scope: &Scope,
+) -> (Vec<Named>, Option<Ceiling>) {
+    let mut items = Vec::with_capacity(page.value.len());
+    let mut fresh = 0;
+    let mut oldest: Option<String> = None;
+    let mut at_oldest: Vec<String> = Vec::new();
+    for message in page.value {
+        if ceiling.seen.contains(&message.id) {
+            continue;
+        }
+        fresh += 1;
+        if let Some(date) = message.sent_date_time.as_deref().and_then(utc) {
+            match oldest.as_deref().map(|oldest| date.as_str().cmp(oldest)) {
+                None | Some(Ordering::Less) => {
+                    oldest = Some(date);
+                    at_oldest = vec![message.id.clone()];
+                }
+                Some(Ordering::Equal) => at_oldest.push(message.id.clone()),
+                Some(Ordering::Greater) => (),
+            }
+        }
+        named(message, scope, &mut items);
+    }
+
+    if !page.more {
+        return (items, None);
+    }
+    let next = match oldest {
+        Some(oldest) if fresh > 0 => {
+            // NOTE: the ones listed at that second on the pages before
+            // stay listed, when the ceiling did not move.
+            let mut seen = at_oldest;
+            if ceiling.inclusive && ceiling.until.as_deref() == Some(oldest.as_str()) {
+                seen.extend(ceiling.seen);
+            }
+            Some(Ceiling {
+                until: Some(oldest),
+                inclusive: true,
+                seen,
+            })
+        }
+        // NOTE: a whole page of one second listed already (over a page
+        // that second, or Graph reordered it): on below it, never by
+        // offset; the delta's first pass names what this misses.
+        _ if ceiling.inclusive && fresh == 0 => Some(Ceiling {
+            until: ceiling.until,
+            ..Default::default()
+        }),
+        // NOTE: a page of undated messages alone, which no ceiling
+        // resumes below; the delta's first pass names the rest.
+        _ => None,
+    };
+    (items, next)
+}
+
+/// One page of a band round ([`next_ceiling`]), every page narrowed (SYNC
+/// §4): the `sentDateTime` filter misses an undated message and one it does
+/// not date as `Date` does, so the last page hands the folder's every id,
+/// read by `enumerate`.
+fn band_round_page(
+    ceiling: Ceiling,
+    page: MessagesPage,
+    scope: &Scope,
+    enumerate: impl FnOnce() -> Result<Vec<String>, BridgeError>,
+) -> Result<MailPage, BridgeError> {
+    let (items, next) = next_ceiling(ceiling, page, scope);
+    let Some(next) = next else {
+        let ids = enumerate()?;
+        return Ok(MailPage::round(items, None, None).narrowed(true, Some(ids)));
+    };
+    let cursor = to_string(&next).map_err(|err| err.to_string())?;
+    Ok(MailPage::round(items, Some(format!("{BAND_CURSOR}{cursor}")), None).narrowed(true, None))
+}
+
+/// One page of the unfiltered delta's first pass as a round page: the next
+/// link the cursor, the last page's delta link the checkpoint.
+///
+/// A row is kept by its `sentDateTime` ([`changes`]), so under a bounded
+/// scope every page is narrowed (SYNC §4) and the last hands the folder's
+/// every id, read by `enumerate`.
+fn delta_round_page(
+    page: MsgraphMessageDeltaResponse,
+    scope: &Scope,
+    enumerate: impl FnOnce() -> Result<Vec<String>, BridgeError>,
+) -> Result<MailPage, BridgeError> {
+    let mut items = Vec::new();
+    let mut vanished = Vec::new();
+    changes(page.value, scope, &mut items, &mut vanished);
+    let narrowed = scope.since.is_some() || scope.until.is_some();
+    let mut reply = match (page.next_link, page.delta_link) {
+        (Some(next), _) => MailPage::round(items, Some(format!("{DELTA_CURSOR}{next}")), None)
+            .narrowed(narrowed, None),
+        (None, Some(link)) => {
+            let ids = match narrowed {
+                true => Some(enumerate()?),
+                false => None,
+            };
+            MailPage::round(items, None, Some(format!("{DELTA_CHECKPOINT}{link}")))
+                .narrowed(narrowed, ids)
+        }
+        (None, None) => return Err("Graph delta page with no link".into()),
+    };
+    reply.vanished = vanished;
+    Ok(reply)
+}
+
+/// Every id a folder holds, its pages listed by `list` from their `$skip`
+/// ([`None`] for the first), until one comes empty or with no next link.
+fn enumerate_ids(
+    mut list: impl FnMut(Option<u32>) -> Result<MsgraphMessageListResponse, BridgeError>,
+) -> Result<Vec<String>, BridgeError> {
+    let mut ids = Vec::new();
+    loop {
+        let skip = (!ids.is_empty()).then_some(ids.len() as u32);
+        let page = list(skip)?;
+        let more = page.next_link.is_some() && !page.value.is_empty();
+        ids.extend(page.value.into_iter().map(|message| message.id));
+        if !more {
+            return Ok(ids);
+        }
+    }
+}
+
+/// One reply of a `$batch` of reads by id, as the read takes it.
+#[derive(Debug)]
+enum Item {
+    /// The message read.
+    Read(Box<MsgraphMessage>),
+    /// Gone since it was named (404).
+    Gone,
+    /// Not served by the batch: read again alone, where the transport
+    /// rides out throttling.
+    Again,
+}
+
+/// How one reply of a `$batch` of reads by id is taken.
+fn batch_item(reply: MsgraphBatchResponse) -> Item {
+    match reply.status {
+        404 => Item::Gone,
+        200..300 => match reply.parse::<MsgraphMessage>() {
+            Ok(message) => Item::Read(Box::new(message)),
+            Err(_) => Item::Again,
+        },
+        _ => Item::Again,
     }
 }
 
@@ -987,11 +1106,13 @@ impl<H: Host> Msgraph<'_, H> {
     pub fn sources(&mut self, ids: &[String], dir: &Path) -> Result<GraphSources, BridgeError> {
         let sizes = match self.sizes(ids) {
             Ok(sizes) => sizes,
-            Err(err) if err.status == Some(401) => return Err(err),
-            Err(err) => {
-                log::warn!("graph sizes not read: {err}");
-                HashMap::new()
-            }
+            Err(err) => match batch_failure(&err) {
+                Failure::Fail => return Err(err),
+                Failure::Skip => {
+                    warn!("graph sizes not read: {err}");
+                    HashMap::new()
+                }
+            },
         };
         let wanted: Vec<(String, Option<u64>)> = ids
             .iter()
@@ -1010,64 +1131,39 @@ impl<H: Host> Msgraph<'_, H> {
         wanted: &[(String, Option<u64>)],
         dir: &Path,
     ) -> Result<GraphSources, BridgeError> {
-        let mut alone = Vec::new();
+        let (mut batches, mut alone) = plan_batches(wanted);
         let mut gone = Vec::new();
-        let mut batches: VecDeque<Vec<String>> = VecDeque::new();
-        let mut bytes = 0;
-        for (id, size) in wanted {
-            let Some(size) = size.filter(|size| *size <= ALONE_BYTES) else {
-                alone.push(id.clone());
-                continue;
-            };
-            match batches.back_mut() {
-                Some(batch)
-                    if batch.len() < MSGRAPH_BATCH_MAX_REQUESTS && bytes + size <= BATCH_BYTES =>
-                {
-                    batch.push(id.clone());
-                    bytes += size;
-                }
-                _ => {
-                    batches.push_back(vec![id.clone()]);
-                    bytes = size;
-                }
-            }
-        }
-
         let mut fetched = Vec::with_capacity(wanted.len());
         let mut throttled = HashSet::new();
         while let Some(batch) = batches.pop_front() {
             let answers = match self.batch_sources(&batch) {
                 Ok(answers) => answers,
-                Err(err) if err.status == Some(401) => return Err(err),
-                Err(err) => {
-                    log::warn!("graph batch of {} bodies failed: {err}", batch.len());
-                    continue;
-                }
+                Err(err) => match batch_failure(&err) {
+                    Failure::Fail => return Err(err),
+                    Failure::Skip => {
+                        warn!("graph batch of {} bodies failed: {err}", batch.len());
+                        continue;
+                    }
+                },
             };
 
-            let mut again = Vec::new();
-            let mut wait = 0;
-            for (id, inner) in answers {
-                match inner {
-                    Inner::Body(source) => fetched.push(written(dir, id, &source)?),
-                    Inner::Undecoded => alone.push(id),
-                    Inner::Gone => gone.push(id),
-                    Inner::Throttled(after) if throttled.insert(id.clone()) => {
-                        wait = wait.max(after.unwrap_or(1));
-                        again.push(id);
-                    }
-                    Inner::Throttled(_) => log::warn!("body of {id} throttled twice"),
-                    Inner::Failed(reason) => log::warn!("body of {id} not read: {reason}"),
-                }
+            let taken = take_answers(answers, &mut throttled);
+            for (id, source) in taken.bodies {
+                fetched.push(written(dir, id, &source)?);
             }
-            if !again.is_empty() {
-                let delay = Duration::from_secs(wait).min(WAIT_BUDGET);
-                log::debug!("graph batch: {} throttled, waiting {delay:?}", again.len());
+            alone.extend(taken.alone);
+            gone.extend(taken.gone);
+            if !taken.again.is_empty() {
+                let delay = Duration::from_secs(taken.wait).min(WAIT_BUDGET);
+                debug!(
+                    "graph batch: {} throttled, waiting {delay:?}",
+                    taken.again.len()
+                );
                 if let Err(err) = self.client.host.sleep(delay) {
-                    log::debug!("graph batch: wait cut short ({err})");
+                    debug!("graph batch: wait cut short ({err})");
                     return Ok(GraphSources { fetched, gone });
                 }
-                batches.push_front(again);
+                batches.push_front(taken.again);
             }
         }
 
@@ -1076,7 +1172,7 @@ impl<H: Host> Msgraph<'_, H> {
                 Ok(source) => fetched.push(written(dir, id, &source)?),
                 Err(err) if err.status == Some(401) => return Err(err),
                 Err(err) if err.status == Some(404) => gone.push(id),
-                Err(err) => log::warn!("body of {id} not read: {err}"),
+                Err(err) => warn!("body of {id} not read: {err}"),
             }
         }
         Ok(GraphSources { fetched, gone })
@@ -1154,6 +1250,100 @@ impl<H: Host> Msgraph<'_, H> {
         }
         Ok(sizes)
     }
+}
+
+/// The `/messages` parameters of a band page: its `filter`, `top` at most,
+/// newest `sentDateTime` first, with the summary `$select` and the size
+/// `$expand`.
+fn band_params(filter: Option<&str>, top: u32) -> MsgraphMessageListParams<'_> {
+    MsgraphMessageListParams {
+        top: Some(top),
+        select: Some(MESSAGE_SELECT),
+        expand: Some(MESSAGE_EXPAND),
+        filter,
+        orderby: Some("sentDateTime desc"),
+        ..Default::default()
+    }
+}
+
+/// What a failed `$batch` does to a read ([`batch_failure`]).
+#[derive(Debug, Eq, PartialEq)]
+enum Failure {
+    /// An expired token: the read fails.
+    Fail,
+    /// Any other failure: the batch is skipped.
+    Skip,
+}
+
+/// What a `$batch` failing with `err` does to a read of bodies or sizes.
+fn batch_failure(err: &BridgeError) -> Failure {
+    match err.status {
+        Some(401) => Failure::Fail,
+        _ => Failure::Skip,
+    }
+}
+
+/// The `$batch` calls of a read of `wanted` bodies by their declared
+/// sizes, and the ids read alone: at most 20 GETs and [`BATCH_BYTES`]
+/// declared a call, one past [`ALONE_BYTES`] or sizeless alone.
+fn plan_batches(wanted: &[(String, Option<u64>)]) -> (VecDeque<Vec<String>>, Vec<String>) {
+    let mut alone = Vec::new();
+    let mut batches: VecDeque<Vec<String>> = VecDeque::new();
+    let mut bytes = 0;
+    for (id, size) in wanted {
+        let Some(size) = size.filter(|size| *size <= ALONE_BYTES) else {
+            alone.push(id.clone());
+            continue;
+        };
+        match batches.back_mut() {
+            Some(batch)
+                if batch.len() < MSGRAPH_BATCH_MAX_REQUESTS && bytes + size <= BATCH_BYTES =>
+            {
+                batch.push(id.clone());
+                bytes += size;
+            }
+            _ => {
+                batches.push_back(vec![id.clone()]);
+                bytes = size;
+            }
+        }
+    }
+    (batches, alone)
+}
+
+/// The answers of one `$batch` of bodies, sorted ([`take_answers`]).
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Taken {
+    /// The bodies read, by id.
+    bodies: Vec<(String, Vec<u8>)>,
+    /// The ids to read alone.
+    alone: Vec<String>,
+    /// The ids gone (404).
+    gone: Vec<String>,
+    /// The ids throttled the first time, batched again.
+    again: Vec<String>,
+    /// The seconds to wait before, the longest `Retry-After` (1 unnamed).
+    wait: u64,
+}
+
+/// Sorts the answers of one `$batch` of bodies: an id throttled a second
+/// time (one `throttled` holds) or failed is dropped with a warning.
+fn take_answers(answers: Vec<(String, Inner)>, throttled: &mut HashSet<String>) -> Taken {
+    let mut taken = Taken::default();
+    for (id, inner) in answers {
+        match inner {
+            Inner::Body(source) => taken.bodies.push((id, source)),
+            Inner::Undecoded => taken.alone.push(id),
+            Inner::Gone => taken.gone.push(id),
+            Inner::Throttled(after) if throttled.insert(id.clone()) => {
+                taken.wait = taken.wait.max(after.unwrap_or(1));
+                taken.again.push(id);
+            }
+            Inner::Throttled(_) => warn!("body of {id} throttled twice"),
+            Inner::Failed(reason) => warn!("body of {id} not read: {reason}"),
+        }
+    }
+    taken
 }
 
 /// Writes one message's bytes to its file of `dir`.

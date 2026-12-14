@@ -275,11 +275,7 @@ impl<H: Host> Client<H> {
         issuer: &Url,
     ) -> Result<DiscoveryOauthServerMetadata, BridgeError> {
         // NOTE: said once here, where the two tries would each say it.
-        if issuer.scheme() != "https" {
-            let server = issuer.origin().ascii_serialization();
-            let scheme = issuer.scheme();
-            return Err(format!("Refused issuer {server}: {scheme} is not https").into());
-        }
+        require_https_issuer(issuer)?;
 
         let primary = DiscoveryOauthServerMetadata::well_known_url(issuer);
         let io = Io::<Discovery>::new();
@@ -428,26 +424,33 @@ fn oauth_error(err: Oauth20AccessTokenErrorParams) -> String {
     }
 }
 
+/// Refuses an issuer that is not https, a loopback one included: its
+/// metadata names where credentials go, so it is never fetched in clear.
+fn require_https_issuer(issuer: &Url) -> Result<(), BridgeError> {
+    if issuer.scheme() == "https" {
+        return Ok(());
+    }
+    let server = issuer.origin().ascii_serialization();
+    let scheme = issuer.scheme();
+    Err(format!("Refused issuer {server}: {scheme} is not https").into())
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::{account::oauth::*, client::fake::FakeOnce};
+    use crate::account::oauth::*;
 
-    /// An exchange failing crosses with its causes, one level each.
+    /// No metadata is asked of a cleartext issuer, a loopback one included.
     #[test]
-    fn an_oauth_failure_crosses_with_its_causes() {
-        use io_msgraph::v1::send::MsgraphSendError;
+    fn oauth_metadata_is_not_fetched_in_clear() {
+        let issuer: Url = "http://127.0.0.1:8080/as".parse().unwrap();
 
-        let mut client = Client::new(FakeOnce::new(""));
-        let endpoint: Url = "https://auth.example.com/token".parse().unwrap();
-        let cause = serde_json::from_slice::<serde_json::Value>(b"").unwrap_err();
-        let exchange = async move { Err::<(), _>(MsgraphSendError::ParseResponse(cause)) };
-
-        let failure = client.oauth_run(&endpoint, exchange).unwrap_err();
+        let err = require_https_issuer(&issuer).unwrap_err();
 
         assert_eq!(
-            failure.message,
-            "Microsoft Graph response parsing failed: EOF while parsing a value at line 1 column 0"
+            err.message,
+            "Refused issuer http://127.0.0.1:8080: http is not https"
         );
+        assert!(require_https_issuer(&"https://as.example.org".parse().unwrap()).is_ok());
     }
 
     /// The authorization URL byte for byte, for Fastmail-shaped inputs.

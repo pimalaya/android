@@ -13,8 +13,6 @@
 //! [`webdav`], [`msgraph`] and [`jmap`] hold the backends serving several
 //! domains, each domain adding its verbs in its own file.
 
-#[cfg(test)]
-pub mod fake;
 pub mod http;
 pub mod jmap;
 pub mod msgraph;
@@ -23,10 +21,10 @@ pub mod throttle;
 pub mod trust;
 pub mod webdav;
 
-use std::{collections::HashSet, thread, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
 use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
-use jiff::Timestamp;
+use log::debug;
 use percent_encoding::percent_decode_str;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -138,15 +136,7 @@ pub trait Host {
     fn serve(&mut self, request: &str) -> Result<String, BridgeError>;
 
     /// Waits `delay`, failing when the app stops the call during the wait.
-    fn sleep(&mut self, delay: Duration) -> Result<(), BridgeError> {
-        thread::sleep(delay);
-        Ok(())
-    }
-
-    /// The time now, for `Retry-After` dates and waits to the next minute.
-    fn now(&self) -> Timestamp {
-        Timestamp::now()
-    }
+    fn sleep(&mut self, delay: Duration) -> Result<(), BridgeError>;
 }
 
 /// One native call's client over the [`Host`] serving its I/O.
@@ -166,6 +156,14 @@ pub struct Client<H> {
     /// The last octets asked written, at most [`WRITTEN_TAIL`], whatever the
     /// stream: a final line split over two writes seen whole.
     written: Vec<u8>,
+}
+
+/// Keeps in `tail` the last [`WRITTEN_TAIL`] octets of what it held
+/// followed by `bytes`.
+fn keep_tail(tail: &mut Vec<u8>, bytes: &[u8]) {
+    tail.extend_from_slice(&bytes[bytes.len().saturating_sub(WRITTEN_TAIL)..]);
+    let excess = tail.len().saturating_sub(WRITTEN_TAIL);
+    tail.drain(..excess);
 }
 
 /// Parses an absolute URL off the JNI wire.
@@ -211,10 +209,7 @@ impl<H: Host> Client<H> {
         let upgraded = self.upgraded.iter().any(|done| done == url);
         refuse_cleartext_credential(url, bytes, upgraded)?;
 
-        self.written
-            .extend_from_slice(&bytes[bytes.len().saturating_sub(WRITTEN_TAIL)..]);
-        let excess = self.written.len().saturating_sub(WRITTEN_TAIL);
-        self.written.drain(..excess);
+        keep_tail(&mut self.written, bytes);
 
         let written = self.host.write(url, bytes);
         if written.is_err() {
@@ -232,7 +227,7 @@ impl<H: Host> Client<H> {
     /// Drops `url`'s connection, the next use opening another.
     pub fn reset(&mut self, url: &str) {
         self.upgraded.retain(|done| done != url);
-        log::debug!(
+        debug!(
             "connection to {} reset",
             url.split('?').next().unwrap_or(url)
         );
@@ -313,7 +308,19 @@ pub fn url_user(url: &str) -> Result<String, BridgeError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::contact::carddav::normalize_vcard;
+    use crate::{client::keep_tail, contact::carddav::normalize_vcard};
+
+    /// A final dot split across writes still ends what the client wrote, so
+    /// a send lost past it reads as handed over.
+    #[test]
+    fn a_final_dot_split_across_writes_hands_the_message_over() {
+        let mut tail = Vec::new();
+        keep_tail(&mut tail, b"Subject: x\r\n\r\nhi\r\n");
+        keep_tail(&mut tail, b".\r\n");
+        assert_eq!(tail, b"\r\n.\r\n");
+        keep_tail(&mut tail, b"QUIT\r\n");
+        assert_eq!(tail, b"UIT\r\n");
+    }
 
     #[test]
     fn url_user_decodes_the_userinfo_an_address_was_written_into() {

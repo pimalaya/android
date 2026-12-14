@@ -14,8 +14,17 @@
 //! the state those changes end at (`ifInState`)
 //! ([`Jmap::push_cards`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    pin::pin,
+};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+    vocab::Request,
+};
 use io_jmap::{
     rfc8620::{
         JMAP_CORE_CAPABILITY,
@@ -31,7 +40,7 @@ use io_jmap::{
     },
 };
 use secrecy::SecretString;
-use serde_json::Value;
+use serde_json::{Value, from_value};
 
 use crate::{
     client::{
@@ -190,12 +199,10 @@ impl<H: Host> Jmap<'_, H> {
             errors
                 .into_iter()
                 .map(|(key, error)| {
-                    let error = serde_json::from_value(error).unwrap_or(
-                        JmapContactCardSetItemError::Other {
-                            type_name: String::new(),
-                            description: None,
-                        },
-                    );
+                    let error = from_value(error).unwrap_or(JmapContactCardSetItemError::Other {
+                        type_name: String::new(),
+                        description: None,
+                    });
                     (key, error)
                 })
                 .collect()
@@ -293,83 +300,32 @@ impl<H: Host> Jmap<'_, H> {
 
         let mut outcomes = Vec::with_capacity(changes.len());
         for chunk in changes.chunks(JMAP_SET_CHUNK) {
-            let mut create = BTreeMap::new();
-            let mut create_refs = BTreeMap::new();
-            let mut update = BTreeMap::new();
-            let mut update_refs = BTreeMap::new();
-            let mut destroy = Vec::new();
-            let mut destroy_refs = BTreeMap::new();
-            let mut guards: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-
-            for (index, change) in chunk.iter().enumerate() {
-                match change.op.as_str() {
-                    "create" => {
-                        let vcard = required(&change.vcard, "create", "vcard")?;
-                        let key = format!("c{index}");
-                        create.insert(
-                            key.clone(),
-                            JmapContactCard {
-                                address_book_ids: BTreeMap::from([(book_id.to_string(), true)]),
-                                ..JmapContactCard::from_vcard(vcard)
-                                    .map_err(|err| err.to_string())?
-                            },
-                        );
-                        create_refs.insert(key, change.reference.clone());
-                    }
-                    "update" => {
-                        let id = required(&change.id, "update", "id")?;
-                        let vcard = required(&change.vcard, "update", "vcard")?;
-                        let Some(since) = change.since.as_deref() else {
-                            let error = format!("No listing state guards the update of {id}");
-                            outcomes.push(rejected(change.reference.clone(), error, false));
-                            continue;
-                        };
-                        guards.entry(since).or_default().push(id.to_string());
-                        let patch =
-                            JmapContactCard::update_from_vcard(vcard, change.base_vcard.as_deref())
-                                .map_err(|err| err.to_string())?;
-                        update.insert(id.to_string(), patch);
-                        update_refs.insert(id.to_string(), change.reference.clone());
-                    }
-                    "books" => {
-                        let id = required(&change.id, "books", "id")?;
-                        let mut patch = BTreeMap::new();
-                        for book in &change.add {
-                            patch.insert(format!("addressBookIds/{book}"), Value::Bool(true));
-                        }
-                        for book in &change.remove {
-                            patch.insert(format!("addressBookIds/{book}"), Value::Null);
-                        }
-                        update.insert(id.to_string(), JmapContactCardPatch(patch));
-                        update_refs.insert(id.to_string(), change.reference.clone());
-                    }
-                    "destroy" => {
-                        let id = required(&change.id, "destroy", "id")?;
-                        destroy.push(id.to_string());
-                        destroy_refs.insert(id.to_string(), change.reference.clone());
-                    }
-                    op => return Err(format!("Unknown push op `{op}`").into()),
-                }
-            }
+            let ChunkSet {
+                create,
+                create_refs,
+                mut update,
+                mut update_refs,
+                destroy,
+                destroy_refs,
+                guards,
+                rejected: unguarded,
+            } = chunk_set(book_id, chunk)?;
+            outcomes.extend(unguarded);
 
             let mut fresh = None;
             let mut guarded = false;
             for (since, ids) in guards {
                 let changed = self.calls()?.changed_since(since)?;
-                for id in ids {
-                    if let Some((changed, _)) = &changed
-                        && !changed.contains(&id)
-                    {
-                        guarded = true;
-                        continue;
-                    }
+                let guard = guard(ids, changed);
+                for id in guard.rejected {
                     update.remove(&id);
                     if let Some(reference) = update_refs.remove(&id) {
                         let error = format!("Contact {id} changed on the server since {since}");
                         outcomes.push(rejected(reference, error, false));
                     }
                 }
-                if let Some((_, state)) = changed {
+                guarded |= guard.kept;
+                if let Some(state) = guard.state {
                     fresh = Some(state);
                 }
             }
@@ -385,56 +341,15 @@ impl<H: Host> Jmap<'_, H> {
                 destroy: (!destroy.is_empty()).then_some(destroy),
             };
             let Some(out) = self.card_set(&session, &auth, opts)? else {
-                let state = if_in_state.unwrap_or_default();
                 let refs = create_refs
                     .into_values()
                     .chain(update_refs.into_values())
                     .chain(destroy_refs.into_values());
-                for reference in refs {
-                    let error = format!("The contacts changed on the server since {state}");
-                    outcomes.push(rejected(reference, error, false));
-                }
+                outcomes.extend(mismatched(refs, &if_in_state.unwrap_or_default()));
                 continue;
             };
 
-            for (key, reference) in create_refs {
-                if let Some(err) = out.not_created.get(&key) {
-                    outcomes.push(rejected(reference, err.to_string(), refuses(err)));
-                } else if let Some(id) = out.created.get(&key).and_then(|card| card.id.clone()) {
-                    outcomes.push(PushOutcome {
-                        reference,
-                        accepted: true,
-                        id: Some(id),
-                        ..Default::default()
-                    });
-                } else {
-                    return Err("JMAP create response is missing the card id".into());
-                }
-            }
-            for (id, reference) in update_refs {
-                match out.not_updated.get(&id) {
-                    Some(err) => outcomes.push(rejected(reference, err.to_string(), refuses(err))),
-                    None => outcomes.push(PushOutcome {
-                        reference,
-                        accepted: true,
-                        ..Default::default()
-                    }),
-                }
-            }
-            for (id, reference) in destroy_refs {
-                match out.not_destroyed.get(&id) {
-                    // NOTE: NotFound means already gone upstream, so the
-                    // destroy converged.
-                    Some(JmapContactCardSetItemError::NotFound { .. }) | None => {
-                        outcomes.push(PushOutcome {
-                            reference,
-                            accepted: true,
-                            ..Default::default()
-                        })
-                    }
-                    Some(err) => outcomes.push(rejected(reference, err.to_string(), refuses(err))),
-                }
-            }
+            outcomes.extend(set_outcomes(create_refs, update_refs, destroy_refs, &out)?);
         }
 
         Ok(outcomes)
@@ -531,63 +446,363 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         Ok((named.into_values().collect(), complete))
     }
 
-    /// Lists ContactCard changes since `since` (RFC 8620 `/changes`), whole.
+    /// Lists ContactCard changes since `since` (RFC 8620 `/changes`), whole,
+    /// as [`jmap_card_round`] orders its steps, each one call.
     ///
-    /// Whole, so the ETag is the content revision. The initial round reads the
-    /// state before every card, so what changes meanwhile is the next delta's.
     /// [`None`] when the server can no longer compute changes from the state.
     fn card_delta(
         &mut self,
         since: Option<&str>,
         limit: u64,
     ) -> Result<Option<CardDelta>, BridgeError> {
-        let Some(since) = since else {
-            let state = self.card_state()?;
-            let (changed, complete) = self.list_cards(limit)?;
-            return Ok(Some(CardDelta {
-                changed,
-                vanished: Vec::new(),
-                token: Some(state),
-                complete,
-            }));
-        };
-
-        let mut cursor = since.to_string();
-        let mut changed_ids = BTreeSet::new();
-        let mut vanished = BTreeSet::new();
+        let round = pin!(jmap_card_round(Io::new(), since.map(str::to_string), limit));
+        let mut pump = Pump::<CardRoundStep, _, _>::new(round, ReadBufferNone::default());
 
         loop {
-            let Some(out) = self.card_changes(&cursor)? else {
-                return Ok(None);
-            };
-            changed_ids.extend(out.created);
-            changed_ids.extend(out.updated);
-            vanished.extend(out.destroyed);
-            cursor = out.new_state;
-            if !out.has_more_changes {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => {
+                    let step = match request {
+                        CardAsk::State => CardStep::State(self.card_state()),
+                        CardAsk::List => CardStep::List(self.list_cards(limit)),
+                        CardAsk::Changes(cursor) => CardStep::Changes(self.card_changes(&cursor)),
+                        CardAsk::Get(ids) => CardStep::Cards(self.cards(ids)),
+                    };
+                    answer.reply(step);
+                }
+                PumpState::Complete(delta) => return delta,
+            }
+        }
+    }
+}
+
+/// One step of a contacts round ([`jmap_card_round`]), which the driver
+/// runs as one call of its own.
+pub struct CardRoundStep;
+
+impl Request for CardRoundStep {
+    type Params = CardAsk;
+    type Output<'a> = CardStep;
+}
+
+/// What a contacts round asks next.
+#[derive(Debug, Eq, PartialEq)]
+pub enum CardAsk {
+    /// The account's `ContactCard` state.
+    State,
+    /// Every card of the account, a page at a time, and whether the
+    /// listing is whole.
+    List,
+    /// One page of `ContactCard/changes` since this state.
+    Changes(String),
+    /// The cards named.
+    Get(Vec<String>),
+}
+
+/// What a step of a contacts round answered.
+pub enum CardStep {
+    /// The account's state.
+    State(Result<String, BridgeError>),
+    /// Every card listed, and whether the listing is whole.
+    List(Result<(Vec<Card>, bool), BridgeError>),
+    /// One page of changes; [`None`] when the server can no longer compute
+    /// changes from the state asked.
+    Changes(Result<Option<JmapChangesOutput>, BridgeError>),
+    /// The cards named.
+    Cards(Result<Vec<JmapContactCard>, BridgeError>),
+}
+
+/// Asks the round's next step and hands back its answer.
+async fn step(io: Io<CardRoundStep>, ask: CardAsk) -> CardStep {
+    io.r#yield::<CardRoundStep, _, _>(ask, |step| step).await
+}
+
+/// The failure of a step answered by another's reply.
+fn out_of_turn() -> BridgeError {
+    "A contacts round step was answered out of turn".into()
+}
+
+/// A JMAP contacts round from `since` (RFC 8620 `/changes`), whole: the
+/// app's own coroutine, each step one call its driver runs.
+///
+/// A first round reads the state before every card, so what changes while
+/// it lists is the next delta's. A delta reads every page of changes, a
+/// destroy winning over a create, then the changed cards `limit` to a get.
+/// [`None`] when the server can no longer compute changes from the state.
+async fn jmap_card_round(
+    io: Io<CardRoundStep>,
+    since: Option<String>,
+    limit: u64,
+) -> Result<Option<CardDelta>, BridgeError> {
+    let Some(since) = since else {
+        let CardStep::State(state) = step(io, CardAsk::State).await else {
+            return Err(out_of_turn());
+        };
+        let state = state?;
+        let CardStep::List(listed) = step(io, CardAsk::List).await else {
+            return Err(out_of_turn());
+        };
+        let (changed, complete) = listed?;
+        return Ok(Some(CardDelta {
+            changed,
+            vanished: Vec::new(),
+            token: Some(state),
+            complete,
+        }));
+    };
+
+    let mut cursor = since;
+    let mut changed_ids = BTreeSet::new();
+    let mut vanished = BTreeSet::new();
+
+    loop {
+        let CardStep::Changes(out) = step(io, CardAsk::Changes(cursor.clone())).await else {
+            return Err(out_of_turn());
+        };
+        let Some(out) = out? else {
+            return Ok(None);
+        };
+        match fold_changes(&mut changed_ids, &mut vanished, out) {
+            Folded::More(next) => cursor = next,
+            Folded::Last(last) => {
+                cursor = last;
                 break;
             }
         }
-
-        // NOTE: a card created and destroyed within the window is in both
-        // lists; the destroy wins.
-        changed_ids.retain(|id| !vanished.contains(id));
-
-        let ids: Vec<String> = changed_ids.into_iter().collect();
-        let mut changed = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(limit.max(1) as usize) {
-            for card in self.cards(chunk.to_vec())? {
-                changed.push(to_card(card)?);
-            }
-        }
-
-        Ok(Some(CardDelta {
-            changed,
-            vanished: vanished.into_iter().collect(),
-            token: Some(cursor),
-            complete: false,
-        }))
     }
+
+    // NOTE: a card created and destroyed within the window is in both
+    // lists; the destroy wins.
+    changed_ids.retain(|id| !vanished.contains(id));
+
+    let ids: Vec<String> = changed_ids.into_iter().collect();
+    let mut changed = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(limit.max(1) as usize) {
+        let CardStep::Cards(cards) = step(io, CardAsk::Get(chunk.to_vec())).await else {
+            return Err(out_of_turn());
+        };
+        for card in cards? {
+            changed.push(to_card(card)?);
+        }
+    }
+
+    Ok(Some(CardDelta {
+        changed,
+        vanished: vanished.into_iter().collect(),
+        token: Some(cursor),
+        complete: false,
+    }))
+}
+
+/// Where a page of changes leaves a delta.
+#[derive(Debug, Eq, PartialEq)]
+enum Folded {
+    /// More changes follow from this state.
+    More(String),
+    /// The changes end at this state.
+    Last(String),
+}
+
+/// Folds a page of `ContactCard/changes` into the ids changed and
+/// vanished: a created or updated card changed, a destroyed one vanished.
+fn fold_changes(
+    changed: &mut BTreeSet<String>,
+    vanished: &mut BTreeSet<String>,
+    out: JmapChangesOutput,
+) -> Folded {
+    changed.extend(out.created);
+    changed.extend(out.updated);
+    vanished.extend(out.destroyed);
+    match out.has_more_changes {
+        true => Folded::More(out.new_state),
+        false => Folded::Last(out.new_state),
+    }
+}
+
+/// One chunk of a push, sorted into the `ContactCard/set` it sends.
+struct ChunkSet<'a> {
+    create: BTreeMap<String, JmapContactCard>,
+    create_refs: BTreeMap<String, String>,
+    update: BTreeMap<String, JmapContactCardPatch>,
+    update_refs: BTreeMap<String, String>,
+    destroy: Vec<String>,
+    destroy_refs: BTreeMap<String, String>,
+    /// The updates by the listing state they were read at.
+    guards: BTreeMap<&'a str, Vec<String>>,
+    /// The updates naming no listing state, rejected unsent.
+    rejected: Vec<PushOutcome>,
+}
+
+/// Sorts a chunk of changes into the set it sends: creates filed in the
+/// AddressBook `book_id`, updates as patches from their base and grouped
+/// by the listing state they were read at, membership patches, destroys.
+///
+/// An update naming no listing state is rejected unsent: nothing proves
+/// the card unchanged since it was read.
+fn chunk_set<'a>(book_id: &str, chunk: &'a [PushChange]) -> Result<ChunkSet<'a>, BridgeError> {
+    let mut set = ChunkSet {
+        create: BTreeMap::new(),
+        create_refs: BTreeMap::new(),
+        update: BTreeMap::new(),
+        update_refs: BTreeMap::new(),
+        destroy: Vec::new(),
+        destroy_refs: BTreeMap::new(),
+        guards: BTreeMap::new(),
+        rejected: Vec::new(),
+    };
+
+    for (index, change) in chunk.iter().enumerate() {
+        match change.op.as_str() {
+            "create" => {
+                let vcard = required(&change.vcard, "create", "vcard")?;
+                let key = format!("c{index}");
+                set.create.insert(
+                    key.clone(),
+                    JmapContactCard {
+                        address_book_ids: BTreeMap::from([(book_id.to_string(), true)]),
+                        ..JmapContactCard::from_vcard(vcard).map_err(|err| err.to_string())?
+                    },
+                );
+                set.create_refs.insert(key, change.reference.clone());
+            }
+            "update" => {
+                let id = required(&change.id, "update", "id")?;
+                let vcard = required(&change.vcard, "update", "vcard")?;
+                let Some(since) = change.since.as_deref() else {
+                    let error = format!("No listing state guards the update of {id}");
+                    set.rejected
+                        .push(rejected(change.reference.clone(), error, false));
+                    continue;
+                };
+                set.guards.entry(since).or_default().push(id.to_string());
+                let patch = JmapContactCard::update_from_vcard(vcard, change.base_vcard.as_deref())
+                    .map_err(|err| err.to_string())?;
+                set.update.insert(id.to_string(), patch);
+                set.update_refs
+                    .insert(id.to_string(), change.reference.clone());
+            }
+            "books" => {
+                let id = required(&change.id, "books", "id")?;
+                let mut patch = BTreeMap::new();
+                for book in &change.add {
+                    patch.insert(format!("addressBookIds/{book}"), Value::Bool(true));
+                }
+                for book in &change.remove {
+                    patch.insert(format!("addressBookIds/{book}"), Value::Null);
+                }
+                set.update
+                    .insert(id.to_string(), JmapContactCardPatch(patch));
+                set.update_refs
+                    .insert(id.to_string(), change.reference.clone());
+            }
+            "destroy" => {
+                let id = required(&change.id, "destroy", "id")?;
+                set.destroy.push(id.to_string());
+                set.destroy_refs
+                    .insert(id.to_string(), change.reference.clone());
+            }
+            op => return Err(format!("Unknown push op `{op}`").into()),
+        }
+    }
+
+    Ok(set)
+}
+
+/// What the changes since a listing leave of the updates read at it.
+#[derive(Debug, Eq, PartialEq)]
+struct Guard {
+    /// Whether an update was kept, so the set names the state the changes
+    /// ended at.
+    kept: bool,
+    /// The updates of cards changed since, or of a listing the server can
+    /// no longer compute changes from: never written.
+    rejected: Vec<String>,
+    /// The state the changes ended at.
+    state: Option<String>,
+}
+
+/// Guards the updates `ids` read at a listing with what `changed` since
+/// it, and the state they end at; [`None`] when the server can no longer
+/// compute changes from the listing, which rejects them all.
+fn guard(ids: Vec<String>, changed: Option<(BTreeSet<String>, String)>) -> Guard {
+    let mut kept = false;
+    let mut rejected = Vec::new();
+    for id in ids {
+        if let Some((changed, _)) = &changed
+            && !changed.contains(&id)
+        {
+            kept = true;
+            continue;
+        }
+        rejected.push(id);
+    }
+    Guard {
+        kept,
+        rejected,
+        state: changed.map(|(_, state)| state),
+    }
+}
+
+/// The outcomes of a set refused whole for a state the account moved past
+/// (`stateMismatch`): every change of `refs` rejected, pending for the next
+/// pass, never refused.
+fn mismatched(refs: impl Iterator<Item = String>, state: &str) -> Vec<PushOutcome> {
+    refs.map(|reference| {
+        let error = format!("The contacts changed on the server since {state}");
+        rejected(reference, error, false)
+    })
+    .collect()
+}
+
+/// The outcome of each change a `ContactCard/set` answered: a create by
+/// the id the server gave, a change the server refused rejected, refused
+/// as it stands when [`refuses`] says so, and a destroy of a card already
+/// gone accepted.
+fn set_outcomes(
+    create_refs: BTreeMap<String, String>,
+    update_refs: BTreeMap<String, String>,
+    destroy_refs: BTreeMap<String, String>,
+    out: &JmapContactCardSetOutput,
+) -> Result<Vec<PushOutcome>, BridgeError> {
+    let mut outcomes = Vec::new();
+    for (key, reference) in create_refs {
+        if let Some(err) = out.not_created.get(&key) {
+            outcomes.push(rejected(reference, err.to_string(), refuses(err)));
+        } else if let Some(id) = out.created.get(&key).and_then(|card| card.id.clone()) {
+            outcomes.push(PushOutcome {
+                reference,
+                accepted: true,
+                id: Some(id),
+                ..Default::default()
+            });
+        } else {
+            return Err("JMAP create response is missing the card id".into());
+        }
+    }
+    for (id, reference) in update_refs {
+        match out.not_updated.get(&id) {
+            Some(err) => outcomes.push(rejected(reference, err.to_string(), refuses(err))),
+            None => outcomes.push(PushOutcome {
+                reference,
+                accepted: true,
+                ..Default::default()
+            }),
+        }
+    }
+    for (id, reference) in destroy_refs {
+        match out.not_destroyed.get(&id) {
+            // NOTE: NotFound means already gone upstream, so the destroy
+            // converged.
+            Some(JmapContactCardSetItemError::NotFound { .. }) | None => {
+                outcomes.push(PushOutcome {
+                    reference,
+                    accepted: true,
+                    ..Default::default()
+                })
+            }
+            Some(err) => outcomes.push(rejected(reference, err.to_string(), refuses(err))),
+        }
+    }
+    Ok(outcomes)
 }
 
 /// An io-jmap AddressBook as an [`Addressbook`], its URL the path of
@@ -650,270 +865,206 @@ fn refuses(err: &JmapContactCardSetItemError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use secrecy::SecretString;
-    use serde_json::json;
-    use url::Url;
+    //! A contacts round driven by hand, each step answered in process, and
+    //! the push's decisions over parsed set answers.
 
-    use crate::{
-        client::{
-            Auth, Client,
-            fake::{FakeRequest, FakeResponse, FakeServer, jmap_session},
-        },
-        contact::jmap::*,
+    use std::{
+        collections::{BTreeMap, BTreeSet, VecDeque},
+        pin::pin,
     };
 
-    /// One JSContact card the converter reads, in the book `b1`.
-    fn card(index: usize) -> Value {
-        json!({
-            "id": format!("k{index:04}"),
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_jmap::{
+        rfc8620::changes::JmapChangesOutput,
+        rfc9610::contact_card::{
+            JmapContactCard,
+            set::{JmapContactCardSetItemError, JmapContactCardSetOutput},
+        },
+    };
+    use serde_json::{Value, from_value, json};
+
+    use crate::{
+        contact::{
+            Card, CardDelta,
+            jmap::{
+                CardAsk, CardRoundStep, CardStep, Folded, Guard, chunk_set, fold_changes, guard,
+                jmap_card_round, mismatched, refuses, set_outcomes,
+            },
+            push::{PushChange, PushOutcome},
+        },
+        error::BridgeError,
+    };
+
+    /// Runs a contacts round from `since`, `limit` to a get, answering each
+    /// step from `steps` in turn; answers the delta and every step asked.
+    fn round(
+        since: Option<&str>,
+        limit: u64,
+        steps: Vec<CardStep>,
+    ) -> (Result<Option<CardDelta>, BridgeError>, Vec<CardAsk>) {
+        let mut steps = VecDeque::from(steps);
+        let mut asked = Vec::new();
+        let coroutine = pin!(jmap_card_round(Io::new(), since.map(str::to_string), limit));
+        let mut pump = Pump::<CardRoundStep, _, _>::new(coroutine, ReadBufferNone::default());
+        loop {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => {
+                    asked.push(request);
+                    answer.reply(steps.pop_front().expect("a step left to answer"));
+                }
+                PumpState::Complete(delta) => return (delta, asked),
+            }
+        }
+    }
+
+    /// One JSContact card in the book `b1`.
+    fn card(id: &str) -> JmapContactCard {
+        from_value(json!({
+            "id": id,
             "addressBookIds": { "b1": true },
             "@type": "Card",
             "version": "1.0",
-            "uid": format!("urn:uuid:{index}"),
-            "name": { "full": format!("Jane {index}") },
-        })
+            "uid": format!("urn:uuid:{id}"),
+            "name": { "full": format!("Jane {id}") },
+        }))
+        .unwrap()
     }
 
-    /// A JMAP account's cards, served over the JMAP API.
-    struct FakeBook {
-        cards: Vec<Value>,
-        /// The `/changes` responses a delta answers, in order.
-        changes: Vec<Value>,
-        /// Whether the server can no longer compute changes.
-        expired: bool,
-    }
-
-    fn book(size: usize) -> FakeBook {
-        FakeBook {
-            cards: (0..size).map(card).collect(),
-            changes: Vec::new(),
-            expired: false,
+    fn listed(id: &str) -> Card {
+        Card {
+            id: id.into(),
+            uri: id.into(),
+            etag: None,
+            vcard: String::new(),
+            vcard_base64: None,
+            books: vec!["b1".into()],
         }
     }
 
-    impl FakeBook {
-        /// Answers one JMAP API request, its method calls in order (RFC 8620
-        /// section 3.4), a `#ids` back-reference reading the query before.
-        fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-            assert_eq!(request.url, "https://api.example.com/jmap/");
-            assert_eq!(request.header("Authorization"), Some("Bearer token"));
-            assert_eq!(
-                (request.method.as_str(), request.path.as_str()),
-                ("POST", "/jmap/")
-            );
-            let calls: Vec<(String, Value, String)> =
-                serde_json::from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-
-            let mut queried = Vec::new();
-            let mut responses = Vec::new();
-            for (name, args, id) in calls {
-                let (name, result) = match name.as_str() {
-                    "ContactCard/get" => {
-                        let ids: Vec<String> = match args.get("#ids") {
-                            Some(_) => queried.clone(),
-                            None => serde_json::from_value(args["ids"].clone()).unwrap(),
-                        };
-                        let list: Vec<&Value> = self
-                            .cards
-                            .iter()
-                            .filter(|card| ids.contains(&card["id"].as_str().unwrap().to_string()))
-                            .collect();
-                        let result = json!({
-                            "accountId": "a1",
-                            "state": "s1",
-                            "list": list,
-                            "notFound": [],
-                        });
-                        ("ContactCard/get", result)
-                    }
-                    "ContactCard/query" => {
-                        let position = args["position"].as_u64().unwrap_or(0);
-                        let limit = args["limit"].as_u64().unwrap();
-                        let end = (position + limit).min(self.cards.len() as u64);
-                        queried = self.cards[position as usize..end as usize]
-                            .iter()
-                            .map(|card| card["id"].as_str().unwrap().to_string())
-                            .collect();
-                        let result = json!({
-                            "accountId": "a1",
-                            "queryState": "q1",
-                            "canCalculateChanges": false,
-                            "position": position,
-                            "ids": queried,
-                            "total": self.cards.len(),
-                        });
-                        ("ContactCard/query", result)
-                    }
-                    "ContactCard/changes" if self.expired => {
-                        ("error", json!({"type": "cannotCalculateChanges"}))
-                    }
-                    "ContactCard/changes" => {
-                        let result = self.changes.remove(0);
-                        ("ContactCard/changes", result)
-                    }
-                    other => panic!("unexpected method {other}"),
-                };
-                responses.push(json!([name, result, id]));
-            }
-
-            let body = json!({"methodResponses": responses, "sessionState": "s0"});
-            FakeResponse::json(200, &body)
+    fn changes(state: &str, created: &[&str], destroyed: &[&str], more: bool) -> JmapChangesOutput {
+        JmapChangesOutput {
+            new_state: state.into(),
+            has_more_changes: more,
+            created: created.iter().map(|id| id.to_string()).collect(),
+            updated: Vec::new(),
+            destroyed: destroyed.iter().map(|id| id.to_string()).collect(),
         }
     }
 
-    /// A `ContactCard/changes` response from the state `s{since}`.
-    fn changes(since: usize, created: &[&str], destroyed: &[&str], more: bool) -> Value {
-        json!({
-            "accountId": "a1",
-            "oldState": format!("s{since}"),
-            "newState": format!("s{}", since + 1),
-            "hasMoreChanges": more,
-            "created": created,
-            "updated": [],
-            "destroyed": destroyed,
-        })
-    }
-
-    /// What each request asked of the account, in order.
-    fn asked(requests: &[FakeRequest]) -> Vec<String> {
-        requests
-            .iter()
-            .map(|request| {
-                let (name, args, _): (String, Value, String) =
-                    serde_json::from_value(request.json::<Value>()["methodCalls"][0].take())
-                        .unwrap();
-                match name.as_str() {
-                    "ContactCard/get" => match args["ids"].as_array().unwrap().len() {
-                        0 => "state".to_string(),
-                        count => format!("cards {count}"),
-                    },
-                    "ContactCard/query" => {
-                        format!("page {} {}", args["position"], args["limit"])
-                    }
-                    "ContactCard/changes" => {
-                        format!("changes {}", args["sinceState"].as_str().unwrap())
-                    }
-                    other => panic!("unexpected method {other}"),
-                }
-            })
-            .collect()
-    }
-
-    /// One contacts round over `book` from `since`, `limit` to a page, and
-    /// what it asked of the account.
-    fn round(
-        mut book: FakeBook,
-        since: Option<&str>,
-        limit: u64,
-    ) -> (Option<CardDelta>, Vec<String>) {
-        let mut client = Client::new(FakeServer::new(|request| book.answer(request)));
-        let mut jmap = Jmap {
-            client: &mut client,
-            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-            auth: Auth::Bearer("token"),
-        };
-        let mut calls = JmapCalls {
-            jmap: &mut jmap,
-            session: jmap_session(json!({}), json!({"urn:ietf:params:jmap:contacts": "a1"})),
-            auth: SecretString::from("Bearer token"),
-        };
-
-        let delta = calls.card_delta(since, limit).unwrap();
-        (delta, asked(&client.host.requests))
-    }
-
+    /// A first round reads the state before it lists every card, so what
+    /// changes while it lists is the next delta's; the state read is the
+    /// round's token, the listing's wholeness its completeness.
     #[test]
     fn a_first_round_reads_the_state_then_every_card_a_page_at_a_time() {
-        let (delta, asked) = round(book(2500), None, 1000);
-        let delta = delta.unwrap();
-
-        assert_eq!(
-            asked,
-            ["state", "page 0 1000", "page 1000 1000", "page 2000 1000"],
-            "the state first, so what changes while it lists is the next delta's"
-        );
-        assert_eq!(delta.changed.len(), 2500);
-        assert_eq!(delta.token.as_deref(), Some("s1"));
-        assert!(delta.complete);
-    }
-
-    #[test]
-    fn a_delta_reads_its_changed_cards_a_chunk_at_a_time() {
-        let mut book = book(5);
-        book.changes = vec![
-            changes(1, &["k0000", "k0001", "k0002"], &[], true),
-            changes(2, &["k0003", "k0004"], &["k0002"], false),
+        let cards = vec![listed("k1"), listed("k2")];
+        let steps = vec![
+            CardStep::State(Ok("s1".into())),
+            CardStep::List(Ok((cards, true))),
         ];
 
-        let (delta, asked) = round(book, Some("s1"), 2);
-        let delta = delta.unwrap();
+        let (delta, asked) = round(None, 1_000, steps);
+        let delta = delta.unwrap().unwrap();
 
+        assert_eq!(asked, [CardAsk::State, CardAsk::List]);
+        assert_eq!(delta.changed.len(), 2);
+        assert!(delta.vanished.is_empty());
+        assert_eq!(delta.token.as_deref(), Some("s1"));
+        assert!(delta.complete);
+
+        let steps = vec![
+            CardStep::State(Ok("s1".into())),
+            CardStep::List(Ok((Vec::new(), false))),
+        ];
+        let (delta, _) = round(None, 1_000, steps);
+        assert!(!delta.unwrap().unwrap().complete, "a capped listing");
+    }
+
+    /// A delta reads every page of changes, then the changed cards a chunk
+    /// of `limit` at a time, the card destroyed in the window left out.
+    #[test]
+    fn a_delta_reads_its_changed_cards_a_chunk_at_a_time() {
+        let steps = vec![
+            CardStep::Changes(Ok(Some(changes("s2", &["k0", "k1", "k2"], &[], true)))),
+            CardStep::Changes(Ok(Some(changes("s3", &["k3", "k4"], &["k2"], false)))),
+            CardStep::Cards(Ok(vec![card("k0"), card("k1")])),
+            CardStep::Cards(Ok(vec![card("k3"), card("k4")])),
+        ];
+
+        let (delta, asked) = round(Some("s1"), 2, steps);
+        let delta = delta.unwrap().unwrap();
+
+        let get = |ids: &[&str]| CardAsk::Get(ids.iter().map(|id| id.to_string()).collect());
         assert_eq!(
             asked,
-            ["changes s1", "changes s2", "cards 2", "cards 2"],
-            "four changed cards, the destroyed one left out, two a get"
+            [
+                CardAsk::Changes("s1".into()),
+                CardAsk::Changes("s2".into()),
+                get(&["k0", "k1"]),
+                get(&["k3", "k4"]),
+            ]
         );
         assert_eq!(delta.changed.len(), 4);
-        assert_eq!(delta.vanished, ["k0002"]);
+        assert_eq!(delta.vanished, ["k2"]);
         assert_eq!(delta.token.as_deref(), Some("s3"));
         assert!(!delta.complete);
     }
 
+    /// A page of changes folds created and updated ids as changed and
+    /// destroyed ones as vanished, and says where the next page starts.
     #[test]
-    fn a_state_the_server_cannot_compute_from_asks_for_a_first_round() {
-        let mut book = book(1);
-        book.expired = true;
+    fn a_page_of_changes_folds_into_the_delta() {
+        let mut changed = BTreeSet::new();
+        let mut vanished = BTreeSet::new();
+        let mut page = changes("s2", &["k1"], &["k2"], true);
+        page.updated = vec!["k3".into()];
 
-        assert!(round(book, Some("s1"), 500).0.is_none());
+        assert_eq!(
+            fold_changes(&mut changed, &mut vanished, page),
+            Folded::More("s2".into())
+        );
+        assert_eq!(changed, BTreeSet::from(["k1".into(), "k3".into()]));
+        assert_eq!(vanished, BTreeSet::from(["k2".into()]));
+
+        let last = changes("s3", &[], &[], false);
+        assert_eq!(
+            fold_changes(&mut changed, &mut vanished, last),
+            Folded::Last("s3".into())
+        );
     }
 
-    /// A card JMAP refuses as it stands (`invalidProperties`) is answered
-    /// refused, one over the account's quota is not.
+    /// A state the server can no longer compute changes from answers no
+    /// delta, so the caller asks for a first round; nothing more is asked.
     #[test]
-    fn a_card_refused_as_it_stands_is_told_refused() {
-        let session = jmap_session(
-            json!({ "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:contacts": {} }),
-            json!({ "urn:ietf:params:jmap:contacts": "a1" }),
-        );
-        let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-            if request.method == "GET" {
-                return FakeResponse::json(200, &session);
-            }
-            let (name, _, id): (String, Value, String) =
-                serde_json::from_value(request.json::<Value>()["methodCalls"][0].take()).unwrap();
-            assert_eq!(name, "ContactCard/set");
-            let result = json!({
-                "accountId": "a1",
-                "newState": "s2",
-                "created": { "c0": { "id": "k1" } },
-                "notCreated": {
-                    "c1": { "type": "invalidProperties", "properties": ["name"] },
-                    "c2": { "type": "overQuota" },
-                },
-            });
-            FakeResponse::json(
-                200,
-                &json!({ "methodResponses": [[name, result, id]], "sessionState": "s1" }),
-            )
-        }));
-        let vcard = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane\r\nEND:VCARD\r\n";
-        let changes: Vec<PushChange> = ["a", "b", "c"]
-            .iter()
-            .map(|reference| {
-                serde_json::from_value(json!({"ref": reference, "op": "create", "vcard": vcard}))
-                    .unwrap()
-            })
-            .collect();
+    fn a_state_the_server_cannot_compute_from_asks_for_a_first_round() {
+        let (delta, asked) = round(Some("s1"), 500, vec![CardStep::Changes(Ok(None))]);
 
-        let outcomes = Jmap {
-            client: &mut client,
-            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-            auth: Auth::Bearer("token-s4-contacts"),
-        }
-        .push_cards("b1", &changes)
-        .unwrap();
+        assert!(delta.unwrap().is_none());
+        assert_eq!(asked, [CardAsk::Changes("s1".into())]);
+    }
 
-        let mut told: Vec<(&str, bool, bool)> = outcomes
+    /// A step failing fails the round where it stands.
+    #[test]
+    fn a_step_failing_fails_the_round() {
+        let refused = BridgeError {
+            message: "refused".into(),
+            status: Some(401),
+            ..Default::default()
+        };
+        let (delta, asked) = round(None, 500, vec![CardStep::State(Err(refused))]);
+
+        let Err(err) = delta else {
+            panic!("the round went through");
+        };
+        assert_eq!(err.status, Some(401));
+        assert_eq!(asked, [CardAsk::State]);
+    }
+
+    fn told(outcomes: &[PushOutcome]) -> Vec<(&str, bool, bool)> {
+        let mut told: Vec<_> = outcomes
             .iter()
             .map(|outcome| {
                 (
@@ -924,165 +1075,81 @@ mod tests {
             })
             .collect();
         told.sort();
+        told
+    }
+
+    fn refs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, reference)| (key.to_string(), reference.to_string()))
+            .collect()
+    }
+
+    /// A card JMAP refuses as it stands (`invalidProperties`) is answered
+    /// refused, one over the account's quota is not, a created one is
+    /// accepted under the id the server gave.
+    #[test]
+    fn a_card_refused_as_it_stands_is_told_refused() {
+        let invalid: JmapContactCardSetItemError =
+            from_value(json!({ "type": "invalidProperties", "properties": ["name"] })).unwrap();
+        let quota = JmapContactCardSetItemError::Other {
+            type_name: "overQuota".into(),
+            description: None,
+        };
+        assert!(refuses(&invalid));
+        assert!(!refuses(&quota));
+
+        let out = JmapContactCardSetOutput {
+            new_state: "s2".into(),
+            created: BTreeMap::from([("c0".into(), card("k1"))]),
+            updated: BTreeMap::new(),
+            destroyed: Vec::new(),
+            not_created: BTreeMap::from([("c1".into(), invalid), ("c2".into(), quota)]),
+            not_updated: BTreeMap::new(),
+            not_destroyed: BTreeMap::new(),
+        };
+        let creates = refs(&[("c0", "a"), ("c1", "b"), ("c2", "c")]);
+
+        let outcomes = set_outcomes(creates, BTreeMap::new(), BTreeMap::new(), &out).unwrap();
+
         assert_eq!(
-            told,
+            told(&outcomes),
             [("a", true, false), ("b", false, true), ("c", false, false)]
         );
+        let created = outcomes.iter().find(|o| o.reference == "a").unwrap();
+        assert_eq!(created.id.as_deref(), Some("k1"));
     }
 
-    /// A JMAP account whose cards the server edits behind the listing.
-    struct FakeAccount {
-        /// The account's cards by id.
-        cards: BTreeMap<String, Value>,
-        /// The ids each state's `/changes` names, updated since it.
-        edited: BTreeMap<String, Vec<String>>,
-        /// The ids every `ContactCard/set` asked to update, in order.
-        updated: Vec<String>,
-        /// The method calls each request carried, in order.
-        methods: Vec<Vec<String>>,
-        /// The state the account is at when a set lands, which its
-        /// `ifInState` must name.
-        state: String,
-        /// The `ifInState` every `ContactCard/set` named, in order.
-        if_in_state: Vec<Option<String>>,
-    }
+    /// A destroy the server finds nothing to destroy for converged; an
+    /// update it did not refuse is accepted.
+    #[test]
+    fn a_destroy_of_a_card_already_gone_converges() {
+        let out = JmapContactCardSetOutput {
+            new_state: "s2".into(),
+            created: BTreeMap::new(),
+            updated: BTreeMap::new(),
+            destroyed: Vec::new(),
+            not_created: BTreeMap::new(),
+            not_updated: BTreeMap::new(),
+            not_destroyed: BTreeMap::from([(
+                "k2".into(),
+                JmapContactCardSetItemError::NotFound { description: None },
+            )]),
+        };
+        let updates = refs(&[("k1", "jane")]);
+        let destroys = refs(&[("k2", "joe")]);
 
-    impl FakeAccount {
-        fn answer(&mut self, request: &FakeRequest, session: &JmapSession) -> FakeResponse {
-            if request.method == "GET" {
-                return FakeResponse::json(200, session);
-            }
-            let calls: Vec<(String, Value, String)> =
-                serde_json::from_value(request.json::<Value>()["methodCalls"].take()).unwrap();
-            self.methods
-                .push(calls.iter().map(|(name, _, _)| name.clone()).collect());
+        let outcomes = set_outcomes(BTreeMap::new(), updates, destroys, &out).unwrap();
 
-            let mut responses = Vec::new();
-            for (name, args, id) in calls {
-                let result = match name.as_str() {
-                    "ContactCard/changes" => {
-                        let since = args["sinceState"].as_str().unwrap();
-                        match self.edited.get(since) {
-                            None => {
-                                let error = json!({"type": "cannotCalculateChanges"});
-                                responses.push(json!(["error", error, id]));
-                                continue;
-                            }
-                            Some(updated) => json!({
-                                "accountId": "a1",
-                                "oldState": since,
-                                "newState": "s9",
-                                "hasMoreChanges": false,
-                                "created": [],
-                                "updated": updated,
-                                "destroyed": [],
-                            }),
-                        }
-                    }
-                    "ContactCard/set" => {
-                        let guard = args["ifInState"].as_str().map(str::to_string);
-                        self.if_in_state.push(guard.clone());
-                        if guard.is_some_and(|guard| guard != self.state) {
-                            let error = json!({"type": "stateMismatch"});
-                            responses.push(json!(["error", error, id]));
-                            continue;
-                        }
-                        let update = args["update"].as_object().cloned().unwrap_or_default();
-                        let mut updated = serde_json::Map::new();
-                        for (card, patch) in update {
-                            self.updated.push(card.clone());
-                            for (path, value) in patch.as_object().unwrap() {
-                                let mut target = self.cards.get_mut(&card).unwrap();
-                                let mut segments: Vec<&str> = path.split('/').collect();
-                                let last = segments.pop().unwrap();
-                                for segment in segments {
-                                    target = target
-                                        .as_object_mut()
-                                        .unwrap()
-                                        .entry(segment)
-                                        .or_insert_with(|| json!({}));
-                                }
-                                target
-                                    .as_object_mut()
-                                    .unwrap()
-                                    .insert(last.to_string(), value.clone());
-                            }
-                            updated.insert(card, Value::Null);
-                        }
-                        json!({
-                            "accountId": "a1",
-                            "oldState": "s9",
-                            "newState": "s10",
-                            "updated": updated,
-                        })
-                    }
-                    other => panic!("unexpected method {other}"),
-                };
-                responses.push(json!([name, result, id]));
-            }
-
-            let body = json!({"methodResponses": responses, "sessionState": "s0"});
-            FakeResponse::json(200, &body)
-        }
+        assert_eq!(
+            told(&outcomes),
+            [("jane", true, false), ("joe", true, false)]
+        );
     }
 
     /// A vCard of the card `uid` named `name`.
     fn vcard(uid: &str, name: &str) -> String {
         format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{uid}\r\nFN:{name}\r\nEND:VCARD\r\n")
-    }
-
-    /// Pushes `changes` to `account` under the bearer `token`, a session cache
-    /// key of the test's own, answering the outcomes by reference.
-    fn push(
-        account: &mut FakeAccount,
-        token: &'static str,
-        changes: Value,
-    ) -> BTreeMap<String, (bool, bool)> {
-        let session = jmap_session(
-            json!({ "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:contacts": {} }),
-            json!({ "urn:ietf:params:jmap:contacts": "a1" }),
-        );
-        let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-            account.answer(request, &session)
-        }));
-        let changes: Vec<PushChange> = serde_json::from_value(changes).unwrap();
-
-        Jmap {
-            client: &mut client,
-            session_url: Url::parse("https://api.example.com/jmap/session").unwrap(),
-            auth: Auth::Bearer(token),
-        }
-        .push_cards("b1", &changes)
-        .unwrap()
-        .into_iter()
-        .map(|outcome| (outcome.reference, (outcome.accepted, outcome.refused)))
-        .collect()
-    }
-
-    /// Jane and Joe as the listing at `s1` read them, Jane renamed on the
-    /// server since.
-    fn edited_behind_the_listing() -> FakeAccount {
-        let card = |id: &str, name: &str| {
-            json!({
-                "id": id,
-                "addressBookIds": { "b1": true },
-                "@type": "Card",
-                "version": "1.0",
-                "uid": id,
-                "name": { "full": name },
-            })
-        };
-        FakeAccount {
-            cards: BTreeMap::from([
-                ("k1".to_string(), card("k1", "Jane Server")),
-                ("k2".to_string(), card("k2", "Joe")),
-            ]),
-            edited: BTreeMap::from([("s1".to_string(), vec!["k1".to_string()])]),
-            updated: Vec::new(),
-            methods: Vec::new(),
-            state: "s9".to_string(),
-            if_in_state: Vec::new(),
-        }
     }
 
     /// An update from the phone, read at the listing `since`.
@@ -1098,47 +1165,47 @@ mod tests {
     }
 
     /// A card the server edited between the listing and the push is not
-    /// written over: left pending for the next listing to merge, the other
-    /// card of the round written.
+    /// written over, rejected rather than refused; the other card of the
+    /// listing is kept, the set guarded by the state the changes ended at.
     #[test]
     fn a_card_edited_on_the_server_since_the_listing_is_not_written_over() {
-        let mut account = edited_behind_the_listing();
-        let changes = json!([
+        let changes: Vec<PushChange> = from_value(json!([
             update("jane", "k1", "Jane", "Jane Phone", Some("s1")),
             update("joe", "k2", "Joe", "Joe Phone", Some("s1")),
-        ]);
-
-        let outcomes = push(&mut account, "token-guard-edited", changes);
-
-        assert_eq!(account.updated, ["k2"], "Jane's server edit kept");
-        assert_eq!(account.cards["k1"]["name"]["full"], "Jane Server");
+        ]))
+        .unwrap();
+        let set = chunk_set("b1", &changes).unwrap();
         assert_eq!(
-            account.methods,
-            [vec!["ContactCard/changes"], vec!["ContactCard/set"]],
-            "the changes since the listing read before the set"
+            set.guards,
+            BTreeMap::from([("s1", vec!["k1".to_string(), "k2".to_string()])])
         );
-        assert_eq!(outcomes["jane"], (false, false), "rejected, not refused");
-        assert_eq!(outcomes["joe"], (true, false));
+        assert_eq!(set.update.len(), 2);
+
+        let changed = (BTreeSet::from(["k1".to_string()]), "s9".to_string());
+        let guarded = guard(vec!["k1".into(), "k2".into()], Some(changed));
+
         assert_eq!(
-            account.if_in_state,
-            [Some("s9".to_string())],
-            "the set guarded by the state the changes ended at"
+            guarded,
+            Guard {
+                kept: true,
+                rejected: vec!["k1".into()],
+                state: Some("s9".into()),
+            }
         );
     }
 
-    /// A card written on the server between the changes read and the set
-    /// moves the account past the state the set names: the set is refused
-    /// whole (`stateMismatch`), its update left pending, not refused.
+    /// A set the account moved past before it landed (`stateMismatch`)
+    /// writes nothing: each of its changes is rejected, pending, never
+    /// refused.
     #[test]
     fn an_update_the_account_moved_past_before_the_set_is_not_written() {
-        let mut account = edited_behind_the_listing();
-        account.state = "s10".to_string();
-        let changes = json!([update("joe", "k2", "Joe", "Joe Phone", Some("s1"))]);
+        let outcomes = mismatched(["joe".to_string(), "jane".to_string()].into_iter(), "s9");
 
-        let outcomes = push(&mut account, "token-guard-moved", changes);
-
-        assert!(account.updated.is_empty(), "Joe never written");
-        assert_eq!(outcomes["joe"], (false, false), "rejected, not refused");
+        assert_eq!(
+            told(&outcomes),
+            [("jane", false, false), ("joe", false, false)]
+        );
+        assert!(outcomes[0].error.as_deref().unwrap().contains("s9"));
     }
 
     /// An update naming no listing state, or one the server can no longer
@@ -1146,16 +1213,24 @@ mod tests {
     /// unchanged since.
     #[test]
     fn an_update_nothing_proves_unchanged_is_not_written() {
-        let mut account = edited_behind_the_listing();
-        let changes = json!([
+        let changes: Vec<PushChange> = from_value(json!([
             update("joe", "k2", "Joe", "Joe Phone", None),
             update("jane", "k1", "Jane Server", "Jane Phone", Some("s0")),
-        ]);
+        ]))
+        .unwrap();
+        let set = chunk_set("b1", &changes).unwrap();
 
-        let outcomes = push(&mut account, "token-guard-unproved", changes);
+        assert_eq!(told(&set.rejected), [("joe", false, false)]);
+        assert!(!set.update.contains_key("k2"));
 
-        assert!(account.updated.is_empty());
-        assert_eq!(outcomes["joe"], (false, false));
-        assert_eq!(outcomes["jane"], (false, false));
+        let guarded = guard(vec!["k1".into()], None);
+        assert_eq!(
+            guarded,
+            Guard {
+                kept: false,
+                rejected: vec!["k1".into()],
+                state: None,
+            }
+        );
     }
 }

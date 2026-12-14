@@ -107,3 +107,83 @@ pub type Slot = ImapMessageBody;
 fn failed(message: String) -> NetError {
     NetError::failed(BridgeError::from(message))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use io_imap::body::ImapMessageBodySink;
+    use tempfile::tempdir;
+
+    use crate::{
+        error::host_failure,
+        mail::{imap::body::BodyFiles, source_path},
+    };
+
+    /// Each body a batch announces streams to its own file as its octets
+    /// come, in as many writes as the reads cut it into, and is told
+    /// written once ended.
+    #[test]
+    fn bodies_stream_in_one_fetch_straight_to_files() {
+        let dir = tempdir().unwrap();
+        let mut files = BodyFiles::new(dir.path().to_path_buf());
+
+        for (uid, chunks) in [
+            (5, ["Subject: m5\r\n", "\r\nfive\r\n"]),
+            (3, ["Subj", "ect: m3\r\n\r\n"]),
+        ] {
+            files.start(uid).unwrap();
+            for chunk in chunks {
+                files.write(chunk.as_bytes()).unwrap();
+            }
+            files.end().unwrap();
+        }
+
+        let written: Vec<(&str, u64)> = files
+            .written
+            .iter()
+            .map(|source| (source.id.as_str(), source.size))
+            .collect();
+        assert_eq!(written, [("5", 21), ("3", 15)]);
+        let five = fs::read_to_string(&files.written[0].path).unwrap();
+        assert_eq!(five, "Subject: m5\r\n\r\nfive\r\n");
+        assert_eq!(files.written[1].path, source_path(dir.path(), "3"));
+    }
+
+    /// A body cut off mid-stream leaves no half-written file behind once
+    /// discarded, and is never told written.
+    #[test]
+    fn a_body_cut_off_is_discarded() {
+        let dir = tempdir().unwrap();
+        let mut files = BodyFiles::new(dir.path().to_path_buf());
+
+        files.start(2).unwrap();
+        files.write(b"Subject: half").unwrap();
+        files.discard();
+
+        assert!(files.written.is_empty());
+        assert!(!source_path(dir.path(), "2").exists());
+    }
+
+    /// The disk failing a body fails the batch with the bridge's error, as
+    /// the transport failing would: no refusal of the batch.
+    #[test]
+    fn a_body_the_disk_fails_is_the_hosts_failure() {
+        let dir = tempdir().unwrap();
+        let mut files = BodyFiles::new(dir.path().join("missing"));
+
+        let err = files.start(2).unwrap_err();
+
+        let failed = host_failure(&err).expect("the bridge's error");
+        assert!(failed.message.starts_with("Could not write `2`"));
+    }
+
+    /// Body octets outside a batch or a message are refused.
+    #[test]
+    fn body_octets_outside_a_batch_are_refused() {
+        let mut files = BodyFiles::default();
+        assert!(files.start(1).is_err());
+        assert!(files.write(b"x").is_err());
+        assert!(files.end().is_ok(), "nothing to end");
+    }
+}

@@ -19,6 +19,7 @@ use std::{
 use io_pimdir::{
     hash::{self, PimdirHasher},
     object::PimdirHash,
+    sql,
     summary::derive,
 };
 use jni::{
@@ -28,7 +29,7 @@ use jni::{
     sys::jboolean,
 };
 use serde::Serialize;
-use serde_json::to_string;
+use serde_json::{from_str, json, to_string};
 
 use crate::{
     contact::sync,
@@ -261,7 +262,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirVersion<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> i32 {
-    env.with_env(|_| -> Result<i32, Error> { Ok(io_pimdir::sql::VERSION as i32) })
+    env.with_env(|_| -> Result<i32, Error> { Ok(sql::VERSION as i32) })
         .resolve::<ErrorReply>()
 }
 
@@ -328,7 +329,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirFlags<'local>(
 ) -> JObject<'local> {
     env.with_env(|env| -> Result<JObject<'local>, Error> {
         let flags = read_string(env, &flags);
-        let json = match serde_json::from_str::<Vec<String>>(&flags)
+        let json = match from_str::<Vec<String>>(&flags)
             .map_err(|err| format!("Invalid flag list: {err}"))
             .and_then(wire::flag_columns)
         {
@@ -351,7 +352,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirHashFile<'local>(
     env.with_env(|env| -> Result<JObject<'local>, Error> {
         let path = read_string(env, &path);
         let json = match hash_file(Path::new(&path)) {
-            Ok(hash) => serde_json::json!({ "hash": hash.0 }).to_string(),
+            Ok(hash) => json!({ "hash": hash.0 }).to_string(),
             Err(err) => error_json(format!("Could not hash {path}: {err}")),
         };
         Ok(env.new_string(json)?.into())
@@ -386,12 +387,12 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirCheck<'local>(
 ) -> JObject<'local> {
     env.with_env(|env| -> Result<JObject<'local>, Error> {
         let facts = read_string(env, &facts);
-        let json = match serde_json::from_str::<store::StoreFacts>(&facts) {
+        let json = match from_str::<store::StoreFacts>(&facts) {
             Err(err) => error_json(format!("Unreadable store facts: {err}")),
             Ok(facts) => match store::check(&facts) {
                 Ok(()) => "{}".to_string(),
                 Err(refusal) => {
-                    let mut json = serde_json::json!({
+                    let mut json = json!({
                         "refused": refusal.code,
                         "detail": refusal.detail,
                     });
@@ -452,7 +453,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirSubmit<'local>(
         let from = read_string(env, &from);
         let message = env.convert_byte_array(&message)?;
         let json = match store::submit_payload(&source, &from, &message) {
-            Ok(payload) => serde_json::json!({ "payload": payload }).to_string(),
+            Ok(payload) => json!({ "payload": payload }).to_string(),
             Err(err) => error_json(err),
         };
         Ok(env.new_string(json)?.into())
@@ -473,7 +474,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirMerge<'local>(
 ) -> JObject<'local> {
     env.with_env(|env| -> Result<JObject<'local>, Error> {
         let input = read_string(env, &input);
-        let json = match serde_json::from_str(&input) {
+        let json = match from_str(&input) {
             Ok(input) => {
                 to_string(&merge::merge(input)).unwrap_or_else(|err| error_json(err.to_string()))
             }
@@ -509,7 +510,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirRename<'local>(
                     Filed::Held => "held",
                     Filed::Failing => "failing",
                 };
-                serde_json::json!({ "filed": filed }).to_string()
+                json!({ "filed": filed }).to_string()
             }
             Err(err) => error_json(format!("Could not rename {from} to {to}: {err}")),
         };
@@ -555,15 +556,98 @@ fn served_migrations() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::BTreeMap,
         env,
         io::Write,
         process::{Command, Stdio},
     };
 
+    use rusqlite::{Connection, named_params};
+    use tempfile::tempdir;
+
     use crate::{
         ffi::offline::{served_migrations, served_statements},
         offline::{shape, store},
     };
+
+    /// Where a wrapping read of the app's own takes the read it wraps.
+    const INNER: &str = ":inner";
+
+    /// Every statement as SQLite prepares it, by name: a wrapping read once
+    /// per read its `-- Wraps:` line names, expanded as Java's
+    /// `PimdirSql.wrap` expands it, named `WRAPPER(INNER)`.
+    fn prepared() -> Vec<(String, String)> {
+        let statements = shape::statements();
+        let mut prepared = Vec::new();
+        for (name, text) in &statements {
+            if !text.contains(INNER) {
+                prepared.push((name.to_string(), text.to_string()));
+                continue;
+            }
+            let inners = wraps(text).unwrap_or_else(|| panic!("{name} wraps no read it names"));
+            for inner in inners {
+                let read = expanded(&statements, inner);
+                prepared.push((
+                    format!("{name}({inner})"),
+                    uncommented(text).replacen(INNER, &read, 1),
+                ));
+            }
+        }
+        prepared
+    }
+
+    /// One read a `-- Wraps:` line names, `READ` or `WRAPPER(READ)` to any
+    /// depth, as one statement: its comments and its closing `;` taken out.
+    fn expanded(statements: &BTreeMap<&str, &str>, read: &str) -> String {
+        let (name, inner) = match read.split_once('(') {
+            Some((name, rest)) => (name, rest.strip_suffix(')')),
+            None => (read, None),
+        };
+        let text = statements
+            .get(name)
+            .unwrap_or_else(|| panic!("{read} names {name}, which is not served"));
+        let text = uncommented(text);
+        let text = text.trim().trim_end_matches(';');
+        match inner {
+            None => text.to_owned(),
+            Some(inner) => text.replacen(INNER, &expanded(statements, inner), 1),
+        }
+    }
+
+    /// The reads a wrapping read names on its `-- Wraps: A, B(C).` line.
+    fn wraps(text: &str) -> Option<Vec<&str>> {
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("-- Wraps: "))?;
+        Some(
+            line.trim_end_matches('.')
+                .split(", ")
+                .map(str::trim)
+                .collect(),
+        )
+    }
+
+    /// A text with its `--` comments taken out, string literals kept whole.
+    fn uncommented(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut quoted = false;
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                quoted = !quoted;
+            } else if !quoted && c == '-' && chars.peek() == Some(&'-') {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
 
     /// The SQLite of Android 8.0, the oldest the app runs on (flake.nix).
     const FLOOR: &str = "3.18.2";
@@ -591,7 +675,7 @@ mod tests {
         );
         // NOTE: a wrapping read of the app's own is prepared over every read
         // it wraps, as Java runs it.
-        let wrapped = shape::prepared();
+        let wrapped = prepared();
         let prepared = wrapped
             .iter()
             .map(|(name, sql)| ("statement", name.clone(), sql.as_str()));
@@ -634,10 +718,10 @@ mod tests {
     fn a_store_a_newer_sqlite_wrote_opens_on_the_floor() {
         let floor = env::var("PIMALAYA_SQLITE_FLOOR")
             .expect("PIMALAYA_SQLITE_FLOOR is unset: run the tests through `nix develop`");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("pimdir.db");
 
-        let newer = rusqlite::Connection::open(&path).unwrap();
+        let newer = Connection::open(&path).unwrap();
         let version: String = newer
             .query_row("SELECT sqlite_version()", [], |row| row.get(0))
             .unwrap();
@@ -652,7 +736,7 @@ mod tests {
         newer
             .execute(
                 served_statements()["INIT_STORE_META"],
-                rusqlite::named_params! {
+                named_params! {
                     ":version": identity.version,
                     ":derivation": identity.derivation,
                 },

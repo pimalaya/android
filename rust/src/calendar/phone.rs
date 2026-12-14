@@ -31,6 +31,7 @@ use ical::{
     version::IcalVersion,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::from_str;
 
 use crate::{
     calendar::{
@@ -207,7 +208,7 @@ pub fn project(ical: &str, now: &str) -> Result<PhoneEvent, BridgeError> {
 /// An empty object is a skeleton carrying the edit's `UID`, which is how
 /// an event created in a calendar app becomes one.
 pub fn apply(ical: &str, edit: &str) -> Result<String, BridgeError> {
-    let edit: PhoneEdit = serde_json::from_str(edit).map_err(|err| err.to_string())?;
+    let edit: PhoneEdit = from_str(edit).map_err(|err| err.to_string())?;
     let source = match ical.trim().is_empty() {
         true => skeleton(&edit)?,
         false => ical.to_string(),
@@ -1703,10 +1704,22 @@ fn set_param(line: &mut IcalLine<'static>, name: &str, value: &str) {
 
 #[cfg(test)]
 mod tests {
-    use crate::calendar::{
-        phone::*,
-        tests::{ROMANCE, object},
-    };
+    use serde_json::json;
+
+    use crate::calendar::phone::*;
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
+
+    /// A zone defined by the object alone, under a name no database
+    /// knows: the rules of Paris since 1996.
+    const ROMANCE: &str = "BEGIN:VTIMEZONE\r\nTZID:/example.org/Romance\r\n\
+         BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nTZOFFSETFROM:+0100\r\n\
+         TZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n\
+         BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nTZOFFSETFROM:+0200\r\n\
+         TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
+         END:VTIMEZONE\r\n";
 
     const NOW: &str = "20261009T120000Z";
 
@@ -1729,7 +1742,7 @@ mod tests {
     }
 
     fn applied(ical: &str, event: PhoneEvent, vtimezones: &[&str]) -> String {
-        let edit = serde_json::json!({
+        let edit = json!({
             "event": event,
             "stamp": STAMP,
             "addresses": ["jane@example.com"],
@@ -1965,7 +1978,7 @@ mod tests {
         let mut event = view(&ical);
         event.master.as_mut().unwrap().start =
             Some(time("20261012T160000", EventTimeKind::Zoned, "Asia/Tokyo"));
-        let edit = serde_json::json!({ "event": event, "stamp": STAMP });
+        let edit = json!({ "event": event, "stamp": STAMP });
 
         assert!(apply(&ical, &edit.to_string()).is_err());
     }

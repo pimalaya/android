@@ -14,6 +14,7 @@ use jni::{
     strings::JNIStr,
     sys::jbyte,
 };
+use log::warn;
 
 use crate::{
     client::{Host, READ_CHUNK},
@@ -89,7 +90,7 @@ impl<'a, 'local> JniHost<'a, 'local> {
         let transport = match self.transport() {
             Ok(transport) => transport,
             Err(err) => {
-                log::warn!("{}", err.message);
+                warn!("{}", err.message);
                 return None;
             }
         };
@@ -101,7 +102,7 @@ impl<'a, 'local> JniHost<'a, 'local> {
             Ok(value) => Some(value),
             Err(err) => {
                 let failed = clear_and_fail(self.env, "transport upcall", err);
-                log::warn!("{failed}");
+                warn!("{failed}");
                 None
             }
         }
@@ -245,7 +246,7 @@ impl Host for JniHost<'_, '_> {
             Ok(false) => Err("Stopped while waiting on the server".into()),
             Err(err) => {
                 let failed = clear_and_fail(self.env, "transport pause", err);
-                log::warn!("{failed}");
+                warn!("{failed}");
                 thread::sleep(delay);
                 Ok(())
             }

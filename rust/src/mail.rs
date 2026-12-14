@@ -296,7 +296,7 @@ pub fn source_path(dir: &Path, id: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use crate::mail::*;
 
     #[test]
@@ -308,7 +308,7 @@ pub mod tests {
     }
 
     /// A message nesting `levels` multipart/mixed parts over an attachment.
-    pub fn nested(levels: usize) -> Vec<u8> {
+    fn nested(levels: usize) -> Vec<u8> {
         let mut raw = String::from("From: alice@example.org\r\nSubject: deep\r\n");
         for level in 0..levels {
             raw.push_str(&format!(
