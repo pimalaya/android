@@ -11,15 +11,15 @@ use io_free::{
     buffer::ReadBuffers,
     forward::Forward,
     io::Io,
-    net::{
-        NetClose, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetOpen},
-        datagram::{NetBind, NetSendTo},
-        tls::{NetTlsAccept, NetTlsUpgrade},
-        wait::NetWait,
-    },
     pump::{Pump, PumpState},
     run::Run,
+};
+use io_net::{
+    NetClose, NetRead, NetWrite, NetYield,
+    connect::{NetConnect, NetOpen},
+    datagram::{NetBind, NetSendTo},
+    tls::{NetTlsAccept, NetTlsUpgrade},
+    wait::NetWait,
 };
 use io_pim_discovery::{
     autoconfig::{

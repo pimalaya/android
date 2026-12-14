@@ -1,8 +1,8 @@
 //! # Network module
 //!
-//! The catalogue's net module, [`NetStreams`]: io-free's network requests
-//! answered over the native call's [`Wire`], each stream the transport's
-//! connection on a URL, so the bridge opens no socket of its own.
+//! The catalogue's net module, [`NetStreams`]: io-net's requests answered
+//! over the native call's [`Wire`], each stream the transport's connection
+//! on a URL, so the bridge opens no socket of its own.
 //!
 //! A stream opens by URL ([`NetUrlOpen`], or [`NetStreams::open`]), one per
 //! origin as the transport keeps one connection per origin, the
@@ -14,23 +14,28 @@
 //! upgrade offers no application protocol, so one asking any is refused. A
 //! failure of the transport reaches the coroutine as a failed request whose
 //! source is the [`BridgeError`] itself.
+//!
+//! A close drops the transport's connection alone: the pump forgets the
+//! stream's read buffer as it hands the close out. A stream opened again on
+//! an origin takes its handle back, so the open forgets the bytes left
+//! unread on it.
 
 use core::cell::RefCell;
 
 use io_free::{
     app::{self, Serve},
-    buffer::HostBuffers,
-    net::{
-        Handle, NetClose, NetError, NetFallible, NetIo, NetOpenIo, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo, NetEndpoint, NetOpen},
-        datagram::{DatagramIo, NetBind, NetSendTo},
-        tls::{NetTlsAccept, NetTlsUpgrade, NetTlsUpgradeParams},
-        wait::NetWait,
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
-    slot::{self, Route},
+    slot::Route,
     vocab,
-    vocab::{Request, Yields},
+    vocab::{Fallible, Request, Yields},
+};
+use io_net::{
+    NetAnswer, NetClose, NetError, NetIo, NetOpenIo, NetRead, NetSlot, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo, NetEndpoint, NetOpen},
+    datagram::{DatagramIo, NetBind, NetSendTo},
+    tls::{NetTlsAccept, NetTlsUpgrade, NetTlsUpgradeParams},
+    wait::NetWait,
 };
 use url::Url;
 
@@ -60,19 +65,21 @@ impl Request for NetUrlOpen {
     type Output<'a> = Result<Handle, NetError>;
 }
 
-impl NetFallible for NetUrlOpen {
+impl Fallible for NetUrlOpen {
+    type Error = NetError;
+
     fn fail<'a>(err: NetError) -> Self::Output<'a> {
         Err(err)
     }
 }
 
 impl Route for NetUrlOpen {
-    type Slot = slot::Net;
+    type Slot = NetSlot;
 }
 
 vocab! {
     BridgeNet, BridgeNetYield, BridgeNetOutput {
-        Net(group io_free::net_group),
+        Net(group io_net::net_group),
         UrlOpen(NetUrlOpen),
     }
 }
@@ -256,7 +263,9 @@ impl<'a> app::Module<'a> for NetStreams<'a> {
 }
 
 /// Serves the network over the transport: a stream by URL, a TCP connect
-/// as a `tcp://` URL; the datagram, accept and wait requests refused.
+/// as a `tcp://` URL; the datagram, accept and wait requests refused. A
+/// close leaves the read buffer to the pump; an open forgets it, the handle
+/// being the origin's own.
 impl<V> Serve<BridgeNet, V> for NetStreams<'_>
 where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<NetUrlOpen>,
@@ -296,7 +305,6 @@ where
             },
             BridgeNetYield::Net(NetYield::Close(handle)) => {
                 let closed = self.close(handle);
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(closed));
             }
             BridgeNetYield::Net(NetYield::Open(_)) => answer.fail::<NetOpen>(unserved()),
@@ -312,7 +320,7 @@ where
 pub type Module<'a> = NetStreams<'a>;
 
 /// Its slot: the network, which [`NetUrlOpen`] joins.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;
 
 /// Answers `handle`'s read with `bytes`, an empty chunk being the end of
 /// the stream.
@@ -377,11 +385,9 @@ fn unserved() -> NetError {
 mod tests {
     use std::{collections::VecDeque, time::Duration};
 
-    use io_free::{
-        buffer::ReadBuffers,
-        net::{NetError, tls::NetTlsUpgradeParams},
-        run::Run,
-    };
+    use io_free::{buffer::ReadBuffers, run::Run};
+    use io_net::{NetAsk, NetError, tls::NetTlsUpgradeParams};
+    use io_random::RandomAsk;
 
     use crate::{
         client::{Client, Host},

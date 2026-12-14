@@ -29,7 +29,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use io_free::{buffer::ReadBuffers, net::Handle, run::Run};
+use io_free::{
+    buffer::{Handle, ReadBuffers},
+    run::Run,
+};
 use io_imap::{
     client::{ImapBodyRun, ImapRun, ImapSession as ImapCommands, error::ImapClientError},
     rfc3501::{
@@ -143,8 +146,6 @@ const HEADER_FIELDS: [&str; 9] = [
 pub struct ImapState {
     /// The octets read past the last answer, the next command's.
     buffers: ReadBuffers,
-    /// How many commands this connection tagged, numbering the next one.
-    tags: u64,
     /// The stream the commands run on, lost once one lost it.
     commands: ImapCommands,
     url: String,
@@ -209,7 +210,6 @@ impl ImapState {
     fn new(url: &Url) -> Self {
         Self {
             buffers: ReadBuffers::new(READ_BUFFER_SIZE, 2 * IMAP_MAX_MESSAGE_LEN),
-            tags: 0,
             commands: ImapCommands::new(Handle(0)),
             url: url.to_string(),
             capabilities: Vec::new(),
@@ -399,9 +399,9 @@ impl<'a, H: Host> ImapSession<'a, H> {
     }
 
     /// Runs `command` on a catalogue over the [`Client`], lent the state
-    /// that outlives the call: the read buffers, the tag count and the
-    /// session's stream, opened on its URL; bodies written into `files`,
-    /// which a batch alone hands.
+    /// that outlives the call: the read buffers and the session's stream,
+    /// opened on its URL; bodies written into `files`, which a batch alone
+    /// hands.
     fn on_app<T>(
         &mut self,
         files: Option<&mut BodyFiles>,
@@ -409,7 +409,6 @@ impl<'a, H: Host> ImapSession<'a, H> {
     ) -> T {
         let ImapState {
             buffers,
-            tags,
             commands,
             url,
             ..
@@ -417,7 +416,6 @@ impl<'a, H: Host> ImapSession<'a, H> {
 
         self.client.app(|app| {
             app.buffers = mem::replace(buffers, ReadBuffers::new(0, 0));
-            app.modules.tag.count = *tags;
             if let Some(files) = &files {
                 app.modules.body.sink.dir = files.dir.clone();
             }
@@ -426,7 +424,6 @@ impl<'a, H: Host> ImapSession<'a, H> {
             let output = command(app, commands);
 
             *buffers = mem::replace(&mut app.buffers, ReadBuffers::new(0, 0));
-            *tags = app.modules.tag.count;
             if let Some(files) = files {
                 *files = mem::take(&mut app.modules.body.sink);
             }

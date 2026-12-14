@@ -13,8 +13,8 @@ use std::{
     path::PathBuf,
 };
 
-use io_free::net::NetError;
 use io_imap::body::{ImapMessageBodies, ImapMessageBody, ImapMessageBodySink};
+use io_net::NetError;
 
 use crate::{
     error::BridgeError,

@@ -17,7 +17,11 @@ use core::{
     mem,
 };
 
-use io_free::{buffer::ReadBuffers, net::Handle, run::Run};
+use io_free::{
+    buffer::{Handle, ReadBuffers},
+    run::Run,
+};
+use io_net::NetAsk;
 use io_smtp::{
     client::{SmtpRun, SmtpSession as SmtpCommands, error::SmtpClientError},
     message::{SmtpMessageSendError, SmtpMessageSendOptions},
@@ -447,7 +451,7 @@ pub fn send<H: Host>(
 
 #[cfg(test)]
 mod tests {
-    use io_free::io::WRITE_CHUNK;
+    use io_net::NET_WRITE_CHUNK;
     use io_smtp::{
         message::{SmtpMessageSendError, SmtpMessageSendRefusal},
         rfc5321::{data::SmtpDataError, path::SmtpForwardPath},
@@ -895,7 +899,7 @@ mod tests {
             password: "secret",
         };
         let mut composed = to("bob@example.org");
-        let filler = WRITE_CHUNK - composed.message.len() - 1;
+        let filler = NET_WRITE_CHUNK - composed.message.len() - 1;
         let body = composed.message.len() - b"hi\r\n".len();
         composed
             .message

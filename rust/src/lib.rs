@@ -50,14 +50,15 @@
 //! ## Coroutines
 //!
 //! Every protocol crate is an io-free one, run on the bridge's catalogue
-//! ([`app`]): a net module over the [`client::Host`], whose network is
-//! Java's (`client::net`), io-imap's tags and an IMAP body sink. IMAP and
-//! SMTP run through their crates' extension traits; a coroutine over
-//! io-http's exchange runs inside a layer of the bridge's own
-//! (`client::http`, the discovery's in `account`), io-http giving that
-//! exchange no slot: every byte through the throttling of
-//! `client::throttle`, a redirect decided by `client::trust`. A failure
-//! crosses as its chain of causes ([`error::chain`]).
+//! ([`app`]): a net module over the [`client::Host`] answering io-net's
+//! requests, whose network is Java's (`client::net`), an IMAP body sink
+//! and io-random-std's random module. IMAP and SMTP run through their
+//! crates' extension traits; a coroutine over io-http's exchange runs
+//! inside a layer of the bridge's own (`client::http`, the discovery's in
+//! `account`), io-http giving that exchange no slot: every byte through
+//! the throttling of `client::throttle`, a redirect decided by
+//! `client::trust`. A failure crosses as its chain of causes
+//! ([`error::chain`]).
 //!
 //! ## Offline engine
 //!

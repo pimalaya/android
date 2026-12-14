@@ -513,23 +513,17 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-
-[[package]]
-name = "io-free-hosts"
-version = "0.1.0"
-dependencies = [
- "getrandom",
- "io-free",
- "log",
-]
+source = "git+https://github.com/pimalaya/io-free?branch=master#7a2e402a7fb061aa4d5c6fe41de114f6428fc1e4"
 
 [[package]]
 name = "io-gcal"
 version = "0.6.0"
+source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#39fe7257edb467cb641240562e200207e2053bbd"
 dependencies = [
  "ical-rs",
  "io-free",
  "io-http",
+ "io-net",
  "jiff 1.0.0",
  "log",
  "secrecy",
@@ -541,10 +535,12 @@ dependencies = [
 [[package]]
 name = "io-gmail"
 version = "0.10.0"
+source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#fc274063b028d2c9900415a481e1c8864cfbaa75"
 dependencies = [
  "base64-codec",
  "io-free",
  "io-http",
+ "io-net",
  "log",
  "secrecy",
  "serde",
@@ -555,10 +551,12 @@ dependencies = [
 [[package]]
 name = "io-gpeople"
 version = "0.9.1"
+source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#384a68b5e5843e467bbb1d055dc713d46e916c30"
 dependencies = [
  "base64-codec",
  "io-free",
  "io-http",
+ "io-net",
  "log",
  "secrecy",
  "serde",
@@ -570,10 +568,12 @@ dependencies = [
 [[package]]
 name = "io-gtasks"
 version = "0.3.0"
+source = "git+https://github.com/pimalaya/io-gtasks?branch=coroutine-v2#02b490e1e43e28c5dfa6f34859e80ebccb53776b"
 dependencies = [
  "ical-rs",
  "io-free",
  "io-http",
+ "io-net",
  "jiff 1.0.0",
  "log",
  "secrecy",
@@ -585,10 +585,12 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#37ff4807c0b8ad3ca8257e44aced0c2a18f816df"
 dependencies = [
  "base64-codec",
  "httparse",
  "io-free",
+ "io-net",
  "log",
  "memchr",
  "secrecy",
@@ -599,12 +601,16 @@ dependencies = [
 [[package]]
 name = "io-imap"
 version = "0.12.0"
+source = "git+https://github.com/pimalaya/io-imap?branch=coroutine-v2#52e2ab91e96a3df6fb298570b06c862b92df2cca"
 dependencies = [
  "base64-codec",
  "chrono",
  "imap-codec",
  "io-free",
+ "io-net",
+ "io-random",
  "io-sasl",
+ "io-time",
  "log",
  "mime-rs",
  "secrecy",
@@ -613,10 +619,12 @@ dependencies = [
 [[package]]
 name = "io-jmap"
 version = "0.11.1"
+source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#a6666789a0dd6ebf1082d04e281775161cd31b65"
 dependencies = [
  "ical-rs",
  "io-free",
  "io-http",
+ "io-net",
  "log",
  "secrecy",
  "serde",
@@ -628,11 +636,13 @@ dependencies = [
 [[package]]
 name = "io-msgraph"
 version = "0.11.1"
+source = "git+https://github.com/pimalaya/io-msgraph?branch=coroutine-v2#03e97bfa6e4e890cbbdcea2de00785206bebdb33"
 dependencies = [
  "base64-codec",
  "ical-rs",
  "io-free",
  "io-http",
+ "io-net",
  "jiff 1.0.0",
  "log",
  "secrecy",
@@ -643,12 +653,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-net"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-net?branch=master#478f0348fdca4d44699015c83bf4549cf0183a31"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
 name = "io-oauth"
 version = "0.8.0"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#ad7056869ffd2e7998278911ced9ea4aef28f690"
 dependencies = [
  "base64-codec",
  "io-free",
  "io-http",
+ "io-net",
+ "io-time",
  "log",
  "secrecy",
  "serde",
@@ -660,11 +681,13 @@ dependencies = [
 [[package]]
 name = "io-pim-discovery"
 version = "0.15.0"
+source = "git+https://github.com/pimalaya/io-pim-discovery?branch=coroutine-v2#ea335422051533bde370a95acd09520e41a68200"
 dependencies = [
  "base64-codec",
  "domain",
  "io-free",
  "io-http",
+ "io-net",
  "log",
  "psl",
  "serde",
@@ -698,6 +721,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-random"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-random?branch=master#e6f1517b12880ddd86a48f1e0eec59d71cce6c7b"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
+name = "io-random-std"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-random-std?branch=master#03d2898683e8b8b0eb7545c24ef35670150fbd53"
+dependencies = [
+ "getrandom",
+ "io-free",
+ "io-random",
+ "log",
+]
+
+[[package]]
 name = "io-sasl"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -712,11 +754,14 @@ dependencies = [
 [[package]]
 name = "io-smtp"
 version = "0.10.0"
+source = "git+https://github.com/pimalaya/io-smtp?branch=coroutine-v2#d1205496011ffbfa81eeb8e733935c608b4dee4c"
 dependencies = [
  "base64-codec",
  "bounded-static",
  "bounded-static-derive",
  "io-free",
+ "io-net",
+ "io-random",
  "io-sasl",
  "log",
  "memchr",
@@ -724,11 +769,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-time"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-time?branch=master#045b8b518a28460378c9ba5a4c367f5d9a4b0678"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
 name = "io-webdav"
 version = "0.14.0"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#0c32b16ad932e42c7d6d4a1d9a49a80936832433"
 dependencies = [
  "io-free",
  "io-http",
+ "io-net",
  "log",
  "memchr",
  "secrecy",
@@ -982,7 +1037,6 @@ dependencies = [
  "chrono",
  "ical-rs",
  "io-free",
- "io-free-hosts",
  "io-gcal",
  "io-gmail",
  "io-gpeople",
@@ -991,9 +1045,12 @@ dependencies = [
  "io-imap",
  "io-jmap",
  "io-msgraph",
+ "io-net",
  "io-oauth",
  "io-pim-discovery",
  "io-pimdir",
+ "io-random",
+ "io-random-std",
  "io-smtp",
  "io-webdav",
  "jiff 1.0.0",
@@ -1599,7 +1656,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "io-socks"
-version = "0.1.0"

@@ -32,7 +32,6 @@ use std::pin::pin;
 use io_free::{
     buffer::{ReadBufferNone, ReadBuffers},
     io::Io,
-    net::NetError,
     pump::{Pump, PumpState},
     run::Run,
 };
@@ -47,6 +46,7 @@ use io_http::{
     },
     rfc9112::send::http11_send,
 };
+use io_net::{NetAsk, NetError};
 use url::Url;
 
 use crate::{
