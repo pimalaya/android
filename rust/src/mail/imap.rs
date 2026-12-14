@@ -402,6 +402,10 @@ impl<'a, H: Host> ImapSession<'a, H> {
     /// that outlives the call: the read buffers and the session's stream,
     /// opened on its URL; bodies written into `files`, which a batch alone
     /// hands.
+    ///
+    /// The connection counts as out of step while the command runs: a
+    /// panic cutting it off leaves its answer on the connection and the
+    /// buffers with the `App`, so the next command opens it again.
     fn on_app<T>(
         &mut self,
         files: Option<&mut BodyFiles>,
@@ -411,10 +415,12 @@ impl<'a, H: Host> ImapSession<'a, H> {
             buffers,
             commands,
             url,
+            out_of_step,
             ..
         } = &mut *self.state;
+        let was_out_of_step = mem::replace(out_of_step, true);
 
-        self.client.app(|app| {
+        let output = self.client.app(|app| {
             app.buffers = mem::replace(buffers, ReadBuffers::new(0, 0));
             if let Some(files) = &files {
                 app.modules.body.sink.dir = files.dir.clone();
@@ -428,7 +434,10 @@ impl<'a, H: Host> ImapSession<'a, H> {
                 *files = mem::take(&mut app.modules.body.sink);
             }
             output
-        })
+        });
+
+        *out_of_step = was_out_of_step;
+        output
     }
 
     /// Consumes the greeting, then authenticates.

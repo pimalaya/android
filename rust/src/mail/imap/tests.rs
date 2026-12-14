@@ -9,6 +9,7 @@ use core::num::NonZeroU32;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
+    panic::{AssertUnwindSafe, catch_unwind},
 };
 
 use io_imap::types::{
@@ -105,6 +106,9 @@ pub struct Scripted {
     /// unread: the client drops it, and the next write lands on a new one,
     /// greeted and not signed in.
     dies_after: Option<&'static str>,
+    /// The command, by prefix, whose write panics once its answer is on
+    /// the way: a bug cutting the command off, the answer left unread.
+    panics_after: Option<&'static str>,
     /// Whether the next read fails, the connection lost.
     dead: bool,
     /// Whether the connection signed in: one opened again has not.
@@ -145,6 +149,7 @@ impl Scripted {
             store: "TAG OK stored\r\n",
             broken: Vec::new(),
             dies_after: None,
+            panics_after: None,
             dead: false,
             signed_in: true,
             literal: None,
@@ -412,6 +417,13 @@ impl Host for Scripted {
             return Ok(());
         }
         self.pending.extend(reply.into_bytes());
+        if self
+            .panics_after
+            .is_some_and(|prefix| self.commands.last().unwrap().starts_with(prefix))
+        {
+            self.panics_after = None;
+            panic!("scripted panic");
+        }
         Ok(())
     }
 
@@ -1666,6 +1678,28 @@ fn a_list_left_part_unread_opens_the_connection_again() {
 
     let names: Vec<&str> = roster.iter().map(|entry| entry.name.as_str()).collect();
     assert_eq!((names, client.host.resets), (vec!["INBOX", "Archive"], 1));
+}
+
+/// A command a panic cut off leaves its answer on the connection and its
+/// read buffers out of the session: the next command runs on a connection
+/// opened again and signed in, its buffers whole.
+#[test]
+fn a_command_a_panic_cut_off_opens_the_connection_again() {
+    let mut client = Client::new(Scripted::new(daily(3)));
+    client.host.panics_after = Some("LIST");
+    let mut state = state(Vec::new());
+
+    let cut = catch_unwind(AssertUnwindSafe(|| {
+        list_mailboxes(&mut signed(&mut client, &mut state))
+    }));
+    assert!(cut.is_err(), "the LIST panics");
+    let roster = list_mailboxes(&mut signed(&mut client, &mut state)).map_err(|err| err.message);
+
+    let names = roster.map(|roster| roster.into_iter().map(|entry| entry.name).collect());
+    assert_eq!(
+        (names, client.host.resets),
+        (Ok(vec!["INBOX".into(), "Archive".into()]), 1)
+    );
 }
 
 /// A listing failing on its EXAMINE, its SEARCH or its header FETCH with

@@ -67,3 +67,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Fixed
 
 - Fixed a connection a stopped request left waiting for its reply being reused, its late reply read as the next request's.
+- Fixed an IMAP session failing its next command after an internal error cut one off.
