@@ -89,6 +89,7 @@ import org.pimalaya.ui.ListHeader;
 import org.pimalaya.ui.Panels;
 import org.pimalaya.ui.RecentsSnapshot;
 import org.pimalaya.ui.SelectionBar;
+import org.pimalaya.ui.SwipeDrawerLayout;
 import org.pimalaya.ui.SyncDock;
 import org.pimalaya.ui.SyncPill;
 import org.pimalaya.ui.Ui;
@@ -212,7 +213,7 @@ public class MainActivity extends Host
     private AccountSettings accountSettings;
 
     /** The accounts drawer, opened by the contacts burger. */
-    private androidx.drawerlayout.widget.DrawerLayout drawer;
+    private SwipeDrawerLayout drawer;
 
     /** The sync dock over the lists' bottom navigation (built in onCreate). */
     private SyncDock dock;
@@ -255,6 +256,7 @@ public class MainActivity extends Host
         setContentView(R.layout.activity_main);
         RecentsSnapshot.apply(this);
         drawer = findViewById(R.id.drawer);
+        drawer.setSwipeOpening(() -> isList(screen), this::reloadHome);
         applyEdgeToEdge();
 
         store = new SecureStore(this);
