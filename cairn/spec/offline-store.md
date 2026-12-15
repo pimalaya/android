@@ -312,6 +312,13 @@ The filter page SHALL list the accounts that are on and cover the domain on scre
 ### Requirement: The bottom bar switches domains
 A bottom navigation bar SHALL switch between mail, contacts and calendars, in that order, the one on screen on a neutral indicator, mail carrying the count of unread messages among those listed. It SHALL show on the three lists only. The drawer SHALL open on the app's name beside a closing cross, then one card per account naming its address and the domains it covers, with a pill saying Deactivated when the account is off and otherwise when it last synced, then, fixed at the bottom, a line and the actions. Pressing a card SHALL open that account's settings. The drawer SHALL NOT list mailboxes. A list screen's bar SHALL carry the burger and SHALL NOT carry the domain buttons.
 
+Each bottom navigation item's pressed and focused feedback SHALL stay within the selection indicator's pill, whether selected or not. The full item, including its label, SHALL remain the touch and keyboard-focus target.
+
+#### Scenario: Pressing a navigation item
+- GIVEN a selected or unselected bottom navigation item
+- WHEN its icon or label is pressed
+- THEN the ripple stays within the indicator pill and the whole item remains tappable
+
 #### Scenario: Switching to the calendars
 - GIVEN the mail list
 - WHEN the calendars item of the bottom bar is pressed
