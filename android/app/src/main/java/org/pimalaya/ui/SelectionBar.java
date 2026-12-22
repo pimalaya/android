@@ -16,7 +16,7 @@ import org.pimalaya.R;
 /**
  * A selection's chrome, the same on every list: the cross, the count and
  * select-all in the bar; the actions in the navigation's place, each its icon
- * on the navigation's pill over its label.
+ * on the navigation's indicator over its label.
  *
  * <p>The list owns its selection and its actions; this draws them. Ending a
  * selection re-applies the screen's chrome, which gives the navigation and

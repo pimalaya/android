@@ -257,17 +257,6 @@ public final class OnboardingFlow {
     public void bind() {
         EditText email = host.findViewById(R.id.email_input);
 
-        for (int id :
-                new int[] {
-                    R.id.email_continue,
-                    R.id.result_continue,
-                    R.id.signin_continue,
-                    R.id.oauth_continue,
-                    R.id.books_continue
-                }) {
-            ((TextView) host.findViewById(id)).setTextColor(host.accentContrast());
-        }
-
         host.findViewById(R.id.email_continue).setOnClickListener(view -> submitEmail());
         email.setOnEditorActionListener(
                 (view, action, event) -> {
@@ -1442,7 +1431,7 @@ public final class OnboardingFlow {
         if (hasChoices(card)) {
             android.widget.ImageButton button = new android.widget.ImageButton(host);
             button.setImageResource(R.drawable.ic_tune);
-            button.setBackgroundResource(R.drawable.ripple_circle);
+            button.setBackgroundResource(R.drawable.ripple_control);
             button.setContentDescription(host.getString(R.string.signin_tune));
             int size = host.getResources().getDimensionPixelSize(R.dimen.app_bar_button);
             button.setLayoutParams(new LinearLayout.LayoutParams(size, size));
@@ -2159,7 +2148,7 @@ public final class OnboardingFlow {
 
     /**
      * A form row picking its value in a menu, laid out as a field: its name
-     * inside it, the value, a chevron; the ripple kept to the pill's ends.
+     * inside it, the value, a chevron.
      *
      * @param open shows the menu, anchored on the value given
      */
@@ -2169,7 +2158,7 @@ public final class OnboardingFlow {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
         row.setBackgroundResource(R.drawable.field_on_card);
-        row.setPadding(host.ui.dp(24), 0, host.ui.dp(14), 0);
+        row.setPadding(host.ui.dp(16), 0, host.ui.dp(14), 0);
         LinearLayout.LayoutParams params =
                 new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, host.ui.dp(56));
@@ -2178,7 +2167,7 @@ public final class OnboardingFlow {
         TypedValue ripple = new TypedValue();
         host.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
         row.setForeground(host.getDrawable(ripple.resourceId));
-        // NOTE: the ripple keeps to the pill's round ends.
+        // NOTE: the ripple keeps to the field's corners.
         row.setClipToOutline(true);
 
         TextView name = new TextView(host);
@@ -4074,8 +4063,7 @@ public final class OnboardingFlow {
         mark.setImageResource(failed ? R.drawable.ic_error : R.drawable.ic_check);
         mark.setImageTintList(
                 android.content.res.ColorStateList.valueOf(
-                        host.ui.resolveColor(
-                                failed ? android.R.attr.colorError : android.R.attr.colorAccent)));
+                        host.getColor(failed ? R.color.error : R.color.ok)));
         mark.setPadding(host.ui.dp(12), 0, host.ui.dp(12), 0);
         if (card.getChildCount() > 0) {
             card.addView(CardRows.rowDivider(host));

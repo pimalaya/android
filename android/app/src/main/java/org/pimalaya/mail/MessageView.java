@@ -475,9 +475,7 @@ public final class MessageView implements FilesList.Origins {
         flags.setVisibility(pending ? View.GONE : View.VISIBLE);
         flags.setImageTintList(
                 android.content.res.ColorStateList.valueOf(
-                        flagged
-                                ? host.getColor(R.color.star)
-                                : host.ui.resolveColor(android.R.attr.textColorPrimary)));
+                        host.getColor(flagged ? R.color.star_line : R.color.ink)));
         flags.setOnClickListener(view -> chooseFlags());
 
         List<SelectionBar.Action> bottom = new ArrayList<>();
@@ -853,11 +851,12 @@ public final class MessageView implements FilesList.Origins {
 
     /** Draws a star toggle: filled yellow when on, outlined when off. */
     static void starOf(Host host, ImageView star, boolean on) {
-        star.setImageResource(on ? R.drawable.ic_star_filled : R.drawable.ic_star);
-        star.setColorFilter(
-                on
-                        ? host.getColor(R.color.star)
-                        : host.ui.resolveColor(android.R.attr.textColorSecondary));
+        star.setImageResource(on ? R.drawable.ic_star_marked : R.drawable.ic_star);
+        if (on) {
+            star.clearColorFilter();
+        } else {
+            star.setColorFilter(host.ui.resolveColor(android.R.attr.textColorSecondary));
+        }
     }
 
     /** Asks before deleting: the reader is one tap from losing a message. */

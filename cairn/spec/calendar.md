@@ -176,7 +176,7 @@ The agenda's header SHALL carry the month and year of the shown week, its number
 - THEN it lists Monday's and today's entries, and not the one in two weeks
 
 ### Requirement: The agenda lists or shows the week
-The calendar's bar SHALL carry a toggle of two modes, List and Week, the mode on drawn on the nav indicator's tone and kept across restarts, List by default. Week SHALL be the week card's agenda. List SHALL carry no week card and SHALL list, by day, every entry the search and the filter keep within its timeframe, each day headed Today, Tomorrow, Yesterday, else its weekday and date, with the year when it is not this year's, and each month other than today's opened by its name and year in full.
+The calendar's bar SHALL carry a toggle of two modes, List and Week, the mode on drawn on the grey of what is picked and kept across restarts, List by default. Week SHALL be the week card's agenda. List SHALL carry no week card and SHALL list, by day, every entry the search and the filter keep within its timeframe, each day headed Today, Tomorrow, Yesterday, else its weekday and date, with the year when it is not this year's, and each month other than today's opened by its name and year in full.
 
 #### Scenario: Switching to Week
 - GIVEN the List mode

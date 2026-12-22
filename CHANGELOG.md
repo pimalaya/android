@@ -43,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Added a filter page per list.
 - Added a Settings page: the week's first day, the lock screen's notifications, hiding the app in recent apps.
 - Added private lock-screen notifications, showing only how many messages arrived.
-- Added the app's own palette, light and dark.
+- Added the app's own palette, light and dark, with titles in Bricolage Grotesque.
 - Added English and French.
 - Added a refusal to send a password or token over an unencrypted connection.
 - Added keeping the store and the accounts out of cloud backups and device transfers.

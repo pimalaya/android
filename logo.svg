@@ -40,15 +40,15 @@
        gradientUnits="userSpaceOnUse">
       <stop
          offset="0"
-         stop-color="#f193b6"
+         stop-color="#dc6694"
          id="stop1" />
       <stop
          offset=".59"
-         stop-color="#e267a3"
+         stop-color="#c9517f"
          id="stop2" />
       <stop
          offset="1"
-         stop-color="#bf1e83"
+         stop-color="#b3406e"
          id="stop3" />
     </linearGradient>
     <linearGradient

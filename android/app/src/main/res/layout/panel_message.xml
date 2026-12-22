@@ -30,9 +30,7 @@
             android:paddingStart="4dp"
             android:maxLines="2"
             android:ellipsize="end"
-            android:textColor="?android:attr/textColorPrimary"
-            android:textSize="24sp"
-            android:textStyle="bold" />
+            android:textAppearance="@style/Title.Page" />
 
         <!-- Where the message is filed: the mailbox and the account, the
              one thing a merged list cannot leave implicit. -->
@@ -101,7 +99,7 @@
                             android:singleLine="true"
                             android:textColor="?android:attr/textColorPrimary"
                             android:textSize="15sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="sans-serif-medium" />
 
                         <TextView
                             android:id="@+id/message_view_recipients"
@@ -191,7 +189,7 @@
         android:layout_height="@dimen/spinner"
         android:layout_gravity="center_horizontal"
         android:layout_marginTop="48dp"
-        android:indeterminateTint="?android:attr/colorAccent"
+        android:indeterminateTint="@color/accent_mark"
         android:visibility="gone" />
 
     <TextView

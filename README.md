@@ -103,6 +103,8 @@ This project is licensed under either of:
 - [MIT license](LICENSE-MIT)
 - [Apache License, Version 2.0](LICENSE-APACHE)
 
+The bundled [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) font is licensed under the [SIL Open Font License, Version 1.1](android/app/src/main/assets/licenses/bricolage-grotesque-OFL.txt).
+
 ## Social
 
 - Chat on [Matrix](https://matrix.to/#/#pimalaya:matrix.org)

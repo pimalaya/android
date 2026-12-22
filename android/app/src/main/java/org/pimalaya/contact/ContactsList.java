@@ -16,6 +16,7 @@ import org.pimalaya.account.PimDomain;
 import org.pimalaya.ui.Avatar;
 import org.pimalaya.ui.AvatarSlot;
 import org.pimalaya.ui.CardSections;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.FilterPanel;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.ListFilter;
@@ -504,6 +505,7 @@ public final class ContactsList implements SelectionBar.Owner {
             Entry entry = group.primary();
             String name = entry.displayName();
 
+            boolean picked = selectedKeys.contains(group.key);
             // NOTE: seeded by the body's hash, as it was by the body's text.
             AvatarSlot.bind(
                     host,
@@ -511,8 +513,7 @@ public final class ContactsList implements SelectionBar.Owner {
                     Avatar.letter(name),
                     entry.object(),
                     null,
-                    selectedKeys.contains(group.key),
-                    false);
+                    picked);
 
             ((TextView) row.findViewById(R.id.contact_name)).setText(name);
 
@@ -553,7 +554,9 @@ public final class ContactsList implements SelectionBar.Owner {
 
             // NOTE: a contact only in the hidden local book (attached to no
             // addressbook) shows muted.
-            row.setAlpha(attachedToNoBook(group) ? 0.5f : 1f);
+            boolean back = attachedToNoBook(group);
+            ((TextView) row.findViewById(R.id.contact_name)).setTextColor(Faces.ink(host, back));
+            AvatarSlot.back(row, back, picked);
 
             return row;
         }

@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A group of rows on a one-item page (an editor's section, a drawer
-     account): the surface tone at the grouped lists' corner. -->
+<!-- A group of rows on a one-item page (an editor's section, the week): a
+     white card with its hairline, at the grouped lists' corner. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android">
     <solid android:color="@color/surface" />
+    <stroke
+        android:width="@dimen/hairline"
+        android:color="@color/divider_light" />
     <corners android:radius="@dimen/card_radius" />
 </shape>

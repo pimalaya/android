@@ -35,7 +35,7 @@
         android:gravity="center"
         android:paddingStart="14dp"
         android:paddingEnd="14dp"
-        android:textColor="@color/widget_text"
+        android:textColor="@color/on_accent"
         android:textSize="14sp"
         android:textStyle="bold" />
 

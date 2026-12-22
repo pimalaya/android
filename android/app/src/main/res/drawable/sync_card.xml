@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A card of the sync sheet: the surface tone, the lists' card corners. -->
+<!-- The sync sheet's accounts and log: a quiet card on the sheet. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android">
-    <solid android:color="@color/surface" />
-    <corners android:radius="22dp" />
+    <solid android:color="@color/sunken" />
+    <stroke
+        android:width="@dimen/hairline"
+        android:color="@color/divider_light" />
+    <corners android:radius="@dimen/card_radius" />
 </shape>

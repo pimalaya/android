@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The sync dock's determinate bar along its top edge: the accent
-     filling a divider-tone track, which shows on the dock's surface. -->
+<!-- The sync dock's determinate bar along its top edge: the accent's mark
+     filling a grey track. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:id="@android:id/background">
         <shape>
-            <solid android:color="@color/divider_light" />
+            <solid android:color="@color/selection" />
         </shape>
     </item>
     <item android:id="@android:id/progress">
         <clip>
             <shape>
-                <solid android:color="?android:attr/colorAccent" />
+                <solid android:color="@color/accent_mark" />
             </shape>
         </clip>
     </item>

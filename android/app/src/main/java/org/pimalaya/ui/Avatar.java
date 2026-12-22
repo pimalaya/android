@@ -54,6 +54,7 @@ public final class Avatar {
         }
         view.setBackground(disc(context, tone(context, R.array.avatar_fills, slot)));
         view.setTextColor(tone(context, R.array.avatar_inks, slot));
+        view.setTypeface(Faces.MEDIUM);
     }
 
     /** The ink of the disc {@link #paint(TextView, String, String)} draws. */

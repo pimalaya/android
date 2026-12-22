@@ -195,7 +195,7 @@ final class TaskBatch {
                     TextView add = new TextView(host);
                     add.setText(R.string.task_category_new);
                     add.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-                    add.setTextColor(host.resolveColor(android.R.attr.colorAccent));
+                    add.setTextColor(host.getColor(R.color.accent_ink));
                     add.setPadding(host.dp(24), host.dp(12), host.dp(24), host.dp(12));
                     add.setBackgroundResource(
                             host.ui.resolveAttr(android.R.attr.selectableItemBackground));
@@ -462,10 +462,7 @@ final class TaskBatch {
                                 : R.drawable.ic_check_box_blank);
         mark.setImageTintList(
                 ColorStateList.valueOf(
-                        host.resolveColor(
-                                box == Box.OFF
-                                        ? android.R.attr.textColorSecondary
-                                        : android.R.attr.colorAccent)));
+                        host.getColor(box == Box.OFF ? R.color.divider : R.color.accent_mark)));
         TextView name = new TextView(host);
         name.setText(label);
         name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);

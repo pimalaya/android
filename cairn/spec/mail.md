@@ -17,7 +17,7 @@ Four backends answer, told apart by the account's base URL: an IMAP session behi
 The reader can write three things back, all of them into the store: the markers, whether the message has been read, and where it is filed. A fourth thing, a message of their own, does not go into the store at all: it is an action on the store's queue, pimdir's write door for what a process wants done somewhere else, with a mail submission as the standard's own worked example. The outbox is that queue read back.
 
 ### Requirement: A row's trailing marks sit on the line they describe
-A message row SHALL lead the sender's line with the replied mark and end it with the time and, while unread, a dot; end the subject's line with its marks read from the edge inwards (a paperclip while it carries an attachment, a star shown only while it is important), the dot above centred on the paperclip's column; and name the mailbox and account on the third line. The star SHALL be a mark, filled in yellow whatever the theme's accent, not a button. A hairline SHALL part the rows of one card.
+A message row SHALL carry a dot in the gutter before its avatar while unread, lead the sender's line with the replied mark and end it with the time; end the subject's line with its marks read from the edge inwards (a paperclip while it carries an attachment, a star shown only while it is important); and name the mailbox and account on the third line. The star SHALL be a mark, filled in yellow whatever the theme's accent and edged in ochre on the light theme, not a button. A row whose body is not on the phone SHALL step back, its sender and subject in the secondary tone and its avatar at 70%. A hairline SHALL part the rows of one card.
 
 #### Scenario: A row with a long subject
 - GIVEN a subject wider than the row
@@ -27,7 +27,7 @@ A message row SHALL lead the sender's line with the replied mark and end it with
 #### Scenario: A row with markers
 - GIVEN an unread message that was replied to, marked important and carrying an attachment
 - WHEN it is drawn
-- THEN the sender's line opens with the replied mark and ends with the time and the dot, and the subject's line ends with the yellow star and the paperclip under that dot
+- THEN the dot stands in the gutter before the avatar, the sender's line opens with the replied mark and ends with the time, and the subject's line ends with the yellow star and the paperclip
 
 ### Requirement: A mailbox with a role is shown under the role's name
 Wherever a mailbox is named to the reader (a row, the reader, the filter page, deleted items), a mailbox whose source states a role a chip names (inbox, sent, drafts, trash, junk, archive) SHALL be shown under that chip's name in the reader's language, and any other under its own name. Servers name those mailboxes in their own words, IMAP's `INBOX` and Gmail's system labels `SENT`, `DRAFT`, `TRASH` and `SPAM` among them. The name the server knows the mailbox by stays its address.
@@ -241,7 +241,7 @@ The reader SHALL offer Reply and Forward in its bar (The reader leaves the page 
 - THEN the composer goes to Ada and Bob, copies Carol, and the account's own address is on neither line
 
 ### Requirement: The reader leaves the page to the message
-The reader SHALL give the page to the message: the subject on at most two lines with no star beside it, the mailbox and account under it, then a sender card folded by default to the avatar, the sender and how long ago it was sent. A tap on the card SHALL unfold the recipients, the exact date and the Linked badge, and another fold them away. Only the card's text SHALL scroll sideways when an address runs past it, the avatar staying put. Every action on the message SHALL sit as an icon in the bar, from left to right: delete, move, copy, flags, forward and reply, the flags icon yellow while the message is important. A message in the outbox SHALL offer delete alone, and reply standing for *Send again* when its submission may have gone.
+The reader SHALL give the page to the message: the subject on at most two lines with no star beside it, the mailbox and account under it, then a sender card folded by default to the avatar, the sender and how long ago it was sent. A tap on the card SHALL unfold the recipients, the exact date and the Linked badge, and another fold them away. Only the card's text SHALL scroll sideways when an address runs past it, the avatar staying put. Every action on the message SHALL sit as an icon in the bar, from left to right: delete, move, copy, flags, forward and reply, the flags icon in the star's ochre, yellow on the dark theme, while the message is important. A message in the outbox SHALL offer delete alone, and reply standing for *Send again* when its submission may have gone.
 
 The flags icon SHALL open a dialog ticking the markers the message carries, read and important, and answered where the backend keeps that marker, each change staged as a marker write (A message's markers can be written).
 

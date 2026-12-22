@@ -19,7 +19,7 @@
             android:layout_height="40dp"
             android:layout_gravity="center_vertical"
             android:layout_margin="4dp"
-            android:background="@drawable/button_tonal"
+            android:background="@drawable/ripple_control"
             android:contentDescription="@string/back"
             android:src="@drawable/ic_arrow_back"
             android:tint="?android:attr/textColorPrimary" />

@@ -2,7 +2,6 @@ package org.pimalaya.ui;
 
 import android.app.Dialog;
 import android.content.res.ColorStateList;
-import android.graphics.Typeface;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
@@ -401,11 +400,6 @@ public final class SyncDock {
             View view = inflater.inflate(R.layout.sync_sheet_row, accounts, false);
             TextView account = view.findViewById(R.id.sync_row_account);
             account.setText(row.account);
-            account.setTypeface(
-                    null,
-                    row.state == Row.RUNNING
-                            ? Typeface.BOLD
-                            : Typeface.NORMAL);
             ((TextView) view.findViewById(R.id.sync_row_line)).setText(row.line);
             view.findViewById(R.id.sync_row_spinner)
                     .setVisibility(row.state == Row.RUNNING ? View.VISIBLE : View.GONE);
@@ -415,8 +409,7 @@ public final class SyncDock {
             } else if (row.state == Row.DONE) {
                 mark.setImageResource(R.drawable.ic_check);
                 mark.setImageTintList(
-                        ColorStateList.valueOf(
-                                host.resolveColor(android.R.attr.colorAccent)));
+                        ColorStateList.valueOf(host.getColor(R.color.ok)));
             } else {
                 mark.setImageResource(R.drawable.sync_ring);
             }

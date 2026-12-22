@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A bar at the bottom edge (the navigation, a selection's actions, the sync
+     dock, the formatting bar): the cards' surface under a hairline. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape>
+            <solid android:color="@color/divider_light" />
+        </shape>
+    </item>
+    <item android:top="@dimen/hairline">
+        <shape>
+            <solid android:color="@color/surface" />
+        </shape>
+    </item>
+</layer-list>

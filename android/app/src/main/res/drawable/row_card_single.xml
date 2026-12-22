@@ -1,11 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A grouped list row alone in its card: every corner rounded. -->
+<!-- A grouped list row alone in its card: every corner rounded. On the grey
+     of what is picked while activated. -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
     android:color="?android:attr/colorControlHighlight">
     <item>
-        <shape>
-            <solid android:color="@color/surface" />
-            <corners android:radius="@dimen/card_radius" />
-        </shape>
+        <layer-list>
+            <item>
+                <shape>
+                    <solid android:color="@color/surface" />
+                    <stroke
+                        android:width="@dimen/hairline"
+                        android:color="@color/divider_light" />
+                    <corners android:radius="@dimen/card_radius" />
+                </shape>
+            </item>
+            <item>
+                <selector>
+                    <item android:state_activated="true">
+                        <shape>
+                            <solid android:color="@color/selection" />
+                            <corners android:radius="@dimen/card_radius" />
+                        </shape>
+                    </item>
+                </selector>
+            </item>
+        </layer-list>
     </item>
 </ripple>

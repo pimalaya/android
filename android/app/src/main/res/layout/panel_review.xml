@@ -26,9 +26,7 @@
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:text="@string/task_review"
-                android:textColor="?android:attr/textColorPrimary"
-                android:textSize="@dimen/large_title"
-                android:textStyle="bold" />
+                android:textAppearance="@style/Title.Large" />
 
             <TextView
                 android:id="@+id/review_meta"

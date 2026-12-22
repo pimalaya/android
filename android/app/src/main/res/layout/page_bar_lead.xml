@@ -7,7 +7,7 @@
         android:layout_width="40dp"
         android:layout_height="40dp"
         android:layout_margin="4dp"
-        android:background="@drawable/button_tonal"
+        android:background="@drawable/ripple_control"
         android:contentDescription="@string/back"
         android:src="@drawable/ic_arrow_back"
         android:tint="?android:attr/textColorPrimary" />
@@ -21,7 +21,7 @@
         android:maxLines="1"
         android:paddingStart="@dimen/app_bar_title_padding"
         android:paddingEnd="@dimen/app_bar_title_padding"
-        android:textAppearance="@android:style/TextAppearance.DeviceDefault.Widget.ActionBar.Title"
+        android:textAppearance="@style/Title.Bar"
         android:textColor="?android:attr/textColorPrimary" />
 
 </merge>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A menu's or a dropdown's window: the dialogs' ground in its hairline, at
+     the controls' corner. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/dialog_ground" />
+    <stroke
+        android:width="@dimen/hairline"
+        android:color="@color/divider_light" />
+    <corners android:radius="@dimen/control_radius" />
+</shape>

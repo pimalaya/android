@@ -2,7 +2,6 @@ package org.pimalaya.contact;
 
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
-import android.content.res.ColorStateList;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -546,7 +545,6 @@ final class ContactFieldDialogs {
     private EditText dialogField(
             LinearLayout content, String path, int label, String prefill, int inputType) {
         EditText input = new EditText(host.activity);
-        input.setBackgroundTintList(ColorStateList.valueOf(host.accentColor));
         input.setInputType(inputType);
         if (label != 0) {
             input.setHint(label);
@@ -590,7 +588,6 @@ final class ContactFieldDialogs {
     private AutoCompleteTextView autoCompleteField(
             LinearLayout content, int hint, String prefill, String[] choices, boolean open) {
         AutoCompleteTextView field = new AutoCompleteTextView(host.activity);
-        field.setBackgroundTintList(ColorStateList.valueOf(host.accentColor));
         field.setHint(hint);
         field.setText(prefill);
         field.setThreshold(1);

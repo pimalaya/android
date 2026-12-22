@@ -477,7 +477,8 @@ public final class TaskPage {
     private View addIcon(String... fields) {
         ImageView icon = new ImageView(host);
         icon.setImageResource(R.drawable.ic_add_entry);
-        icon.setImageTintList(ColorStateList.valueOf(sections.accentColor));
+        icon.setImageTintList(ColorStateList.valueOf(
+                        host.ui.resolveColor(android.R.attr.textColorSecondary)));
         icon.setContentDescription(host.getString(R.string.contact_add_field));
         icon.setBackgroundResource(
                 host.ui.resolveAttr(android.R.attr.selectableItemBackgroundBorderless));

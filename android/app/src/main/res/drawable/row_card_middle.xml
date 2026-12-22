@@ -1,11 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A row inside a card of several: square, so the card reads as one block. -->
+<!-- A row inside a card of several: square, so the card reads as one block.
+     Its hairline shows on the sides only. On the grey of what is picked while
+     activated. -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
     android:color="?android:attr/colorControlHighlight">
     <item>
-        <shape>
-            <solid android:color="@color/surface" />
-            <corners android:radius="0dp" />
-        </shape>
+        <layer-list>
+            <item
+                android:top="-2dp"
+                android:bottom="-2dp">
+                <shape>
+                    <solid android:color="@color/surface" />
+                    <stroke
+                        android:width="@dimen/hairline"
+                        android:color="@color/divider_light" />
+                </shape>
+            </item>
+            <item>
+                <selector>
+                    <item android:state_activated="true">
+                        <shape>
+                            <solid android:color="@color/selection" />
+                        </shape>
+                    </item>
+                </selector>
+            </item>
+        </layer-list>
     </item>
 </ripple>

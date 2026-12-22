@@ -350,7 +350,7 @@ public final class SyncCoordinator implements MailSync {
                             one == null ? "" : one.accountEmail,
                             changes.actions()));
         }
-        new AlertDialog.Builder(host)
+        new AlertDialog.Builder(host, R.style.AppNotice)
                 .setTitle(R.string.sync_waiting_title)
                 .setMessage(rows.toString())
                 .setPositiveButton(android.R.string.ok, null)

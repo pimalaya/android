@@ -1,23 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A text field inside a card: a page-tone pill, so it reads against
-     the card's surface, ringed in the accent while it has focus. -->
+<!-- A text field in a dialog or a card: its ground, in the controls' outline,
+     ringed in the accent's mark while it has focus. -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_focused="true">
         <shape>
-            <solid android:color="?android:attr/colorBackground" />
+            <solid android:color="@color/dialog_ground" />
             <stroke
                 android:width="2dp"
-                android:color="?android:attr/colorAccent" />
-            <corners android:radius="1000dp" />
+                android:color="@color/accent_mark" />
+            <corners android:radius="@dimen/control_radius" />
         </shape>
     </item>
     <item>
         <shape>
-            <solid android:color="?android:attr/colorBackground" />
+            <solid android:color="@color/dialog_ground" />
             <stroke
-                android:width="2dp"
-                android:color="@android:color/transparent" />
-            <corners android:radius="1000dp" />
+                android:width="@dimen/hairline"
+                android:color="@color/divider" />
+            <corners android:radius="@dimen/control_radius" />
         </shape>
     </item>
 </selector>

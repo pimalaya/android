@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A dialog's window, inset from the screen's edges as the platform's: the
+     dialogs' ground in its hairline, at the cards' corner. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:inset="16dp">
+    <shape>
+        <solid android:color="@color/dialog_ground" />
+        <stroke
+            android:width="@dimen/hairline"
+            android:color="@color/divider_light" />
+        <corners android:radius="@dimen/card_radius" />
+    </shape>
+</inset>

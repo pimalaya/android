@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A quiet button: white with its hairline, under a bounded ripple. The one
+     beside or below the main action (Load more, Remove account). -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="?android:attr/colorControlHighlight">
+    <item>
+        <shape>
+            <solid android:color="@color/surface" />
+            <stroke
+                android:width="@dimen/hairline"
+                android:color="@color/divider_light" />
+            <corners android:radius="@dimen/control_radius" />
+        </shape>
+    </item>
+</ripple>

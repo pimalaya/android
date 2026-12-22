@@ -24,6 +24,7 @@ import org.pimalaya.ui.AvatarSlot;
 import org.pimalaya.ui.CardSections;
 import org.pimalaya.ui.FilterPanel;
 import org.pimalaya.ui.Dates;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.ListFilter;
 import org.pimalaya.ui.ListHeader;
@@ -133,9 +134,6 @@ public final class CalendarList implements SelectionBar.Owner {
 
     /** Whether the agenda lists from now rather than showing the week card. */
     private boolean listing = true;
-
-    /** What a past row is drawn at, as a done task. */
-    private static final float PAST_ALPHA = 0.5f;
 
     /** The rows of the last render that are over, drawn dimmed. */
     private final Set<Row> past = new java.util.HashSet<>();
@@ -783,13 +781,13 @@ public final class CalendarList implements SelectionBar.Owner {
         list.setSelection(0);
     }
 
-    /** The bar's two modes, the one on drawn on the nav indicator. */
+    /** The bar's two modes, the one on drawn on the grey of what is picked. */
     private void drawModes() {
         int[] buttons = {R.id.calendar_mode_list, R.id.calendar_mode_week};
         for (int index = 0; index < buttons.length; index++) {
             boolean on = (index == 0) == listing;
             ImageView button = host.findViewById(buttons[index]);
-            button.setBackgroundResource(on ? R.drawable.nav_indicator : R.drawable.ripple_circle);
+            button.setBackgroundResource(on ? R.drawable.tool_on : R.drawable.ripple_control);
             button.setImageTintList(
                     ColorStateList.valueOf(
                             host.ui.resolveColor(
@@ -1089,7 +1087,7 @@ public final class CalendarList implements SelectionBar.Owner {
                                 R.string.week_number,
                                 thursday.get(java.util.Calendar.WEEK_OF_YEAR)));
         days.removeAllViews();
-        int accent = host.ui.resolveColor(android.R.attr.colorAccent);
+        int accent = host.getColor(R.color.accent);
         int primary = host.ui.resolveColor(android.R.attr.textColorPrimary);
         int secondary = host.ui.resolveColor(android.R.attr.textColorSecondary);
         for (int offset = 0; offset < 7; offset++) {
@@ -1101,14 +1099,14 @@ public final class CalendarList implements SelectionBar.Owner {
             TextView weekday = new TextView(host);
             weekday.setText(Dates.weekday(stamp));
             weekday.setTextSize(12);
-            weekday.setTypeface(null, android.graphics.Typeface.BOLD);
-            weekday.setTextColor(isToday ? accent : secondary);
+            weekday.setTypeface(Faces.MEDIUM);
+            weekday.setTextColor(isToday ? host.getColor(R.color.accent_ink) : secondary);
             weekday.setGravity(android.view.Gravity.CENTER);
 
             TextView number = new TextView(host);
             number.setText(Dates.dayOfMonth(stamp));
-            number.setTextSize(17);
-            number.setTypeface(null, android.graphics.Typeface.BOLD);
+            number.setTextSize(16);
+            number.setTypeface(Faces.MEDIUM);
             number.setGravity(android.view.Gravity.CENTER);
             if (isToday || selected) {
                 number.setBackground(dayDisc(isToday ? accent : primary, isToday && selected));
@@ -1229,11 +1227,6 @@ public final class CalendarList implements SelectionBar.Owner {
             month = month.substring(0, 1).toUpperCase() + month.substring(1);
         }
         android.text.SpannableStringBuilder text = new android.text.SpannableStringBuilder(month);
-        text.setSpan(
-                new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                0,
-                month.length(),
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         int start = text.length();
         text.append(' ').append(Dates.year(stamp));
         text.setSpan(
@@ -1396,11 +1389,11 @@ public final class CalendarList implements SelectionBar.Owner {
 
             Row row = sections.row(position);
             Occurrence occurrence = row.occurrence;
-            // NOTE: a row that is over steps back, the card behind it whole.
-            ViewGroup card = view.findViewById(R.id.row_card);
-            for (int index = 0; index < card.getChildCount(); index++) {
-                card.getChildAt(index).setAlpha(past.contains(row) ? PAST_ALPHA : 1f);
-            }
+            boolean picked = selected.containsKey(keyOf(row));
+            // NOTE: a row that is over steps back.
+            ((TextView) view.findViewById(R.id.event_summary))
+                    .setTextColor(Faces.ink(host, past.contains(row)));
+            AvatarSlot.back(view, past.contains(row), picked);
 
             ((TextView) view.findViewById(R.id.event_summary))
                     .setText(
@@ -1425,7 +1418,6 @@ public final class CalendarList implements SelectionBar.Owner {
             ((TextView) view.findViewById(R.id.event_origin))
                     .setText(row.calendar.name + " · " + row.calendar.accountEmail);
 
-            boolean picked = selected.containsKey(keyOf(row));
             // NOTE: the hue is the calendar's own colour's, else keyed by its
             // id, so renaming one keeps the colour the eye learned.
             AvatarSlot.bind(
@@ -1434,12 +1426,7 @@ public final class CalendarList implements SelectionBar.Owner {
                     Avatar.letter(row.calendar.name),
                     row.calendar.id,
                     row.calendar.color,
-                    picked,
-                    false);
-            // NOTE: a picked row's check reads at full strength, past or not.
-            if (picked) {
-                view.findViewById(R.id.avatar_slot).setAlpha(1f);
-            }
+                    picked);
 
             return view;
         }

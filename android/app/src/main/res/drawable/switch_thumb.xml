@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A switch's thumb (Switches), in a box half the track's width, which the
+     switch slides from end to end: 24dp and 4dp off the end when on, 16dp and
+     8dp off it when off. The negative start keeps the box at half: a
+     layer is as wide as its shape and insets together. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_checked="true">
+        <layer-list>
+            <item
+                android:width="24dp"
+                android:height="24dp"
+                android:gravity="end|center_vertical"
+                android:start="-2dp"
+                android:end="4dp">
+                <shape android:shape="oval">
+                    <solid android:color="@color/switch_thumb" />
+                </shape>
+            </item>
+            <item
+                android:width="26dp"
+                android:height="32dp">
+                <shape>
+                    <solid android:color="@android:color/transparent" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+    <item>
+        <layer-list>
+            <item
+                android:width="16dp"
+                android:height="16dp"
+                android:gravity="start|center_vertical"
+                android:start="8dp">
+                <shape android:shape="oval">
+                    <solid android:color="@color/switch_thumb" />
+                </shape>
+            </item>
+            <item
+                android:width="26dp"
+                android:height="32dp">
+                <shape>
+                    <solid android:color="@android:color/transparent" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+</selector>

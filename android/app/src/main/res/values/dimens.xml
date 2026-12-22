@@ -6,21 +6,21 @@
     <dimen name="app_bar_padding">8dp</dimen>
     <dimen name="app_bar_button">48dp</dimen>
     <dimen name="app_bar_icon">24dp</dimen>
-    <dimen name="app_bar_title_padding">4dp</dimen>
+    <dimen name="app_bar_title_padding">8dp</dimen>
 
-    <!-- A bar's toolbox (ToolGroup), the reader's: a 40dp tonal pill of
-         38 by 36dp icon buttons, its 48dp height and 6dp padding holding
-         the pill's 4dp inset. -->
+    <!-- A bar's toolbox (ToolGroup): a 40dp box of 38dp square icon
+         buttons, its 48dp height and 5dp padding holding the box's 4dp
+         inset and its hairline. -->
     <dimen name="app_bar_tools_height">48dp</dimen>
-    <dimen name="app_bar_tools_padding">6dp</dimen>
+    <dimen name="app_bar_tools_padding">5dp</dimen>
     <dimen name="app_bar_tool_width">38dp</dimen>
-    <dimen name="app_bar_tool_height">36dp</dimen>
+    <dimen name="app_bar_tool_height">38dp</dimen>
 
     <!-- A bar toggle (the calendar's modes): the toolbox's shape, the
-         one on on the nav indicator, 40dp tall in all. -->
+         one on on the grey of what is picked, 40dp tall in all. -->
     <dimen name="app_bar_toggle_width">38dp</dimen>
-    <dimen name="app_bar_toggle_height">36dp</dimen>
-    <dimen name="app_bar_toggle_padding">2dp</dimen>
+    <dimen name="app_bar_toggle_height">38dp</dimen>
+    <dimen name="app_bar_toggle_padding">1dp</dimen>
     <dimen name="app_bar_toggle_margin">4dp</dimen>
 
     <!-- Every spinner's size: the platform's draws its stroke in
@@ -50,12 +50,21 @@
     <!-- A glyph drawn on a disc in its letter's place (a task's check). -->
     <dimen name="avatar_glyph">20dp</dimen>
 
+    <!-- The three corners: a card (a dialog, a sheet, the lists' button),
+         a control (a field, a button), a tag (a chip, a badge); and the
+         hairline round each. -->
+    <dimen name="card_radius">16dp</dimen>
+    <dimen name="control_radius">12dp</dimen>
+    <dimen name="tag_radius">8dp</dimen>
+    <dimen name="hairline">1dp</dimen>
+
     <!-- The grouped lists: rows sit in rounded cards inset from the
-         screen edge, under a section header, below a large title. -->
-    <dimen name="card_radius">22dp</dimen>
+         screen edge, under a section header, below a large title. A row
+         starts 18dp in, its gutter holding the unread dot. -->
+    <dimen name="row_gutter">18dp</dimen>
     <dimen name="card_gutter">12dp</dimen>
     <dimen name="card_avatar">42dp</dimen>
-    <dimen name="large_title">32sp</dimen>
+    <dimen name="large_title">30sp</dimen>
 
     <!-- The week card's day discs and calendar dots. -->
     <dimen name="week_day">38dp</dimen>
@@ -80,15 +89,15 @@
          washed disc, as the canvas draws it. -->
     <dimen name="notice_disc">40dp</dimen>
     <dimen name="notice_glyph">22dp</dimen>
-    <!-- Its Agree pill, drawn centred in the dialog button's full height,
-         which stays the touch target. -->
-    <dimen name="notice_agree">36dp</dimen>
 
     <!-- The bottom navigation: an icon on its indicator pill over a
          label, per item. -->
     <dimen name="nav_height">80dp</dimen>
     <dimen name="nav_indicator_width">64dp</dimen>
     <dimen name="nav_indicator_height">32dp</dimen>
+
+    <!-- A switch, its thumb half as wide (switch_track, switch_thumb). -->
+    <dimen name="switch_width">52dp</dimen>
 
     <!-- The extended FAB's distance from the bottom: the navigation's
          height plus the usual FAB margin. -->

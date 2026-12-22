@@ -17,6 +17,7 @@ import org.pimalaya.mail.MailOffline;
 import org.pimalaya.pimdir.DefaultCollection;
 import org.pimalaya.pimdir.PimdirCollections;
 import org.pimalaya.pimdir.PimdirSummary;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.Panels;
 
@@ -91,7 +92,6 @@ public final class FilterPage {
                             draft.reset();
                             render();
                         });
-        ((TextView) host.findViewById(R.id.filter_apply)).setTextColor(host.accentContrast());
         host.findViewById(R.id.filter_apply).setOnClickListener(view -> apply());
     }
 
@@ -315,9 +315,10 @@ public final class FilterPage {
                                 : R.drawable.ic_check_box_blank);
         box.setImageTintList(
                 ColorStateList.valueOf(
-                        tick == MergedFilter.Tick.OFF
-                                ? host.resolveColor(android.R.attr.textColorSecondary)
-                                : host.resolveColor(android.R.attr.colorAccent)));
+                        host.getColor(
+                                tick == MergedFilter.Tick.OFF
+                                        ? R.color.divider
+                                        : R.color.accent_mark)));
 
         TextView name = new TextView(host);
         name.setText(label);
@@ -326,7 +327,7 @@ public final class FilterPage {
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         if (heading) {
-            name.setTypeface(null, android.graphics.Typeface.BOLD);
+            name.setTypeface(Faces.MEDIUM);
         }
 
         LinearLayout text = new LinearLayout(host);
@@ -336,7 +337,7 @@ public final class FilterPage {
             TextView line = new TextView(host);
             line.setText(detail);
             line.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            line.setTextColor(host.resolveColor(android.R.attr.colorAccent));
+            line.setTextColor(host.getColor(R.color.accent_ink));
             text.addView(line);
         }
 
@@ -356,7 +357,7 @@ public final class FilterPage {
             TextView set = new TextView(host);
             set.setText(actionLabel);
             set.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            set.setTextColor(host.resolveColor(android.R.attr.colorAccent));
+            set.setTextColor(host.getColor(R.color.accent_ink));
             set.setGravity(Gravity.CENTER_VERTICAL);
             set.setMinHeight(host.dp(48));
             set.setPadding(host.dp(12), 0, 0, 0);

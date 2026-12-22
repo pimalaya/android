@@ -2,16 +2,18 @@
 <resources>
 
     <!-- The app's own palette over the platform's widgets
-         (cairn/changes/brand-palette): DeviceDefault for the widgets'
+         (cairn/changes/brand-charter): DeviceDefault for the widgets'
          shapes, its colours replaced, so the app looks itself on every
          phone. The night variant in values-night/ switches to the dark
          base and palette, following the system light/dark setting. The
          main bars and the status bar sit on the page tone, the cards,
-         pills and bottom navigation on the surface colour, never on
-         colorPrimary. -->
+         controls and bottom navigation on the surface colour, never on
+         colorPrimary. colorAccent is the accent's mark, what the
+         platform draws carets, focus and progress with; a fill takes
+         @color/accent by name. -->
     <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
 
-        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorAccent">@color/accent_mark</item>
         <item name="android:colorBackground">@color/page</item>
         <item name="android:windowBackground">@color/page</item>
         <item name="android:textColorPrimary">@color/brand_text_primary</item>
@@ -19,7 +21,7 @@
         <item name="android:textColorTertiary">@color/brand_text_secondary</item>
         <item name="android:textColorHint">@color/brand_text_hint</item>
         <item name="android:colorControlNormal">@color/ink_secondary</item>
-        <item name="android:colorControlActivated">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent_mark</item>
         <item name="android:colorError">@color/error</item>
         <!-- The platform's widgets in the palette rather than the
              wallpaper's colours DeviceDefault takes from Android 12 on:
@@ -27,14 +29,18 @@
              spinners; a switch is tinted in code (Switches). -->
         <item name="android:colorBackgroundFloating">@color/dialog_ground</item>
         <item name="android:colorControlHighlight">@color/ripple</item>
-        <item name="android:textColorLink">@color/accent</item>
+        <item name="android:textColorLink">@color/accent_ink</item>
         <item name="android:textColorHighlight">@color/text_highlight</item>
         <item name="android:checkboxStyle">@style/AppCheckBox</item>
         <item name="android:radioButtonStyle">@style/AppRadioButton</item>
         <item name="android:progressBarStyle">@style/AppProgress</item>
+        <item name="android:popupMenuStyle">@style/AppPopupMenu</item>
+        <item name="android:contextPopupMenuStyle">@style/AppPopupMenu</item>
+        <item name="android:spinnerStyle">@style/AppSpinner</item>
+        <item name="android:autoCompleteTextViewStyle">@style/AppAutoComplete</item>
         <item name="android:alertDialogTheme">@style/AppDialog</item>
-        <item name="android:datePickerDialogTheme">@style/AppDialog</item>
-        <item name="android:timePickerDialogTheme">@style/AppDialog</item>
+        <item name="android:datePickerDialogTheme">@style/AppPicker</item>
+        <item name="android:timePickerDialogTheme">@style/AppPicker</item>
 
         <!-- Matches the app bars on API 26-34; API 35+ ignores
              both, edge-to-edge padding the bars instead. -->
@@ -46,13 +52,13 @@
     <!-- Dialogs and the date and time pickers in the same palette, not
          the maker's. -->
     <style name="AppDialog" parent="@android:style/Theme.DeviceDefault.Light.Dialog.Alert">
-        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorAccent">@color/accent_mark</item>
         <item name="android:colorBackground">@color/dialog_ground</item>
         <item name="android:textColorPrimary">@color/brand_text_primary</item>
         <item name="android:textColorSecondary">@color/brand_text_secondary</item>
         <item name="android:textColorHint">@color/brand_text_hint</item>
         <item name="android:colorControlNormal">@color/ink_secondary</item>
-        <item name="android:colorControlActivated">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent_mark</item>
         <item name="android:colorError">@color/error</item>
         <!-- The platform's widgets in the palette rather than the
              wallpaper's colours DeviceDefault takes from Android 12 on:
@@ -60,11 +66,37 @@
              spinners; a switch is tinted in code (Switches). -->
         <item name="android:colorBackgroundFloating">@color/dialog_ground</item>
         <item name="android:colorControlHighlight">@color/ripple</item>
-        <item name="android:textColorLink">@color/accent</item>
+        <item name="android:textColorLink">@color/accent_ink</item>
         <item name="android:textColorHighlight">@color/text_highlight</item>
         <item name="android:checkboxStyle">@style/AppCheckBox</item>
         <item name="android:radioButtonStyle">@style/AppRadioButton</item>
         <item name="android:progressBarStyle">@style/AppProgress</item>
+        <item name="android:popupMenuStyle">@style/AppPopupMenu</item>
+        <item name="android:contextPopupMenuStyle">@style/AppPopupMenu</item>
+        <item name="android:spinnerStyle">@style/AppSpinner</item>
+        <item name="android:autoCompleteTextViewStyle">@style/AppAutoComplete</item>
+        <item name="android:windowBackground">@drawable/dialog_window</item>
+        <item name="android:windowTitleStyle">@style/DialogTitle</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/DialogButton.Main</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/DialogButton</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/DialogButton</item>
+    </style>
+
+    <!-- A dialog only saying something: nothing to act on, so its one
+         button stays in words. -->
+    <style name="AppNotice" parent="AppDialog">
+        <item name="android:buttonBarPositiveButtonStyle">@style/DialogButton</item>
+    </style>
+
+    <!-- The date and time pickers: the day or hour picked is a fill, so it
+         takes the accent under its own text. -->
+    <style name="AppPicker" parent="AppDialog">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent</item>
+        <item name="android:textColorPrimaryInverse">@color/on_accent</item>
+        <item name="android:textColorSecondaryInverse">@color/on_accent</item>
+        <item name="android:datePickerStyle">@style/AppDatePicker</item>
+        <item name="android:timePickerStyle">@style/AppTimePicker</item>
     </style>
 
     <!-- The sync sheet: a floating window on the bottom edge over a scrim,

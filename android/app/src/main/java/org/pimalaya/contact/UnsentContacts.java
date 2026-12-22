@@ -153,7 +153,7 @@ public final class UnsentContacts {
                                 to == null ? row.target() : to.name));
             }
         }
-        new AlertDialog.Builder(host)
+        new AlertDialog.Builder(host, R.style.AppNotice)
                 .setTitle(R.string.sync_unsent_title)
                 .setMessage(text.toString())
                 .setPositiveButton(android.R.string.ok, null)

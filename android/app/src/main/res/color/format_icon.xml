@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A formatting button's glyph: the accent while in its style. -->
+<!-- A formatting button's glyph: the accent's ink while in its style, on the
+     wash (format_button). -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:color="?android:attr/colorAccent" android:state_activated="true" />
+    <item android:color="@color/accent_ink" android:state_activated="true" />
     <item android:color="?android:attr/textColorPrimary" />
 </selector>

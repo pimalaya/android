@@ -2,9 +2,6 @@ package org.pimalaya.setup;
 
 import android.app.AlertDialog;
 import android.content.res.ColorStateList;
-import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.LayerDrawable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.method.LinkMovementMethod;
@@ -12,7 +9,6 @@ import android.text.style.URLSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -20,6 +16,7 @@ import android.widget.TextView;
 import java.util.Set;
 import org.pimalaya.R;
 import org.pimalaya.account.Oauth;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 
 /**
@@ -44,37 +41,23 @@ final class GoogleNotice {
      */
     static void show(Host host, Set<String> asked, Runnable agreed, Runnable declined) {
         boolean[] accepted = {false};
-        AlertDialog dialog =
-                new AlertDialog.Builder(host)
-                        .setTitle(R.string.google_notice_title)
-                        .setView(body(host, asked))
-                        .setPositiveButton(
-                                R.string.google_notice_agree,
-                                (shown, which) -> {
-                                    accepted[0] = true;
-                                    agreed.run();
-                                })
-                        .setNegativeButton(R.string.google_notice_decline, null)
-                        .setOnDismissListener(
-                                shown -> {
-                                    if (!accepted[0]) {
-                                        declined.run();
-                                    }
-                                })
-                        .show();
-        // NOTE: Agree is the one filled button, Not now stays text. The pill
-        // is drawn at its own height, centred: the dialog button's full
-        // height stays the touch target, and a pill that tall reads heavy.
-        Button agree = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        LayerDrawable pill =
-                new LayerDrawable(new Drawable[] {host.getDrawable(R.drawable.button_pill)});
-        pill.setLayerHeight(
-                0, host.getResources().getDimensionPixelSize(R.dimen.notice_agree));
-        pill.setLayerGravity(0, Gravity.CENTER_VERTICAL | Gravity.FILL_HORIZONTAL);
-        agree.setBackground(pill);
-        agree.setTextColor(host.accentContrast());
-        agree.setPadding(
-                host.dp(24), agree.getPaddingTop(), host.dp(24), agree.getPaddingBottom());
+        new AlertDialog.Builder(host)
+                .setTitle(R.string.google_notice_title)
+                .setView(body(host, asked))
+                .setPositiveButton(
+                        R.string.google_notice_agree,
+                        (shown, which) -> {
+                            accepted[0] = true;
+                            agreed.run();
+                        })
+                .setNegativeButton(R.string.google_notice_decline, null)
+                .setOnDismissListener(
+                        shown -> {
+                            if (!accepted[0]) {
+                                declined.run();
+                            }
+                        })
+                .show();
     }
 
     /** The intro, a row per asked service, the card, then the fine print. */
@@ -130,7 +113,7 @@ final class GoogleNotice {
         int size = host.getResources().getDimensionPixelSize(R.dimen.notice_disc);
         int inset = (size - host.getResources().getDimensionPixelSize(R.dimen.notice_glyph)) / 2;
         ImageView disc = icon(host, glyph);
-        disc.setBackgroundResource(R.drawable.tag_wash);
+        disc.setBackgroundResource(R.drawable.disc_wash);
         disc.setPadding(inset, inset, inset, inset);
         row.addView(disc, new LinearLayout.LayoutParams(size, size));
 
@@ -199,7 +182,7 @@ final class GoogleNotice {
                                 ? android.R.attr.textColorPrimary
                                 : android.R.attr.textColorSecondary));
         if (medium) {
-            label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            label.setTypeface(Faces.MEDIUM);
         }
         return label;
     }

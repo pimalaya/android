@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A chip or a small pressable tag (a filter on, the week's number): white
+     with its hairline, under a bounded ripple. -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="?android:attr/colorControlHighlight">
+    <item>
+        <shape>
+            <solid android:color="@color/surface" />
+            <stroke
+                android:width="@dimen/hairline"
+                android:color="@color/divider_light" />
+            <corners android:radius="@dimen/tag_radius" />
+        </shape>
+    </item>
+</ripple>

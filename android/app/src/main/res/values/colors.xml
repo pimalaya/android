@@ -1,64 +1,80 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <!-- The app's palette, the logo's magenta over warm greys leaning to
-         it (cairn/changes/brand-palette); the night variant lives in
-         values-night/. The theme hands them to the platform's attributes
-         (colorAccent, colorBackground, textColor*), which the views read. -->
-    <color name="accent">#BF1E83</color>
-    <!-- Accent text on a tonal fill. -->
-    <color name="accent_ink">#97156A</color>
-    <color name="page">#FFFFFF</color>
-    <color name="ink">#301F2A</color>
-    <color name="ink_secondary">#6F5464</color>
-    <!-- A tonal fill, the accent washed out. -->
-    <color name="wash">#F7D9EA</color>
-    <!-- A dialog's ground: the page in light, a step above it in dark. -->
+    <!-- The app's palette, the brand charter's
+         (cairn/changes/brand-charter): a rose for what is acted on, a brick
+         for what fails, a green for what is done, over a paper page and
+         white cards. The night variant lives in values-night/. The theme
+         hands them to the platform's attributes, which the views read. -->
+    <color name="page">#FCF7F9</color>
+    <!-- A card, a bar button's group, a control's ground. -->
+    <color name="surface">#FFFFFF</color>
+    <!-- A quiet block on a white page: a message's sender, the composer's
+         fields, a log. -->
+    <color name="sunken">#FEFBFC</color>
+    <!-- A dialog's, a sheet's or a menu's ground. -->
     <color name="dialog_ground">#FFFFFF</color>
-    <color name="error">#BA1A1A</color>
-    <!-- Text on an accent light enough to need it (WCAG luminance above
-         0.179), the night's: a deep plum of the accent's hue, 8.2:1 on it. -->
-    <color name="on_accent_dark">#410B2B</color>
-    <!-- Text and glyphs on the accent: white by day, the plum above by night. -->
-    <color name="on_accent">#FFFFFF</color>
-    <!-- A touch's ripple, the ink at 12%; selected text's highlight, the
-         accent at 30%. -->
-    <color name="ripple">#1F301F2A</color>
-    <color name="text_highlight">#4DBF1E83</color>
+    <color name="ink">#291E22</color>
+    <color name="ink_secondary">#6B5B62</color>
+    <!-- The hairline round a card and between its rows. -->
+    <color name="divider_light">#E7DFE2</color>
+    <!-- A control's outline: a field, a box, a ring. -->
+    <color name="divider">#9B8C92</color>
+    <!-- What is picked: a row, the tab open, a mode on. The ink at 8%. -->
+    <color name="selection">#14291E22</color>
+    <!-- A touch's ripple, the ink at 12%. -->
+    <color name="ripple">#1F291E22</color>
 
-    <!-- Neutral surfaces, in the palette's tones. -->
-    <color name="divider">#D9BFCB</color>
-    <color name="divider_light">#ECD9E1</color>
-    <color name="surface">#F9F1F3</color>
+    <!-- The accent, a fill only and always under on_accent: the main
+         action, a switch on, today, a count. -->
+    <color name="accent">#FAB8CC</color>
+    <color name="on_accent">#581D34</color>
+    <!-- The accent as a small sign or a line: the unread dot, the focus,
+         progress, the open tab's glyph, a ticked box. -->
+    <color name="accent_mark">#D45687</color>
+    <!-- The accent as words one can press, and as text on the wash. -->
+    <color name="accent_ink">#923258</color>
+    <!-- The accent washed out: a tag's ground, a formatting button on. -->
+    <color name="wash">#FFECF1</color>
+    <!-- Selected text's highlight, the accent at 60%. -->
+    <color name="text_highlight">#99FAB8CC</color>
 
-    <!-- A starred message's star: the one fixed hue, since a yellow
-         star is what marks importance whatever the theme's accent. -->
+    <!-- What failed or removes, and what is synced or done, each with its
+         wash. -->
+    <color name="error">#A43522</color>
+    <color name="error_wash">#FFE9E4</color>
+    <color name="ok">#256041</color>
+    <color name="ok_wash">#DAF7E5</color>
+
+    <!-- A starred message's star: the one fixed hue, since a yellow star is
+         what marks importance; edged in ochre by day, where the yellow
+         alone is too pale on white. -->
     <color name="star">#F2BE3C</color>
-    <color name="widget_ground">#FFFFFF</color>
-    <color name="widget_text">#301F2A</color>
-    <color name="widget_text_secondary">#6F5464</color>
+    <color name="star_line">#956A14</color>
 
-    <!-- The avatars (cairn/changes/redesign-for-the-palette): eight hues,
-         a seed's slot of 45 degrees, at one OKLCH lightness, so no hue
-         reads heavier than another. A soft fill (0.91 0.045) under the
-         letter in a deep tone of its hue (0.42 0.09), 6.3:1 or more; the
-         night's in values-night/. -->
-    <color name="avatar_fill_0">#FED6D2</color>
-    <color name="avatar_fill_1">#F5DDC2</color>
-    <color name="avatar_fill_2">#DDE6C5</color>
-    <color name="avatar_fill_3">#C9EBD7</color>
-    <color name="avatar_fill_4">#BFEBED</color>
-    <color name="avatar_fill_5">#D1E2FF</color>
-    <color name="avatar_fill_6">#E5DBFC</color>
-    <color name="avatar_fill_7">#F8D6E8</color>
-    <color name="avatar_ink_0">#773733</color>
-    <color name="avatar_ink_1">#6C4302</color>
-    <color name="avatar_ink_2">#475411</color>
-    <color name="avatar_ink_3">#0C5C3C</color>
-    <color name="avatar_ink_4">#04585C</color>
-    <color name="avatar_ink_5">#2F4C7E</color>
-    <color name="avatar_ink_6">#554077</color>
-    <color name="avatar_ink_7">#6F3758</color>
+    <color name="widget_ground">#FFFFFF</color>
+    <color name="widget_text">#291E22</color>
+    <color name="widget_text_secondary">#6B5B62</color>
+
+    <!-- The avatars: eight hues, a seed's slot of 45 degrees, a soft fill
+         under the letter in a deep tone of its hue, no hue heavier than
+         another; the night's in values-night/. -->
+    <color name="avatar_fill_0">#FFD8CB</color>
+    <color name="avatar_fill_1">#FBE5BF</color>
+    <color name="avatar_fill_2">#DDE7C3</color>
+    <color name="avatar_fill_3">#CAEFD8</color>
+    <color name="avatar_fill_4">#BCECF2</color>
+    <color name="avatar_fill_5">#D1E5FF</color>
+    <color name="avatar_fill_6">#E7DBFF</color>
+    <color name="avatar_fill_7">#FED7E2</color>
+    <color name="avatar_ink_0">#733B27</color>
+    <color name="avatar_ink_1">#65461D</color>
+    <color name="avatar_ink_2">#475417</color>
+    <color name="avatar_ink_3">#215339</color>
+    <color name="avatar_ink_4">#02585F</color>
+    <color name="avatar_ink_5">#284E7D</color>
+    <color name="avatar_ink_6">#544174</color>
+    <color name="avatar_ink_7">#7C2C4C</color>
 
     <array name="avatar_fills">
         <item>@color/avatar_fill_0</item>

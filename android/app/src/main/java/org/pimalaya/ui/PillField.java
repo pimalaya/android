@@ -9,10 +9,9 @@ import android.widget.LinearLayout;
 import org.pimalaya.R;
 
 /**
- * A round text field with its name as placeholder, ringed while focused.
+ * An outlined text field with its name as placeholder, ringed while focused.
  *
- * <p>A pill 56dp high; a secret one ends in the show/hide toggle. On a card it
- * takes the page tone, on a page the surface tone.
+ * <p>56dp high; a secret one ends in the show/hide toggle.
  */
 public final class PillField {
     /** The pill, to add to a layout. */
@@ -53,7 +52,7 @@ public final class PillField {
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(Gravity.CENTER_VERTICAL);
         pill.setBackgroundResource(onCard ? R.drawable.field_on_card : R.drawable.field_background);
-        pill.setPadding(host.ui.dp(24), 0, host.ui.dp(secret ? 4 : 24), 0);
+        pill.setPadding(host.ui.dp(16), 0, host.ui.dp(secret ? 4 : 16), 0);
         LinearLayout.LayoutParams params =
                 new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, host.ui.dp(56));
@@ -92,7 +91,7 @@ public final class PillField {
 
         if (secret) {
             ImageButton toggle = new ImageButton(host);
-            toggle.setBackgroundResource(R.drawable.ripple_circle);
+            toggle.setBackgroundResource(R.drawable.ripple_control);
             toggle.setImageResource(R.drawable.ic_visibility);
             toggle.setContentDescription(host.getString(R.string.password_show));
             toggle.setOnClickListener(

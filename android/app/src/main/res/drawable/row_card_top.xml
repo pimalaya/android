@@ -1,12 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The first row of a card of several: its top corners rounded. -->
+<!-- The first row of a card of several: its top corners rounded. Its hairline
+     is pushed out of sight where the next row joins on. On the grey of what
+     is picked while activated. -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
     android:color="?android:attr/colorControlHighlight">
     <item>
-        <shape>
-            <solid android:color="@color/surface" />
-            <corners android:topLeftRadius="@dimen/card_radius"
-                android:topRightRadius="@dimen/card_radius" />
-        </shape>
+        <layer-list>
+            <item
+                android:bottom="-2dp">
+                <shape>
+                    <solid android:color="@color/surface" />
+                    <stroke
+                        android:width="@dimen/hairline"
+                        android:color="@color/divider_light" />
+                    <corners
+                        android:topLeftRadius="@dimen/card_radius"
+                        android:topRightRadius="@dimen/card_radius" />
+                </shape>
+            </item>
+            <item>
+                <selector>
+                    <item android:state_activated="true">
+                        <shape>
+                            <solid android:color="@color/selection" />
+                            <corners
+                                android:topLeftRadius="@dimen/card_radius"
+                                android:topRightRadius="@dimen/card_radius" />
+                        </shape>
+                    </item>
+                </selector>
+            </item>
+        </layer-list>
     </item>
 </ripple>

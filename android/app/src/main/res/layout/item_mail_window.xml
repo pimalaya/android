@@ -15,13 +15,13 @@
         android:id="@+id/mail_window_load"
         android:layout_width="match_parent"
         android:layout_height="48dp"
-        android:background="@drawable/button_tonal"
+        android:background="@drawable/button_outlined"
         android:stateListAnimator="@null"
         android:text="@string/mail_more_load"
         android:textAllCaps="false"
         android:textColor="?android:attr/textColorPrimary"
         android:textSize="15sp"
-        android:textStyle="bold" />
+        android:fontFamily="sans-serif-medium" />
 
     <TextView
         android:id="@+id/mail_window_info"

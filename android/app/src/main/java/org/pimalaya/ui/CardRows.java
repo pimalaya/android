@@ -61,7 +61,7 @@ public final class CardRows {
         name.setText(label);
         name.setTextSize(16);
         if (bold) {
-            name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
+            name.setTypeface(Faces.MEDIUM);
         }
         name.setTextColor(host.ui.resolveColor(android.R.attr.textColorPrimary));
         text.addView(name);
@@ -70,8 +70,7 @@ public final class CardRows {
             line.setText(status);
             line.setTextSize(13);
             line.setTextColor(
-                    host.ui.resolveColor(
-                            error ? android.R.attr.colorError : android.R.attr.textColorSecondary));
+                    host.getColor(error ? R.color.error : R.color.ink_secondary));
             text.addView(line);
         }
         row.addView(
@@ -90,8 +89,7 @@ public final class CardRows {
      * trailing view.
      *
      * <p>Picked, the tile fills with the accent and a check badge overhangs
-     * its corner; not picked, it is the page tone, ringed. The row toggles
-     * it.
+     * its corner; not picked, it is the card's, ringed. The row toggles it.
      */
     public static LinearLayout tileRow(
             Host host, boolean picked, int icon, String label, String status, View trailing) {
@@ -139,7 +137,7 @@ public final class CardRows {
             check.setPadding(badgeInset, badgeInset, badgeInset, badgeInset);
             check.setImageTintList(
                     android.content.res.ColorStateList.valueOf(
-                            host.ui.resolveColor(android.R.attr.colorAccent)));
+                            host.getColor(R.color.accent_mark)));
             box.addView(
                     check,
                     new android.widget.FrameLayout.LayoutParams(
@@ -157,7 +155,7 @@ public final class CardRows {
         TextView name = new TextView(host);
         name.setText(label);
         name.setTextSize(16);
-        name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
+        name.setTypeface(Faces.MEDIUM);
         name.setTextColor(host.ui.resolveColor(android.R.attr.textColorPrimary));
         text.addView(name);
         if (status != null) {

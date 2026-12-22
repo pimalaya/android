@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The sync sheet's indeterminate bar: the determinate one's track and
-     rounded ends at its full height, an accent segment sliding across it,
-     so the bar keeps its size when it starts counting. -->
+     rounded ends at its full height, a segment in the
+     accent's mark sliding across it, so the bar keeps its size when it
+     starts counting. -->
 <animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt">
     <aapt:attr name="android:drawable">
@@ -11,13 +12,13 @@
             android:viewportWidth="360"
             android:viewportHeight="4">
             <path
-                android:fillColor="@color/surface"
+                android:fillColor="@color/selection"
                 android:pathData="M2,0 H358 A2,2 0 0 1 358,4 H2 A2,2 0 0 1 2,0 Z" />
             <group
                 android:name="segment"
                 android:translateX="-120">
                 <path
-                    android:fillColor="?android:attr/colorAccent"
+                    android:fillColor="@color/accent_mark"
                     android:pathData="M2,0 H118 A2,2 0 0 1 118,4 H2 A2,2 0 0 1 2,0 Z" />
             </group>
         </vector>
