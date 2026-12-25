@@ -11,13 +11,15 @@
 use core::fmt::Display;
 
 use io_pimdir::{
+    mutate::pimdir_mutate,
     placement::PimdirLinkId,
     summary::{
         PimdirDerivation, derive,
         file::{self, PimdirFileSummary},
         mail::derive_meta,
     },
-    sync::{PimdirParked, PimdirSyncEvent},
+    sync::{PimdirParked, PimdirSyncEvent, PimdirSyncReport, pimdir_sync},
+    upgrade::pimdir_upgrade,
 };
 use jni::{
     EnvUnowned,
@@ -59,7 +61,7 @@ pub extern "system" fn Java_org_pimalaya_client_SyncVectors_sync<'local>(
         let collection = read_string(env, &collection);
         let since = read_string(env, &since);
 
-        let mut sync = OfflineSync {
+        let params = OfflineSync {
             collection: &collection,
             full,
             content,
@@ -67,13 +69,13 @@ pub extern "system" fn Java_org_pimalaya_client_SyncVectors_sync<'local>(
             scope_bound,
             accept_absences,
         }
-        .coroutine();
-        let ran = match Driver::new(JniHost::offline(env, &driver)).drive(&mut sync) {
-            Ok(Ok(report)) => {
-                RanJson::done(&report.events, report.parked).unlisted(report.unlisted)
-            }
-            Ok(Err(err)) => RanJson::refused(&sync.report().events, err),
-            Err(err) => RanJson::cut(&sync.report().events, err),
+        .params();
+        let mut report = PimdirSyncReport::default();
+        let mut driver = Driver::new(JniHost::offline(env, &driver));
+        let ran = match driver.drive(|io| pimdir_sync(io, params, &mut report)) {
+            Ok(Ok(())) => RanJson::done(&report.events, report.parked).unlisted(report.unlisted),
+            Ok(Err(err)) => RanJson::refused(&report.events, err),
+            Err(err) => RanJson::cut(&report.events, err),
         };
 
         Ok(env.new_string(ran.json())?.into())
@@ -98,10 +100,10 @@ pub extern "system" fn Java_org_pimalaya_client_SyncVectors_upgrade<'local>(
         let json = match parse_strings(&handles) {
             Err(err) => error_json(err),
             Ok(handles) => {
-                let mut upgrade = upgrading(&collection, handles, content);
-                match Driver::new(JniHost::offline(env, &driver)).drive(&mut upgrade) {
-                    Ok(Ok(report)) => RanJson::done(&report.events, None),
-                    Ok(Err(err)) => RanJson::refused(&[], err),
+                let params = upgrading(&collection, handles, content);
+                let mut driver = Driver::new(JniHost::offline(env, &driver));
+                match driver.drive(|io| pimdir_upgrade(io, params)) {
+                    Ok(report) => RanJson::done(&report.events, None),
                     Err(err) => RanJson::cut(&[], err),
                 }
                 .json()
@@ -128,8 +130,9 @@ pub extern "system" fn Java_org_pimalaya_client_SyncVectors_mutate<'local>(
 
         let json = match mutating(&collection, &mutation) {
             Err(err) => error_json(err),
-            Ok(mut mutate) => {
-                match Driver::new(JniHost::offline(env, &driver)).drive(&mut mutate) {
+            Ok(params) => {
+                let mut driver = Driver::new(JniHost::offline(env, &driver));
+                match driver.drive(|io| pimdir_mutate(io, params)) {
                     Ok(Ok(report)) => RanJson::done(&report.events, None),
                     Ok(Err(err)) => RanJson::refused(&[], err),
                     Err(err) => RanJson::cut(&[], err),

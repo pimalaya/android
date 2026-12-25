@@ -1,9 +1,9 @@
 //! # Refresh
 //!
-//! io-pimdir's I/O-free [`PimdirIndexRefresh`] driven over the shape: each
-//! yield answered by one round of steps on index.db, the store attached,
-//! each [`Writes`](PimdirIndexRefreshYield::Writes) mapped to the shape's
-//! statements in order. One run is one transaction, which the Java owner
+//! io-pimdir's I/O-free [`pimdir_index_refresh`] driven over the shape: each
+//! request answered by one round of steps on index.db, the store attached,
+//! each [`Write`](PimdirIndexYield::Write) mapped to the shape's statements
+//! in order. One run is one transaction, which the Java owner
 //! opens before and commits after, so a refresh commits in chunks of at
 //! most a batch of the feed and a query waits at most one of them.
 //!
@@ -11,20 +11,24 @@
 //! summary's text on its placement's key rather than on an id a statement
 //! returns, so a run's writes go out in one round.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, pin::pin};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
-    codec,
-    coroutine::PimdirCoroutineState,
-    hash,
+    codec, hash,
     object::PimdirHash,
     placement::PimdirLinkId,
     search::refresh::{
-        PimdirIndexFeedRow, PimdirIndexGone, PimdirIndexGonePlacement, PimdirIndexHorizon,
-        PimdirIndexKey, PimdirIndexMessage, PimdirIndexMessageRow, PimdirIndexMeta, PimdirIndexOp,
-        PimdirIndexPlacement, PimdirIndexPresence, PimdirIndexRefresh, PimdirIndexRefreshArg,
-        PimdirIndexRefreshOutput, PimdirIndexRefreshYield, PimdirIndexSummary, PimdirIndexText,
-        PimdirIndexThreadRow,
+        PimdirIndexFeedRow, PimdirIndexGone, PimdirIndexGonePlacement, PimdirIndexHeld,
+        PimdirIndexHorizon, PimdirIndexKey, PimdirIndexMessage, PimdirIndexMessageRow,
+        PimdirIndexMeta, PimdirIndexOp, PimdirIndexOutput, PimdirIndexPlacement,
+        PimdirIndexPresence, PimdirIndexRefreshOutput, PimdirIndexRefreshParams, PimdirIndexSeam,
+        PimdirIndexSummary, PimdirIndexText, PimdirIndexThreadRow, PimdirIndexYield,
+        pimdir_index_refresh,
     },
     summary::{
         PimdirAddress, PimdirAddressRole, PimdirSummary,
@@ -82,36 +86,33 @@ pub fn run(
     missing: bool,
     zone: &str,
 ) -> Result<PimdirIndexRefreshOutput, BridgeError> {
-    let mut coroutine = PimdirIndexRefresh::new(now, batch);
-    coroutine.missing = missing;
-    coroutine.floating_zone = zone.to_string();
-    let mut arg = None;
+    let mut params = PimdirIndexRefreshParams::new(now, batch);
+    params.missing = missing;
+    params.floating_zone = zone.to_string();
+    let io = Io::<PimdirIndexSeam>::new();
+    let refresh = pin!(pimdir_index_refresh(io, params));
+    let mut pump = Pump::<PimdirIndexSeam, _, _>::new(refresh, ReadBufferNone::default());
+
     loop {
-        match coroutine.resume(arg.take()) {
-            PimdirCoroutineState::Yielded(want) => arg = Some(answer(sql, blobs, want)?),
-            PimdirCoroutineState::Complete(output) => {
-                return output.map_err(|err| err.to_string().into());
-            }
+        match pump.resume() {
+            PumpState::Yielded { request, answer } => answer.reply(serve(sql, blobs, request)?),
+            PumpState::Complete(output) => return Ok(output),
         }
     }
 }
 
-/// Answers one yield, writing a [`Writes`] yield's ops in order.
+/// Answers one request, applying the ops of a [`Write`] in order.
 ///
-/// [`Writes`]: PimdirIndexRefreshYield::Writes
-fn answer(
+/// [`Write`]: PimdirIndexYield::Write
+fn serve(
     sql: &mut impl IndexSql,
     blobs: &Path,
-    want: PimdirIndexRefreshYield,
-) -> Result<PimdirIndexRefreshArg, BridgeError> {
-    let arg = match want {
-        PimdirIndexRefreshYield::WantsIndexState => PimdirIndexRefreshArg::IndexState(meta(sql)?),
-        PimdirIndexRefreshYield::WantsReexpand {
-            old,
-            new,
-            tzdb_version,
-            floating_zone,
-        } => {
+    request: PimdirIndexYield,
+) -> Result<PimdirIndexOutput<'static>, BridgeError> {
+    let output = match request {
+        PimdirIndexYield::Meta(()) => PimdirIndexOutput::Meta(meta(sql)?),
+        PimdirIndexYield::Reexpand(params) => {
+            let (old, new) = (params.old, params.new);
             let rows = query(
                 sql,
                 "ITEMS_TO_REEXPAND",
@@ -120,29 +121,26 @@ fn answer(
                     (":old_end", old.end.into()),
                     (":new_start", new.start.into()),
                     (":new_end", new.end.into()),
-                    (":tzdb_version", tzdb_version.into()),
-                    (":floating_zone", floating_zone.into()),
+                    (":tzdb_version", params.tzdb_version.into()),
+                    (":floating_zone", params.floating_zone.into()),
                 ],
             )?;
-            PimdirIndexRefreshArg::Reexpand(rows.iter().map(key).collect::<Result<_, _>>()?)
+            PimdirIndexOutput::Reexpand(rows.iter().map(key).collect::<Result<_, _>>()?)
         }
-        PimdirIndexRefreshYield::WantsFeed { since, limit } => {
+        PimdirIndexYield::Feed(params) => {
             let values = [
-                (":since", Value::from(since)),
-                (":limit", Value::from(limit as i64)),
+                (":since", Value::from(params.since)),
+                (":limit", Value::from(params.limit as i64)),
             ];
-            PimdirIndexRefreshArg::Feed(feed(sql, "LOAD_CHANGED_ITEMS", &values)?)
+            PimdirIndexOutput::Feed(feed(sql, "LOAD_CHANGED_ITEMS", &values)?)
         }
-        PimdirIndexRefreshYield::WantsMissing => {
-            PimdirIndexRefreshArg::Feed(feed(sql, "LOAD_MISSING_ITEMS", &[])?)
+        PimdirIndexYield::Missing(()) => {
+            PimdirIndexOutput::Missing(feed(sql, "LOAD_MISSING_ITEMS", &[])?)
         }
-        PimdirIndexRefreshYield::WantsHeld {
-            placements,
-            objects,
-        } => {
+        PimdirIndexYield::Held(params) => {
             let mut batch = Batch::default();
             let mut asked_placements = Vec::new();
-            for placement in &placements {
+            for placement in &params.placements {
                 let values = [
                     (":collection", Value::from(&placement.collection)),
                     (":seq", Value::from(placement.seq)),
@@ -150,7 +148,7 @@ fn answer(
                 asked_placements.push((placement, batch.add("LOAD_PLACEMENT", &values)?));
             }
             let mut asked_objects = Vec::new();
-            for hash in &objects {
+            for hash in &params.objects {
                 let values = [(":hash", Value::from(&hash.0))];
                 asked_objects.push((hash, batch.add("OBJECT_INDEXED", &values)?));
             }
@@ -171,21 +169,21 @@ fn answer(
                 .filter(|(_, handle)| answers.first(*handle).is_some())
                 .map(|(hash, _)| hash.clone())
                 .collect();
-            PimdirIndexRefreshArg::Held {
+            PimdirIndexOutput::Held(PimdirIndexHeld {
                 placements: held,
                 objects: indexed,
-            }
+            })
         }
-        PimdirIndexRefreshYield::WantsBodies { hashes } => {
+        PimdirIndexYield::Bodies(hashes) => {
             let mut bodies = BTreeMap::new();
             for hash in hashes {
                 if let Some(body) = body(blobs, &hash) {
                     bodies.insert(hash, body);
                 }
             }
-            PimdirIndexRefreshArg::Bodies(bodies)
+            PimdirIndexOutput::Bodies(bodies)
         }
-        PimdirIndexRefreshYield::WantsSummaries { placements } => {
+        PimdirIndexYield::Summaries(placements) => {
             let mut batch = Batch::default();
             let mut kinds = Vec::new();
             for key in &placements {
@@ -200,12 +198,12 @@ fn answer(
                 };
                 keyed.push((key, kind));
             }
-            PimdirIndexRefreshArg::Summaries(summaries(sql, keyed)?)
+            PimdirIndexOutput::Summaries(summaries(sql, keyed)?)
         }
-        PimdirIndexRefreshYield::WantsMessages { link_ids } => {
-            PimdirIndexRefreshArg::Messages(messages(sql, link_ids)?)
+        PimdirIndexYield::Messages(link_ids) => {
+            PimdirIndexOutput::Messages(messages(sql, link_ids)?)
         }
-        PimdirIndexRefreshYield::WantsThreadRows { threads } => {
+        PimdirIndexYield::Threads(threads) => {
             let mut batch = Batch::default();
             let handles = threads
                 .iter()
@@ -222,14 +220,14 @@ fn answer(
                     });
                 }
             }
-            PimdirIndexRefreshArg::ThreadRows(read)
+            PimdirIndexOutput::Threads(read)
         }
-        PimdirIndexRefreshYield::WantsGone => {
+        PimdirIndexYield::Gone(()) => {
             let mut batch = Batch::default();
             let placements = batch.add("PLACEMENTS_GONE", &[])?;
             let objects = batch.add("OBJECTS_GONE", &[])?;
             let answers = batch.run(sql)?;
-            PimdirIndexRefreshArg::Gone(PimdirIndexGone {
+            PimdirIndexOutput::Gone(PimdirIndexGone {
                 placements: answers
                     .rows(placements)
                     .iter()
@@ -249,16 +247,16 @@ fn answer(
                     .collect::<Result<_, BridgeError>>()?,
             })
         }
-        PimdirIndexRefreshYield::Writes(ops) => {
+        PimdirIndexYield::Write(ops) => {
             let mut batch = Batch::default();
             for op in ops {
                 write(&mut batch, op)?;
             }
             batch.run(sql)?;
-            PimdirIndexRefreshArg::Written
+            PimdirIndexOutput::Write(())
         }
     };
-    Ok(arg)
+    Ok(output)
 }
 
 /// A placement key off a `(collection, seq)` row.

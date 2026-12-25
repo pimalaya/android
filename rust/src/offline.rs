@@ -1,8 +1,8 @@
 //! # Offline engine
 //!
-//! The io-pimdir bridge: runs the engine's coroutines (sync, upgrade,
-//! mutate) to completion, upcalling the Java `OfflineDriver` with one JSON
-//! envelope per yield ([`wire`]).
+//! The io-pimdir bridge: runs the engine's verbs (sync, upgrade, mutate) to
+//! completion, upcalling the Java `OfflineDriver` with one JSON envelope per
+//! request ([`wire`]).
 //!
 //! Storage yields are served by the Java pimdir store, remote ones by the
 //! domain exports. Yields are batched, so JNI chatter scales with sync
@@ -16,16 +16,24 @@ pub mod store;
 pub mod summary;
 pub mod wire;
 
-use core::fmt::Display;
+use core::{future::Future, pin::pin};
 
 use std::collections::BTreeMap;
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
     change::{PimdirChangeKey, PimdirWriteOp},
     collection::{PimdirCheckpoint, PimdirCoverage, PimdirCursor, PimdirRound, PimdirScope},
-    coroutine::*,
+    coroutine::{
+        PimdirEngine, PimdirEngineOutput, PimdirEngineYield, PimdirRemoteOutput, PimdirRemoteYield,
+        PimdirStoreOutput, PimdirStoreYield, PimdirWritten,
+    },
     load::{PimdirBindingRefusal, PimdirLoadSelection, PimdirLoaded},
-    mutate::{PimdirMutate, PimdirMutation},
+    mutate::{PimdirMutateParams, PimdirMutation, pimdir_mutate},
     object::{PimdirHash, PimdirHeldObject},
     placement::{PimdirHandle, PimdirLinkId, PimdirPlacement},
     remote::{
@@ -33,8 +41,8 @@ use io_pimdir::{
         PimdirPushResult, PimdirTier,
     },
     summary::PimdirSummary,
-    sync::{PimdirPushRights, PimdirSync, PimdirSyncOptions},
-    upgrade::{PimdirUpgrade, PimdirUpgradeOptions},
+    sync::{PimdirPushRights, PimdirSyncOptions, PimdirSyncParams, PimdirSyncReport, pimdir_sync},
+    upgrade::{PimdirUpgradeOptions, PimdirUpgradeParams, pimdir_upgrade},
 };
 use serde::Deserialize;
 use serde_json::{from_str, to_value};
@@ -94,8 +102,8 @@ pub struct Driver<H> {
 }
 
 impl OfflineSync<'_> {
-    /// The sync coroutine the pass runs.
-    pub fn coroutine(&self) -> PimdirSync {
+    /// The params of the sync the pass runs.
+    pub fn params(&self) -> PimdirSyncParams {
         let scope = match self.since.is_empty() {
             true => PimdirScope::unbounded(),
             false => PimdirScope::since(self.since),
@@ -107,15 +115,19 @@ impl OfflineSync<'_> {
             ..sync_options(self.content)
         };
 
-        PimdirSync::new(self.collection, opts).scope_bound(self.scope_bound)
+        let mut params = PimdirSyncParams::new(self.collection, opts);
+        params.scope_bound = self.scope_bound;
+        params
     }
 }
 
-/// The engine's coroutines, run to completion through the Java driver.
+/// The engine's verbs, run to completion through the Java driver.
 impl<H: Host> Driver<H> {
     /// Reconciles a collection with its remote, returning the sync report.
     pub fn sync(&mut self, sync: &OfflineSync) -> Result<SyncReportJson, BridgeError> {
-        let report = self.run(&mut sync.coroutine())?;
+        let mut report = PimdirSyncReport::default();
+        self.drive(|io| pimdir_sync(io, sync.params(), &mut report))?
+            .map_err(|err| err.to_string())?;
 
         Ok(SyncReportJson::from(&report))
     }
@@ -134,7 +146,8 @@ impl<H: Host> Driver<H> {
         handles: Vec<String>,
         content: bool,
     ) -> Result<UpgradeReportJson, BridgeError> {
-        let report = self.run(&mut upgrading(collection, handles, content))?;
+        let params = upgrading(collection, handles, content);
+        let report = self.drive(|io| pimdir_upgrade(io, params))?;
 
         Ok(UpgradeReportJson::from(&report))
     }
@@ -148,39 +161,40 @@ impl<H: Host> Driver<H> {
         collection: &str,
         mutation: &str,
     ) -> Result<MutateReportJson, MutateFailureJson> {
-        let mut mutate = mutating(collection, mutation)?;
+        let params = mutating(collection, mutation)?;
         let report = self
-            .drive(&mut mutate)?
+            .drive(|io| pimdir_mutate(io, params))?
             .map_err(|err| MutateFailureJson::from(&err))?;
 
         Ok(MutateReportJson::from(&report))
     }
 }
 
-/// The upgrade coroutine raising `handles` of `collection` to the full
+/// The params of the upgrade raising `handles` of `collection` to the full
 /// tier, under the options its sync runs under.
-pub fn upgrading(collection: &str, handles: Vec<String>, content: bool) -> PimdirUpgrade {
+pub fn upgrading(collection: &str, handles: Vec<String>, content: bool) -> PimdirUpgradeParams {
     let handles = handles.into_iter().map(PimdirHandle::from).collect();
-    let options = PimdirUpgradeOptions::from(&sync_options(content));
-
-    PimdirUpgrade::new(collection, handles, PimdirTier::Full).options(options)
+    let mut params = PimdirUpgradeParams::new(collection, handles, PimdirTier::Full);
+    params.options = PimdirUpgradeOptions::from(&sync_options(content));
+    params
 }
 
-/// The mutation coroutine of a mutation's wire JSON on `collection`.
+/// The params of a mutation's wire JSON on `collection`.
 ///
 /// A copy or a move into a target its source does not sync is staged by
 /// the Java owner under the source syncing it, with no origin, and one
 /// into a target no source syncs is refused (`target-unsynced`, SYNC §7).
-pub fn mutating(collection: &str, mutation: &str) -> Result<PimdirMutate, String> {
+pub fn mutating(collection: &str, mutation: &str) -> Result<PimdirMutateParams, String> {
     let mutation: MutationJson =
         from_str(mutation).map_err(|err| format!("Invalid mutation: {err}"))?;
     let syncs_target = mutation.syncs_target();
     let target_synced = mutation.target_synced();
     let mutation = PimdirMutation::try_from(mutation)?;
 
-    Ok(PimdirMutate::new(collection, mutation)
-        .syncs_target(syncs_target)
-        .target_synced(target_synced))
+    let mut params = PimdirMutateParams::new(collection, mutation);
+    params.syncs_target = syncs_target;
+    params.target_synced = target_synced;
+    Ok(params)
 }
 
 /// The options every sync of the app runs under, `content` whether it
@@ -210,8 +224,8 @@ struct Dated(BTreeMap<(String, String), PimdirSummary>);
 
 impl Dated {
     /// Records the summaries a load reply carried.
-    fn record(&mut self, arg: &PimdirArg) {
-        let PimdirArg::Load(loaded) = arg else {
+    fn record(&mut self, output: &PimdirEngineOutput) {
+        let PimdirEngineOutput::Store(PimdirStoreOutput::Load(loaded)) = output else {
             return;
         };
         for placement in &loaded.placements {
@@ -227,14 +241,12 @@ impl Dated {
         }
     }
 
-    /// The yield with every loaded summary it would write back taken out.
-    fn strip(&self, yielded: PimdirYield) -> PimdirYield {
-        let PimdirYield::WantsWrite(ops) = yielded else {
-            return yielded;
+    /// The request with every loaded summary it would write back taken out.
+    fn strip(&self, request: PimdirEngineYield) -> PimdirEngineYield {
+        let ops = match request {
+            PimdirEngineYield::Store(PimdirStoreYield::Write(ops)) if !self.0.is_empty() => ops,
+            request => return request,
         };
-        if self.0.is_empty() {
-            return PimdirYield::WantsWrite(ops);
-        }
         let ops = ops
             .into_iter()
             .map(|op| match op {
@@ -264,7 +276,7 @@ impl Dated {
                 other => other,
             })
             .collect();
-        PimdirYield::WantsWrite(ops)
+        PimdirEngineYield::Store(PimdirStoreYield::Write(ops))
     }
 }
 
@@ -284,86 +296,68 @@ impl<H: Host> Driver<H> {
         }
     }
 
-    /// Runs an offline coroutine to completion through the Java driver.
-    fn run<C, T, E>(&mut self, coroutine: &mut C) -> Result<T, BridgeError>
+    /// Runs a verb to completion through the Java driver, answering what it
+    /// returned, its own failure included; the driver's or the wire's fails
+    /// the run, the verb dropped where it stands.
+    pub fn drive<F, Fut>(&mut self, verb: F) -> Result<Fut::Output, BridgeError>
     where
-        C: PimdirCoroutine<Yield = PimdirYield, Return = Result<T, E>>,
-        E: Display,
+        F: FnOnce(Io<PimdirEngine>) -> Fut,
+        Fut: Future,
     {
-        self.drive(coroutine)?.map_err(|err| err.to_string().into())
-    }
-
-    /// Runs an offline coroutine to completion, answering what it returned,
-    /// its own failure included; the driver's or the wire's fails the run.
-    pub fn drive<C, R>(&mut self, coroutine: &mut C) -> Result<R, BridgeError>
-    where
-        C: PimdirCoroutine<Yield = PimdirYield, Return = R>,
-    {
-        let mut arg: Option<PimdirArg> = None;
+        let verb = pin!(verb(Io::new()));
+        let mut pump = Pump::<PimdirEngine, _, _>::new(verb, ReadBufferNone::default());
 
         loop {
-            match coroutine.resume(arg.take()) {
-                PimdirCoroutineState::Complete(returned) => return Ok(returned),
-                PimdirCoroutineState::Yielded(yielded) => {
-                    let yielded = self.dated.strip(yielded);
-                    if let PimdirYield::WantsLoad { collection, .. } = &yielded {
-                        self.loaded = Some(collection.as_str().into());
-                    }
-                    let reply = self
-                        .host
-                        .serve(&yield_json(&yielded, self.loaded.as_deref()))?;
-                    let parsed = parse_arg(&yielded, &reply)?;
-                    self.dated.record(&parsed);
-                    arg = Some(parsed);
-                }
+            let (request, answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(returned) => return Ok(returned),
+            };
+            let request = self.dated.strip(request);
+            if let PimdirEngineYield::Store(PimdirStoreYield::Load(params)) = &request {
+                self.loaded = Some(params.collection.as_str().into());
             }
+            let envelope = request_json(&request, self.loaded.as_deref());
+            let output = parse_output(&request, &self.host.serve(&envelope)?)?;
+            self.dated.record(&output);
+            answer.reply(output);
         }
     }
 }
 
-/// Serializes one engine yield to its JSON envelope, a lookup naming
+/// Serializes one engine request to its JSON envelope, a lookup naming
 /// `loaded`, the collection the run last loaded.
-fn yield_json(yielded: &PimdirYield, loaded: Option<&str>) -> String {
-    let envelope = match yielded {
-        PimdirYield::WantsLoad {
-            collection,
-            selection,
-        } => YieldJson::Load {
-            collection: collection.as_str(),
-            selection: selection_json(selection),
+fn request_json(request: &PimdirEngineYield, loaded: Option<&str>) -> String {
+    use PimdirEngineYield::{Remote, Store};
+
+    let envelope = match request {
+        Store(PimdirStoreYield::Load(params)) => YieldJson::Load {
+            collection: params.collection.as_str(),
+            selection: selection_json(&params.selection),
         },
-        PimdirYield::WantsVerify(hashes) => YieldJson::Verify {
+        Store(PimdirStoreYield::Verify(hashes)) => YieldJson::Verify {
             hashes: hashes.iter().map(PimdirHash::as_str).collect(),
         },
-        PimdirYield::WantsLookupObject(links) => YieldJson::Lookup {
+        Store(PimdirStoreYield::Lookup(links)) => YieldJson::Lookup {
             collection: loaded,
             links: links.iter().map(PimdirLinkId::as_str).collect(),
         },
-        PimdirYield::WantsWrite(ops) => YieldJson::Write {
+        Store(PimdirStoreYield::Write(ops)) => YieldJson::Write {
             writes: ops.iter().map(WriteOpJson::from).collect(),
         },
-        PimdirYield::WantsEnumerate {
-            collection,
-            request,
-        } => enumerate_json(collection.as_str(), request),
-        PimdirYield::WantsFetch {
-            collection,
-            handles,
-            tier,
-        } => YieldJson::Fetch {
-            collection: collection.as_str(),
-            handles: handles.iter().map(PimdirHandle::as_str).collect(),
-            tier: match tier {
+        Remote(PimdirRemoteYield::Enumerate(params)) => {
+            enumerate_json(params.collection.as_str(), &params.request)
+        }
+        Remote(PimdirRemoteYield::Fetch(params)) => YieldJson::Fetch {
+            collection: params.collection.as_str(),
+            handles: params.handles.iter().map(PimdirHandle::as_str).collect(),
+            tier: match params.tier {
                 PimdirTier::Meta => TierJson::Meta,
                 PimdirTier::Full => TierJson::Full,
             },
         },
-        PimdirYield::WantsPush {
-            collection,
-            changes,
-        } => YieldJson::Push {
-            collection: collection.as_str(),
-            changes: changes.iter().map(ChangeJson::from).collect(),
+        Remote(PimdirRemoteYield::Push(params)) => YieldJson::Push {
+            collection: params.collection.as_str(),
+            changes: params.changes.iter().map(ChangeJson::from).collect(),
         },
     };
 
@@ -372,11 +366,16 @@ fn yield_json(yielded: &PimdirYield, loaded: Option<&str>) -> String {
     to_value(&envelope).unwrap_or_default().to_string()
 }
 
-/// Parses the Java reply to the pending yield into the next resume's arg.
+/// Parses the Java reply to the pending `request` into its output.
 ///
 /// An `error` reply aborts the run keeping the driver's HTTP status: a 401
 /// here is what triggers the token refresh upstairs.
-fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeError> {
+fn parse_output(
+    request: &PimdirEngineYield,
+    reply: &str,
+) -> Result<PimdirEngineOutput<'static>, BridgeError> {
+    use PimdirEngineYield::{Remote, Store};
+
     let probe: ErrorJson =
         from_str(reply).map_err(|err| format!("Unreadable driver reply: {err}"))?;
     if let Some(error) = probe.error {
@@ -387,10 +386,10 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
         });
     }
 
-    let arg = match yielded {
-        PimdirYield::WantsLoad { .. } => {
+    let output = match request {
+        Store(PimdirStoreYield::Load(_)) => {
             let loaded: LoadedJson = parse(reply)?;
-            PimdirArg::Load(PimdirLoaded {
+            PimdirEngineOutput::Store(PimdirStoreOutput::Load(PimdirLoaded {
                 placements: loaded
                     .placements
                     .into_iter()
@@ -449,9 +448,9 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
                         (PimdirHandle(refusal.handle), held)
                     })
                     .collect(),
-            })
+            }))
         }
-        PimdirYield::WantsLookupObject(_) => {
+        Store(PimdirStoreYield::Lookup(_)) => {
             let lookup: LookupJson = parse(reply)?;
             let objects: BTreeMap<PimdirLinkId, Vec<PimdirHeldObject>> = lookup
                 .objects
@@ -461,11 +460,11 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
                     (PimdirLinkId(link), held)
                 })
                 .collect();
-            PimdirArg::LookupObject(objects)
+            PimdirEngineOutput::Store(PimdirStoreOutput::Lookup(objects))
         }
-        PimdirYield::WantsWrite(_) => {
+        Store(PimdirStoreYield::Write(_)) => {
             let written: WrittenJson = parse(reply)?;
-            PimdirArg::Written(PimdirWritten {
+            PimdirEngineOutput::Store(PimdirStoreOutput::Write(PimdirWritten {
                 conflicted: written.conflicted.into_iter().map(PimdirHandle).collect(),
                 overruled: written
                     .overruled
@@ -474,17 +473,19 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
                     .collect(),
                 adopted: written.adopted.into_iter().map(PimdirHandle).collect(),
                 refused: written.refused.into_iter().map(PimdirHandle).collect(),
-            })
+            }))
         }
-        PimdirYield::WantsVerify(_) => {
+        Store(PimdirStoreYield::Verify(_)) => {
             let verified: VerifiedJson = parse(reply)?;
-            PimdirArg::Verified(verified.verified.into_iter().map(PimdirHash).collect())
+            PimdirEngineOutput::Store(PimdirStoreOutput::Verify(
+                verified.verified.into_iter().map(PimdirHash).collect(),
+            ))
         }
-        PimdirYield::WantsEnumerate { .. } => {
+        Remote(PimdirRemoteYield::Enumerate(_)) => {
             let snapshot: SnapshotJson = parse(reply)?;
-            PimdirArg::Enumerate(snapshot.into())
+            PimdirEngineOutput::Remote(PimdirRemoteOutput::Enumerate(snapshot.into()))
         }
-        PimdirYield::WantsFetch { .. } => {
+        Remote(PimdirRemoteYield::Fetch(_)) => {
             let fetched: FetchedJson = parse(reply)?;
             let mut items = Vec::with_capacity(fetched.items.len());
             for item in fetched.items {
@@ -514,9 +515,9 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
                     revision: item.revision,
                 });
             }
-            PimdirArg::Fetch(items)
+            PimdirEngineOutput::Remote(PimdirRemoteOutput::Fetch(items))
         }
-        PimdirYield::WantsPush { .. } => {
+        Remote(PimdirRemoteYield::Push(_)) => {
             let pushed: PushedJson = parse(reply)?;
             let results = pushed
                 .results
@@ -533,11 +534,11 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
                     relocated: result.relocated,
                 })
                 .collect();
-            PimdirArg::Push(results)
+            PimdirEngineOutput::Remote(PimdirRemoteOutput::Push(results))
         }
     };
 
-    Ok(arg)
+    Ok(output)
 }
 
 fn parse<'de, T: Deserialize<'de>>(reply: &'de str) -> Result<T, String> {
@@ -602,22 +603,82 @@ fn enumerate_json<'a>(collection: &'a str, request: &PimdirEnumerate) -> YieldJs
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use io_pimdir::{
         change::PimdirWriteOp,
         collection::{PimdirCheckpoint, PimdirCollectionId, PimdirCursor, PimdirScope},
-        coroutine::{PimdirArg, PimdirCoroutine, PimdirCoroutineState, PimdirYield},
+        coroutine::{
+            PimdirCollectionLoadParams, PimdirEngineOutput, PimdirEngineYield,
+            PimdirItemFetchParams, PimdirRemoteOutput, PimdirRemoteYield, PimdirStoreOutput,
+            PimdirStoreYield,
+        },
+        mutate::pimdir_mutate,
         object::{PimdirHash, PimdirObject},
         placement::PimdirHandle,
         remote::{PimdirEnumerate, PimdirFetchedBody, PimdirListing, PimdirTier},
-        sync::{PimdirPushRights, PimdirSync, PimdirSyncOptions},
+        sync::{
+            PimdirPushRights, PimdirSyncOptions, PimdirSyncParams, PimdirSyncReport, pimdir_sync,
+        },
     };
     use serde_json::{Value, from_str, json, to_value};
 
-    use crate::offline::{
-        enumerate_json, mutating, parse_arg,
-        wire::{MutateFailureJson, MutationJson, SyncReportJson, WriteOpJson},
-        yield_json,
+    use crate::{
+        client::Host,
+        error::BridgeError,
+        offline::{
+            Driver, enumerate_json, mutating, parse_output, request_json,
+            wire::{MutateFailureJson, SyncReportJson, WriteOpJson},
+        },
     };
+
+    /// A Java driver answering each envelope by a function.
+    struct Answers<F>(F);
+
+    /// The engine asks for no connection: only [`Host::serve`] answers.
+    impl<F: FnMut(Value) -> String> Host for Answers<F> {
+        fn read(&mut self, _: &str, _: &mut [u8]) -> Result<usize, BridgeError> {
+            unreachable!()
+        }
+
+        fn write(&mut self, _: &str, _: &[u8]) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+
+        fn begin(&mut self, _: &str) -> bool {
+            unreachable!()
+        }
+
+        fn settle(&mut self, _: &str) {}
+
+        fn reset(&mut self, _: &str) {}
+
+        fn starttls(&mut self, _: &str) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+
+        fn serve(&mut self, request: &str) -> Result<String, BridgeError> {
+            Ok((self.0)(from_str(request).unwrap()))
+        }
+
+        fn sleep(&mut self, _: Duration) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+    }
+
+    /// Runs the sync of `collection` under `opts` over `answer`.
+    fn synced(
+        collection: &str,
+        opts: PimdirSyncOptions,
+        answer: impl FnMut(Value) -> String,
+    ) -> PimdirSyncReport {
+        let params = PimdirSyncParams::new(collection, opts);
+        let mut report = PimdirSyncReport::default();
+        let mut driver = Driver::new(Answers(answer));
+        let ran = driver.drive(|io| pimdir_sync(io, params, &mut report));
+        ran.unwrap().unwrap();
+        report
+    }
 
     /// A round's last page asks its load with what the page states of its
     /// listing, for `list_unstamped_bindings`' `:narrowed` and
@@ -626,11 +687,13 @@ mod tests {
     fn a_last_page_load_carries_the_enumeration() {
         use io_pimdir::load::PimdirLoadSelection;
 
-        let load = |selection| PimdirYield::WantsLoad {
-            collection: PimdirCollectionId::from("acct/INBOX"),
-            selection,
+        let load = |selection| {
+            PimdirEngineYield::Store(PimdirStoreYield::Load(PimdirCollectionLoadParams {
+                collection: PimdirCollectionId::from("acct/INBOX"),
+                selection,
+            }))
         };
-        let narrowed: Value = from_str(&yield_json(
+        let narrowed: Value = from_str(&request_json(
             &load(PimdirLoadSelection::LastPage {
                 narrowed: true,
                 enumerated: Some(vec![PimdirHandle("7".into())]),
@@ -643,7 +706,7 @@ mod tests {
             json!({"kind": "lastPage", "narrowed": true, "enumerated": ["7"]})
         );
 
-        let whole: Value = from_str(&yield_json(
+        let whole: Value = from_str(&request_json(
             &load(PimdirLoadSelection::LastPage {
                 narrowed: false,
                 enumerated: None,
@@ -663,11 +726,15 @@ mod tests {
     /// SYNC §9).
     #[test]
     fn verify_and_write_replies_reach_the_engine() {
-        let verify = PimdirYield::WantsVerify(vec![PimdirHash("a".into()), PimdirHash("b".into())]);
-        let envelope: Value = from_str(&yield_json(&verify, None)).unwrap();
+        let verify = PimdirEngineYield::Store(PimdirStoreYield::Verify(vec![
+            PimdirHash("a".into()),
+            PimdirHash("b".into()),
+        ]));
+        let envelope: Value = from_str(&request_json(&verify, None)).unwrap();
         assert_eq!(envelope["op"], "verify");
         assert_eq!(envelope["hashes"], json!(["a", "b"]));
-        let PimdirArg::Verified(verified) = parse_arg(&verify, r#"{"verified": ["b"]}"#).unwrap()
+        let PimdirEngineOutput::Store(PimdirStoreOutput::Verify(verified)) =
+            parse_output(&verify, r#"{"verified": ["b"]}"#).unwrap()
         else {
             panic!("a verification");
         };
@@ -676,8 +743,8 @@ mod tests {
             [PimdirHash("b".into())]
         );
 
-        let write = PimdirYield::WantsWrite(Vec::new());
-        let PimdirArg::Written(written) = parse_arg(
+        let write = PimdirEngineYield::Store(PimdirStoreYield::Write(Vec::new()));
+        let PimdirEngineOutput::Store(PimdirStoreOutput::Write(written)) = parse_output(
             &write,
             r#"{"conflicted": ["7"], "overruled": [{"handle": "7", "linkId": "dup:l#7"}]}"#,
         )
@@ -686,7 +753,9 @@ mod tests {
         };
         assert_eq!(written.conflicted, [PimdirHandle("7".into())]);
         assert_eq!(written.overruled[0].1.as_str(), "dup:l#7");
-        let PimdirArg::Written(nothing) = parse_arg(&write, "{}").unwrap() else {
+        let PimdirEngineOutput::Store(PimdirStoreOutput::Write(nothing)) =
+            parse_output(&write, "{}").unwrap()
+        else {
             panic!("a write");
         };
         assert_eq!(nothing, Default::default());
@@ -752,14 +821,16 @@ mod tests {
 
     #[test]
     fn a_body_that_is_not_text_crosses_in_base64() {
-        let yielded = PimdirYield::WantsFetch {
+        let yielded = PimdirEngineYield::Remote(PimdirRemoteYield::Fetch(PimdirItemFetchParams {
             collection: PimdirCollectionId::from("acct/INBOX"),
             handles: vec![PimdirHandle("7".into())],
             tier: PimdirTier::Full,
-        };
+        }));
         let reply =
             r#"{"items": [{"handle": "7", "linkId": "7", "hash": "h", "bodyBase64": "/wBh"}]}"#;
-        let PimdirArg::Fetch(items) = parse_arg(&yielded, reply).unwrap() else {
+        let PimdirEngineOutput::Remote(PimdirRemoteOutput::Fetch(items)) =
+            parse_output(&yielded, reply).unwrap()
+        else {
             panic!("a fetch");
         };
         let Some(PimdirFetchedBody::Inline { bytes, .. }) = &items[0].body else {
@@ -793,7 +864,6 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut sync = PimdirSync::new("acct/Sent", opts);
         let loaded = r#"{"placements": [{"collection": "acct/Sent",
             "handle": "\u0001m1@example.com", "linkId": "m1@example.com", "object": "h1",
             "level": "full", "status": "created", "flags": ["\\Seen"],
@@ -806,18 +876,9 @@ mod tests {
             "values": []}}], "complete": false}"#;
         let mut pushed = Vec::new();
         let mut written = Vec::new();
-        let mut arg = None;
 
-        loop {
-            let yielded = match sync.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(yielded) => yielded,
-                PimdirCoroutineState::Complete(done) => {
-                    done.unwrap();
-                    break;
-                }
-            };
-            let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
-            let reply = match envelope["op"].as_str().unwrap() {
+        synced("acct/Sent", opts, |envelope| {
+            match envelope["op"].as_str().unwrap() {
                 "load" => loaded.to_string(),
                 "enumerate" => listed.to_string(),
                 "verify" => json!({"verified": envelope["hashes"]}).to_string(),
@@ -830,9 +891,8 @@ mod tests {
                     "{}".to_string()
                 }
                 _ => "{}".to_string(),
-            };
-            arg = Some(parse_arg(&yielded, &reply).unwrap());
-        }
+            }
+        });
 
         assert!(pushed.is_empty(), "landed, not pushed again: {pushed:?}");
         assert!(
@@ -852,25 +912,15 @@ mod tests {
             push: true,
             ..Default::default()
         };
-        let mut sync = PimdirSync::new("acct/home", opts);
         let loaded = r#"{"placements": [{"collection": "acct/home",
             "handle": "\u0001gate.ics", "linkId": "gate.ics", "object": "h1",
             "level": "full", "status": "created"}],
             "superseded": [{"handle": "\u0001gate.ics", "supersedes":
             {"collection": "acct/work", "handle": "gate.ics", "ifMatch": "e0"}}]}"#;
         let mut pushed = Vec::new();
-        let mut arg = None;
 
-        loop {
-            let yielded = match sync.resume(arg.take()) {
-                PimdirCoroutineState::Yielded(yielded) => yielded,
-                PimdirCoroutineState::Complete(done) => {
-                    done.unwrap();
-                    break;
-                }
-            };
-            let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
-            let reply = match envelope["op"].as_str().unwrap() {
+        synced("acct/home", opts, |envelope| {
+            match envelope["op"].as_str().unwrap() {
                 "load" => loaded.to_string(),
                 "enumerate" => r#"{"items": [], "complete": true}"#.to_string(),
                 "verify" => json!({"verified": envelope["hashes"]}).to_string(),
@@ -881,9 +931,8 @@ mod tests {
                         .to_string()
                 }
                 _ => "{}".to_string(),
-            };
-            arg = Some(parse_arg(&yielded, &reply).unwrap());
-        }
+            }
+        });
 
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         assert_eq!(pushed[0]["op"], "add");
@@ -911,34 +960,27 @@ mod tests {
         // as Java answers a refusal; what it wrote and pushed, and its
         // report's refusals.
         let run = |refused: &str| {
-            let mut sync = PimdirSync::new("acct/Drafts", opts.clone());
             let loaded = format!(r#"{{"placements": [{placement}], "refused": [{refused}]}}"#);
             let (mut pushed, mut written) = (0, Vec::new());
-            let mut arg = None;
-            let report = loop {
-                let yielded = match sync.resume(arg.take()) {
-                    PimdirCoroutineState::Yielded(yielded) => yielded,
-                    PimdirCoroutineState::Complete(done) => break done.unwrap(),
-                };
-                let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
-                let reply = match envelope["op"].as_str().unwrap() {
-                    "load" => loaded.clone(),
-                    "enumerate" => r#"{"items": [], "complete": true}"#.to_string(),
-                    "verify" => json!({"verified": envelope["hashes"]}).to_string(),
-                    "write" => {
-                        written.extend(envelope["writes"].as_array().unwrap().clone());
-                        "{}".to_string()
-                    }
-                    "push" => {
-                        pushed += envelope["changes"].as_array().unwrap().len();
-                        json!({"results": [{"handle": "\u{1}m1",
+            let report = synced("acct/Drafts", opts.clone(), |envelope| match envelope["op"]
+                .as_str()
+                .unwrap()
+            {
+                "load" => loaded.clone(),
+                "enumerate" => r#"{"items": [], "complete": true}"#.to_string(),
+                "verify" => json!({"verified": envelope["hashes"]}).to_string(),
+                "write" => {
+                    written.extend(envelope["writes"].as_array().unwrap().clone());
+                    "{}".to_string()
+                }
+                "push" => {
+                    pushed += envelope["changes"].as_array().unwrap().len();
+                    json!({"results": [{"handle": "\u{1}m1",
                             "accepted": false, "refused": reason}]})
-                        .to_string()
-                    }
-                    _ => "{}".to_string(),
-                };
-                arg = Some(parse_arg(&yielded, &reply).unwrap());
-            };
+                    .to_string()
+                }
+                _ => "{}".to_string(),
+            });
             let report = SyncReportJson::from(&report);
             (pushed, written, report.refusals)
         };
@@ -972,28 +1014,25 @@ mod tests {
         placement: Value,
         conflicted: Value,
     ) -> Result<Vec<String>, String> {
-        use io_pimdir::mutate::{PimdirMutate, PimdirMutation};
-
-        let mutation: MutationJson = from_str(mutation).unwrap();
-        let mut mutate = PimdirMutate::new("acct/book", PimdirMutation::try_from(mutation)?);
-        let PimdirCoroutineState::Yielded(load) = mutate.resume(None) else {
-            panic!("a load");
-        };
-        let reply = json!({"placements": [placement], "conflicted": conflicted});
-        let loaded = parse_arg(&load, &reply.to_string()).unwrap();
-        match mutate.resume(Some(loaded)) {
-            PimdirCoroutineState::Yielded(yielded) => {
-                let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
-                Ok(envelope["writes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|op| op["op"].as_str().unwrap().to_string())
-                    .collect())
+        let params = mutating("acct/book", mutation)?;
+        let loaded = json!({"placements": [placement], "conflicted": conflicted}).to_string();
+        let mut written = None;
+        let mut driver = Driver::new(Answers(|envelope: Value| {
+            match envelope["op"].as_str().unwrap() {
+                "load" => loaded.clone(),
+                "write" => {
+                    let ops = envelope["writes"].as_array().unwrap().iter();
+                    let ops = ops.map(|op| op["op"].as_str().unwrap().to_string());
+                    written = Some(ops.collect());
+                    String::from("{}")
+                }
+                op => panic!("an edit asked {op}"),
             }
-            PimdirCoroutineState::Complete(Err(err)) => Err(err.to_string()),
-            PimdirCoroutineState::Complete(Ok(_)) => panic!("an edit writes"),
-        }
+        }));
+        let ran = driver.drive(|io| pimdir_mutate(io, params)).unwrap();
+        drop(driver);
+        ran.map_err(|err| err.to_string())?;
+        Ok(written.expect("an edit writes"))
     }
 
     /// A card's placement on the load reply's wire, its status and its
@@ -1086,16 +1125,13 @@ mod tests {
     fn an_edit_over_a_replaced_body_is_refused_with_its_code() {
         let edit = r#"{"op": "edit", "handle": "a.vcf", "hash": "b2", "size": 2,
             "body": "b2", "ifMatch": "b0"}"#;
-        let mut mutate = mutating("acct/book", edit).unwrap();
-        let PimdirCoroutineState::Yielded(load) = mutate.resume(None) else {
-            panic!("a load");
-        };
-        let reply = json!({"placements": [card("clean", None)]});
-        let loaded = parse_arg(&load, &reply.to_string()).unwrap();
-
-        let PimdirCoroutineState::Complete(Err(err)) = mutate.resume(Some(loaded)) else {
-            panic!("an edit over a replaced body is refused, writing nothing");
-        };
+        let params = mutating("acct/book", edit).unwrap();
+        let mut driver = Driver::new(Answers(|envelope: Value| {
+            assert_eq!(envelope["op"], "load", "refused, writing nothing");
+            json!({"placements": [card("clean", None)]}).to_string()
+        }));
+        let ran = driver.drive(|io| pimdir_mutate(io, params)).unwrap();
+        let err = ran.unwrap_err();
         let reply = to_value(MutateFailureJson::from(&err)).unwrap();
         assert_eq!(reply["refused"], "body-replaced", "{reply}");
         assert!(reply["error"].as_str().unwrap().contains("b0"), "{reply}");

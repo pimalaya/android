@@ -18,7 +18,7 @@ The bridge SHALL run io-pimdir's sync, upgrade and mutate coroutines, and the ap
 #### Scenario: A sync pass
 - GIVEN an address book with a staged edit
 - WHEN the app syncs it
-- THEN `PimdirSync` derives the push and the driver services its yields
+- THEN `pimdir_sync` derives the push and the driver answers its requests
 
 ### Requirement: The store's shape follows the canonical schema
 The store SHALL be created by the canonical storage-v1 schema alone (0001_init.sql and `init_store_meta`), served over JNI, and SHALL NOT reconcile, widen, narrow nor rebuild a store of another shape: a store a draft wrote is refused and none is migrated (STORAGE §4.2), and a store whose schema differs from the canonical text is refused as damaged. The statements it runs SHALL be the app's own shape, `pimalaya-android` (STORAGE §4.4: each canonical statement's name, parameters, columns and effect kept, its text free). A statement of the app's own SHALL name a body by its hash and join `objects` by id, never read or write an object pointer column (`items.object`, `conflict_object`, `bindings.base_object`, `conflict_object`, `shared_object`, `queue.object`) as a hash. The store SHALL record no shape: a store the canonical statement text wrote is the same store and opens.

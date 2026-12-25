@@ -82,9 +82,11 @@ io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
 io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
 io-pim-discovery = { git = "https://github.com/pimalaya/io-pim-discovery", branch = "coroutine-v2" }
+io-pimdir = { git = "https://github.com/pimalaya/io-pimdir", branch = "coroutine-v2" }
 io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
 io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
 io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "coroutine-v2" }
 io-smtp = { git = "https://github.com/pimalaya/io-smtp", branch = "coroutine-v2" }
 io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 io-webdav = { git = "https://github.com/pimalaya/io-webdav", branch = "coroutine-v2" }

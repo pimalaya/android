@@ -262,7 +262,7 @@ public class PimdirStorageTest {
     }
 
     /**
-     * io-pimdir writes a page of up to {@code PimdirSync::WRITE_CHUNK}
+     * io-pimdir writes a page of up to {@code PIMDIR_SYNC_WRITE_CHUNK}
      * members, 4,096 since 0.20, in one write batch: Java lands it whole, in
      * the one transaction applyWrites opens, the batch's JSON crossing the
      * bridge once.

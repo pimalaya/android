@@ -546,7 +546,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#c0fbb19ffea0f2c8f80371deb1fb09f8ea0eab60"
+source = "git+https://github.com/pimalaya/io-free?branch=master#1d9f95f58ca6794785e0e0cbd3f7a885db403be5"
 
 [[package]]
 name = "io-fs"
@@ -559,7 +559,7 @@ dependencies = [
 [[package]]
 name = "io-gcal"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#b3ec65059cbfe4afbe19cbdf14a225ee35b74f52"
+source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#af687b51a72d802e8dc4bc0932c97ffa921ab5c5"
 dependencies = [
  "ical-rs",
  "io-free",
@@ -576,7 +576,7 @@ dependencies = [
 [[package]]
 name = "io-gmail"
 version = "0.10.0"
-source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#e137af2827a21844b65e4ab1226f92d12f6b1991"
+source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#789a10c325dd13f39a7596e2c630f54c013bf8e1"
 dependencies = [
  "base64-codec",
  "chrono",
@@ -596,7 +596,7 @@ dependencies = [
 [[package]]
 name = "io-gpeople"
 version = "0.9.1"
-source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#901db9d648383eabcdef09ef6d7b84ee993bd262"
+source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#fb96dd00d4cb698675cd66d25663fc07175a15c3"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -613,7 +613,7 @@ dependencies = [
 [[package]]
 name = "io-gtasks"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-gtasks?branch=coroutine-v2#cef7c6278c7167af0765a07480a46ee39c6c90d3"
+source = "git+https://github.com/pimalaya/io-gtasks?branch=coroutine-v2#d19a595e966d67b4bb5c2180ed844e7dc00ea371"
 dependencies = [
  "ical-rs",
  "io-free",
@@ -630,7 +630,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#5ea5ac9d63f2ba219358a373210d4ca5ce3deb0d"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#dc189e8d636ff1cda6570cb0da4f0b8db8eb224e"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -646,7 +646,7 @@ dependencies = [
 [[package]]
 name = "io-imap"
 version = "0.12.0"
-source = "git+https://github.com/pimalaya/io-imap?branch=coroutine-v2#00f0c322e55cfc0141ca0536707dfad39524b47f"
+source = "git+https://github.com/pimalaya/io-imap?branch=coroutine-v2#6be05d0b8dccd192d408cd7f2672897ffa90a14c"
 dependencies = [
  "base64-codec",
  "chrono",
@@ -665,7 +665,7 @@ dependencies = [
 [[package]]
 name = "io-jmap"
 version = "0.11.1"
-source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#7784e0e9c19ebb9c6c89fcad2cfcf0c79c97c8e4"
+source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#2fe9c417b63a48bdd5ca029f34cd61e3953fd195"
 dependencies = [
  "base64-codec",
  "blake3",
@@ -687,7 +687,7 @@ dependencies = [
 [[package]]
 name = "io-msgraph"
 version = "0.11.1"
-source = "git+https://github.com/pimalaya/io-msgraph?branch=coroutine-v2#c127ad1d8ab2befcdf99ebfc617462124e715668"
+source = "git+https://github.com/pimalaya/io-msgraph?branch=coroutine-v2#838d1df9eb5d505d21b1da1185e6101fa2e97920"
 dependencies = [
  "base64-codec",
  "chrono",
@@ -725,7 +725,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#f06d12e5ad5b102d319e8b336d09a9a554fbcdc7"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#b1922bc4f383f0c794cd1260f38662cc2afe5362"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -743,7 +743,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim?branch=master#8da74e0722f94923b363cce645c0fd32ae72a1ff"
+source = "git+https://github.com/pimalaya/io-pim?branch=master#9d419b2fc720468434dfbc0116d672d2fa62639d"
 dependencies = [
  "chrono",
  "io-free",
@@ -758,7 +758,7 @@ dependencies = [
 [[package]]
 name = "io-pim-discovery"
 version = "0.15.0"
-source = "git+https://github.com/pimalaya/io-pim-discovery?branch=coroutine-v2#783ecb4f65987085d0ea103b92ecf2813ab579c1"
+source = "git+https://github.com/pimalaya/io-pim-discovery?branch=coroutine-v2#eeb5686b67d7aeed6009861be72e27aa994ff6ff"
 dependencies = [
  "base64-codec",
  "domain",
@@ -778,13 +778,13 @@ dependencies = [
 [[package]]
 name = "io-pimdir"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afa34398376964bf05f28d269bbf84fd28152f70a6233500a068243b50f4fb22"
+source = "git+https://github.com/pimalaya/io-pimdir?branch=coroutine-v2#b3e93cb83486ef7a055b2d54dfc525b7ee101810"
 dependencies = [
  "blake3",
  "encoding_rs",
  "fs4",
  "ical-rs",
+ "io-free",
  "jiff 1.0.0",
  "libc",
  "log",
@@ -827,11 +827,11 @@ dependencies = [
 [[package]]
 name = "io-sasl"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74074034a8b5a55a08c4effb9d71c64ecea0617865cdcecde04721ffd877075"
+source = "git+https://github.com/pimalaya/io-sasl?branch=coroutine-v2#183834693d7721172fbe35d4bd0618d2941750ce"
 dependencies = [
  "base64-codec",
  "hmac",
+ "io-free",
  "log",
  "pbkdf2",
  "secrecy",
@@ -843,7 +843,7 @@ dependencies = [
 [[package]]
 name = "io-smtp"
 version = "0.10.0"
-source = "git+https://github.com/pimalaya/io-smtp?branch=coroutine-v2#2fb56abca00966f1023de1f0952c01881c3a08ac"
+source = "git+https://github.com/pimalaya/io-smtp?branch=coroutine-v2#c58cad48994a7da2e4c00df46896195c9beda6a0"
 dependencies = [
  "base64-codec",
  "bounded-static",
@@ -870,7 +870,7 @@ dependencies = [
 [[package]]
 name = "io-webdav"
 version = "0.14.0"
-source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#5717aff94ac2c8006b3d892152561d5b4b4b75c1"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#116154805961073be18299e18858b5e68ff19985"
 dependencies = [
  "io-free",
  "io-http",
@@ -1180,7 +1180,7 @@ dependencies = [
 [[package]]
 name = "pimalaya-config"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#34a32133b2e612f7259f2757c549dab4cca665c6"
+source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#a6cdb3e08bb593d84e895510a9efb4a3978cecc5"
 dependencies = [
  "io-env",
  "io-free",
