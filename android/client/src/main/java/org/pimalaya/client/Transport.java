@@ -315,8 +315,14 @@ public final class Transport implements AutoCloseable {
      *
      * <p>An HTTP {@code Authorization} header, an IMAP {@code AUTHENTICATE} or
      * {@code LOGIN}, an SMTP {@code AUTH}: only encrypted sockets carry those.
+     * {@code tcp} names no protocol, so it is held to the three of them.
      */
     static boolean cleartextCredential(String scheme, byte[] bytes) {
+        if (scheme.equals("tcp")) {
+            return cleartextCredential("http", bytes)
+                    || cleartextCredential("imap", bytes)
+                    || cleartextCredential("smtp", bytes);
+        }
         String text = new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1);
         String[] lines = text.split("\\r?\\n", -1);
         switch (scheme) {

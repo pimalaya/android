@@ -1,12 +1,12 @@
 //! # IMAP tests
 //!
 //! The pure decisions of the IMAP session over hand-built io-imap values;
-//! the floor's walk is driven by hand in src/mail/imap/floor/tests.rs.
+//! the floor's walk is driven by hand in src/mail/imap/floor/tests.rs, and
+//! the session itself over a scripted transport in src/mail/wire.rs.
 
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, HashMap};
 
-use io_free::buffer::HostBuffers;
 use io_imap::{
     client::error::ImapClientError,
     rfc3501::{
@@ -33,10 +33,11 @@ use jiff::{SignedDuration, Timestamp};
 use url::Url;
 
 use crate::{
+    client::Auth,
     error::BridgeError,
     mail::{
         imap::{
-            Access, BODY_BATCH, Capability, Disposal, Fetched, Header, ImapState, MAILBOX_REFUSED,
+            BODY_BATCH, Capability, Disposal, Fetched, Header, ImapState, MAILBOX_REFUSED,
             MAX_MESSAGE_SIZE, Owed, Refusal, Relocation, WriteFailure, assigned, batches,
             copy_owed, delta_of, disposal, examine_failure, examined, header, known_headers,
             leaves_out_of_step, literal_bound, owed_enumeration, qresync_kept, qresync_taken,
@@ -55,10 +56,10 @@ fn back(days: i64, hours: i64) -> String {
         .to_string()
 }
 
-fn state(capabilities: Vec<Capability<'static>>) -> ImapState {
-    let mut state = ImapState::new(&Url::parse("imaps://jane@example.org").unwrap());
-    state.capabilities = capabilities;
-    state
+/// A state nothing opened yet.
+fn state() -> ImapState {
+    let url = Url::parse("imaps://jane@example.org").unwrap();
+    ImapState::new(&url, &Auth::new("jane", "secret")).unwrap()
 }
 
 #[test]
@@ -304,7 +305,7 @@ fn headers_held_are_not_read_again() {
         },
         received: None,
     };
-    let mut state = state(Vec::new());
+    let mut state = state();
     state.observe("INBOX", &examined_as(30, 31, Some(9)));
     let cache = state.cache_of("INBOX", 7).unwrap();
     cache.headers.insert(3, header("three"));
@@ -351,7 +352,7 @@ fn without_sort_a_settled_sample_reads_two_chunks() {
 /// header fields go too where the server states no HIGHESTMODSEQ.
 #[test]
 fn a_search_is_cached_until_the_mailbox_moves() {
-    let mut state = state(Vec::new());
+    let mut state = state();
     let header = || Header {
         flags: Vec::new(),
         summary: PimdirMailSummary::default(),
@@ -598,20 +599,13 @@ fn an_imap_batch_failing_mid_answer_opens_the_connection_again() {
 }
 
 /// A batch naming no UID on its FETCH lines cannot tell its bodies apart:
-/// every batch after it is read one message after another, on the
-/// connection opened again too.
+/// every batch after it is read one message after another.
 #[test]
 fn an_imap_batch_naming_no_uid_is_read_one_message_after_another() {
     let uidless = ImapMessageFetchStreamBatchError::UidMissing;
     let (refusal, alone) = refusal_of(&ImapClientError::MessageFetchStreamBatch(uidless));
     assert!(matches!(refusal, Refusal::OutOfStep(_)));
     assert!(alone);
-
-    let mut held = state(Vec::new());
-    held.alone = true;
-    held.out_of_step = true;
-    let url = Url::parse(&held.url).unwrap();
-    assert!(held.reopened(&url).alone);
 }
 
 /// A batch the disk fails mid-answer (the body module failing its file)
@@ -687,7 +681,12 @@ fn a_listing_left_part_unread_opens_the_connection_again() {
             failed("UID SEARCH", ImapCommandFailure::Bye("bye".into())),
             true,
         ),
+        (
+            failed("LIST", ImapCommandFailure::Send(ImapSendError::Eof)),
+            true,
+        ),
         (wire("UID STORE"), true),
+        (wire("APPEND"), true),
         (no("UID COPY", "try later"), false),
         (
             ImapClientError::MessageFetch(ImapMessageFetchError::MissingData),
@@ -698,53 +697,6 @@ fn a_listing_left_part_unread_opens_the_connection_again() {
     for (err, out_of_step) in cases {
         assert_eq!(leaves_out_of_step(&err), out_of_step, "{err}");
     }
-}
-
-/// A STORE, a COPY or an APPEND whose connection died before its answer
-/// leaves it out of step: the next write runs on a connection opened
-/// again and signed in, nothing selected nor cached.
-#[test]
-fn a_write_whose_connection_died_opens_it_again() {
-    assert!(leaves_out_of_step(&wire("APPEND")));
-
-    let mut held = state(vec![Capability::UidPlus]);
-    held.out_of_step = true;
-    held.selected = Some(("INBOX".into(), Access::Write));
-    held.observe("INBOX", &examined_as(3, 4, Some(9)));
-    assert!(held.stale());
-
-    let url = Url::parse(&held.url).unwrap();
-    let fresh = held.reopened(&url);
-    assert!(!fresh.stale());
-    assert!(fresh.selected.is_none() && fresh.cache.is_none());
-    assert!(fresh.capabilities.is_empty(), "read again at sign-in");
-    assert!(!fresh.alone);
-}
-
-/// A LIST whose answer could not be read to its end leaves the rest on
-/// the connection: the session is stale until it opens again.
-#[test]
-fn a_list_left_part_unread_opens_the_connection_again() {
-    let err = failed("LIST", ImapCommandFailure::Send(ImapSendError::Eof));
-    assert!(leaves_out_of_step(&err));
-
-    let mut held = state(Vec::new());
-    assert!(!held.stale());
-    held.out_of_step = true;
-    assert!(held.stale());
-}
-
-/// A command a panic cut off leaves its stream marked out of step in the
-/// session's read buffers, which io-free marks: the session is stale, and
-/// the connection opened again starts with buffers built anew.
-#[test]
-fn a_command_a_panic_cut_off_opens_the_connection_again() {
-    let mut held = state(Vec::new());
-    held.buffers.mark_out_of_step(held.commands.handle);
-    assert!(held.stale());
-
-    let url = Url::parse(&held.url).unwrap();
-    assert!(!held.reopened(&url).stale());
 }
 
 /// A relocation answers the UID its `COPYUID` states the message took in

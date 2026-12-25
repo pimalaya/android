@@ -4,18 +4,32 @@
 //! over the native call's [`Wire`], each stream the transport's connection
 //! on a URL, so the bridge opens no socket of its own.
 //!
-//! A stream opens by URL ([`NetUrlOpen`], or [`NetStreams::open`]), one per
-//! origin as the transport keeps one connection per origin, the
-//! transport connecting on its first byte; a `NetConnect` opens a plain TCP
-//! stream alone, a DNS resolver's. A read asks the transport for at most
-//! the free space of the stream's read buffer, read straight into it; the
-//! first octets of an HTTP answer, which the throttling reads whole, go in
-//! as far as they fit, the rest carried by the stream and served first by
-//! its next reads. Its deadline is the transport's, so a read asking one of
-//! its own, a zero one included, is refused rather than blocking past it.
-//! A TLS upgrade offers no application protocol, so one asking any is
-//! refused. A failure of the transport reaches the coroutine as a failed
-//! request whose source is the [`BridgeError`] itself.
+//! A stream opens by URL ([`NetUrlOpen`]), one per origin as the transport
+//! keeps one connection per origin, the transport connecting on its first
+//! byte. A `NetConnect`, what a protocol
+//! library asks, opens one unthrottled: a plain TCP stream as a `tcp://`
+//! URL (a DNS resolver's), a TLS one under the TLS scheme of its port
+//! ([`tls_url`]), always on a connection of its own, so refused while
+//! another is open on its origin. The transport offering no application
+//! protocol, having one TLS setting and no local socket, a connect asking
+//! any of them is refused ([`connect_url`]).
+//!
+//! A read asks the transport for at most the free space of the stream's
+//! read buffer, read straight into it; the first octets of an HTTP answer,
+//! which the throttling reads whole, go in as far as they fit, the rest
+//! carried by the stream and served first by its next reads. Its deadline
+//! is the transport's, so a read asking one of its own, a zero one
+//! included, is refused rather than blocking past it. A TLS upgrade offers
+//! no application protocol, so one asking any is refused. A failure of the
+//! transport reaches the coroutine as a failed request whose source is the
+//! [`BridgeError`] itself.
+//!
+//! The streams outlive the catalogue when the caller keeps their table
+//! ([`Streams`]), as a session spanning native calls does. The transport
+//! opening a connection again without a word, a connect's stream whose
+//! connection failed or ended is gone ([`Link::Gone`]): its bytes are
+//! refused until a connect opens it again, so nothing reaches a server
+//! that greeted nobody.
 //!
 //! A close drops the transport's connection and what the stream carried:
 //! the pump forgets the stream's read buffer as it hands the close out. A
@@ -23,7 +37,7 @@
 //! forgets the bytes left unread on it; a stream a stopped run left out of
 //! step has its connection dropped first, as its reply may still come.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, mem};
 use std::{collections::VecDeque, time::Duration};
 
 use io_free::{
@@ -36,7 +50,7 @@ use io_free::{
 };
 use io_net::{
     NetAnswer, NetClose, NetError, NetIo, NetOpenIo, NetRead, NetSlot, NetWrite, NetYield,
-    connect::{NetConnect, NetConnectTo, NetEndpoint, NetOpen},
+    connect::{NetConnect, NetConnectTo, NetEndpoint, NetOpen, NetProfile},
     datagram::{DatagramIo, NetBind, NetSendTo},
     tls::{NetTlsAccept, NetTlsUpgrade, NetTlsUpgradeParams},
     wait::NetWait,
@@ -45,9 +59,13 @@ use log::debug;
 use url::Url;
 
 use crate::{
-    client::{Client, Host, StreamRead},
+    client::{Client, Host, StreamRead, trust::signs_in},
     error::BridgeError,
 };
+
+/// Why an application protocol is refused, over TLS from the first byte or
+/// after an upgrade.
+const NO_ALPN: &str = "The transport offers no application protocol over TLS";
 
 /// Opens the transport's stream on a URL, whose scheme says whether it is
 /// encrypted: the stream a coroutine reads and writes by its handle.
@@ -107,6 +125,9 @@ pub trait Transport {
 
     /// Upgrades the plain stream on `url` to TLS in place (RFC 3207).
     fn stream_upgrade(&mut self, url: &str) -> Result<(), BridgeError>;
+
+    /// Waits `delay`, failing when the app stops the call during the wait.
+    fn pause(&mut self, delay: Duration) -> Result<(), BridgeError>;
 }
 
 /// Every byte through the client's transport policy: throttled streams by
@@ -137,20 +158,31 @@ impl<H: Host> Transport for Client<H> {
     fn stream_upgrade(&mut self, url: &str) -> Result<(), BridgeError> {
         self.starttls(url)
     }
+
+    fn pause(&mut self, delay: Duration) -> Result<(), BridgeError> {
+        self.host.sleep(delay)
+    }
 }
 
-/// The view the net module is built from: the native call's transport,
-/// lent for the catalogue's life.
+/// The view the net and time modules are built from: the native call's
+/// transport and the streams open on it, lent for the catalogue's life.
 pub struct Wire<'a> {
     transport: RefCell<&'a mut (dyn Transport + 'a)>,
+    streams: RefCell<&'a mut Streams>,
 }
 
 impl<'a> Wire<'a> {
-    /// Lends `transport` to a catalogue.
-    pub fn new(transport: &'a mut (dyn Transport + 'a)) -> Self {
+    /// Lends `transport` and the table of its `streams` to a catalogue.
+    pub fn new(transport: &'a mut (dyn Transport + 'a), streams: &'a mut Streams) -> Self {
         Self {
             transport: RefCell::new(transport),
+            streams: RefCell::new(streams),
         }
+    }
+
+    /// Waits `delay` on the transport ([`Transport::pause`]).
+    pub fn pause(&self, delay: Duration) -> Result<(), BridgeError> {
+        self.transport.borrow_mut().pause(delay)
     }
 }
 
@@ -173,13 +205,35 @@ pub struct NetStream {
 /// handle per origin.
 pub struct NetStreams<'a> {
     wire: &'a Wire<'a>,
-    streams: Streams,
 }
 
-/// The streams of the module, one per origin, apart from the transport.
+/// The streams of the module, one per origin, apart from the transport: a
+/// catalogue's own, or a session's, whose handles outlive the catalogue.
 #[derive(Default)]
-struct Streams {
+pub struct Streams {
     opened: Vec<Opened>,
+    opening: Opening,
+}
+
+/// What the transport saw of the session the last connect opened, which
+/// the failure of its opening does not tell.
+#[derive(Clone, Debug, Default)]
+pub struct Opening {
+    /// Whether a sign-in went out, or was about to.
+    pub signing: bool,
+    /// The transport's own failure, if one ended it.
+    pub failure: Option<BridgeError>,
+}
+
+/// How a stream holds the transport's connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Link {
+    /// By its URL, the transport opening another whenever it has none.
+    Url,
+    /// As the one connection of a connect.
+    Held,
+    /// As a connect's connection that failed, ended or closed.
+    Gone,
 }
 
 /// A stream of the module, by the origin it is keyed by.
@@ -189,6 +243,8 @@ struct Opened {
     /// The octets of an answer read whole that the stream's reads did not
     /// hand yet.
     carry: VecDeque<u8>,
+    /// How it holds its connection.
+    link: Link,
 }
 
 impl Opened {
@@ -221,6 +277,11 @@ impl Opened {
 }
 
 impl Streams {
+    /// What the transport saw of the session last opened, taken.
+    pub fn opening(&mut self) -> Opening {
+        mem::take(&mut self.opening)
+    }
+
     /// The handle of the stream on `url`'s origin, opened on its first use,
     /// its bytes then going by `url` and `throttled`.
     ///
@@ -247,6 +308,7 @@ impl Streams {
                     origin,
                     stream,
                     carry: VecDeque::new(),
+                    link: Link::Url,
                 });
                 self.opened.len() - 1
             }
@@ -277,8 +339,69 @@ impl Streams {
         };
 
         let handle = self.open(url, throttled);
-        self.opened[handle.0 as usize].carry.clear();
+        let opened = &mut self.opened[handle.0 as usize];
+        opened.carry.clear();
+        opened.link = Link::Url;
         (handle, dropped)
+    }
+
+    /// Opens the TLS stream of a connect on `url`, whose connection the
+    /// caller then drops: a connect is a stream of its own, in step.
+    ///
+    /// Refused while a connect's stream is open on the origin, which the
+    /// two would share, unless `out_of_step` tells a stopped run left it
+    /// out of step.
+    fn connect(
+        &mut self,
+        url: &str,
+        out_of_step: impl FnOnce(Handle) -> bool,
+    ) -> Result<Handle, NetError> {
+        let origin = origin(url);
+        let at = self
+            .opened
+            .iter()
+            .position(|opened| opened.origin == origin);
+
+        if let Some(at) = at
+            && self.opened[at].link == Link::Held
+            && !out_of_step(Handle(at as u32))
+        {
+            return Err(failed(format!(
+                "The transport keeps one connection per server, one is open to {origin}"
+            )));
+        }
+
+        let handle = self.open(url, false);
+        let opened = &mut self.opened[handle.0 as usize];
+        opened.carry.clear();
+        opened.link = Link::Held;
+        Ok(handle)
+    }
+
+    /// Holds the connection of the TCP connect that opened `handle`.
+    fn hold(&mut self, handle: Handle) {
+        self.opened[handle.0 as usize].link = Link::Held;
+    }
+
+    /// The stream behind `handle`, refused once a connect's connection is
+    /// gone: the transport would open another without a word.
+    fn live(&mut self, handle: Handle) -> Result<&mut Opened, NetError> {
+        let opened = self.get(handle)?;
+        if opened.link == Link::Gone {
+            let origin = &opened.origin;
+            return Err(failed(format!("The connection to {origin} is gone")));
+        }
+        Ok(opened)
+    }
+
+    /// Keeps `failure` of the transport on `handle`'s stream, a connect's
+    /// connection gone with it.
+    fn lose(&mut self, handle: Handle, failure: &BridgeError) {
+        let opened = &mut self.opened[handle.0 as usize];
+        if opened.link == Link::Held {
+            opened.link = Link::Gone;
+            self.opening.failure = Some(failure.clone());
+        }
     }
 
     /// The stream behind `handle`.
@@ -289,18 +412,12 @@ impl Streams {
 }
 
 impl NetStreams<'_> {
-    /// The handle of the stream on `url`'s origin ([`Streams::open`]).
-    pub fn open(&mut self, url: &str, throttled: bool) -> Handle {
-        self.streams.open(url, throttled)
-    }
-
     /// Opens the stream on `url` ([`Streams::reopen`]), forgetting its read
     /// buffer and its out-of-step mark, the connection of a stream left
     /// out of step dropped first.
     fn reopen<B: HostBuffers>(&mut self, url: &str, throttled: bool, buffers: &mut B) -> Handle {
-        let (handle, dropped) = self
-            .streams
-            .reopen(url, throttled, |at| buffers.out_of_step(at));
+        let mut streams = self.wire.streams.borrow_mut();
+        let (handle, dropped) = streams.reopen(url, throttled, |at| buffers.out_of_step(at));
 
         if let Some(dropped) = dropped {
             debug!("stream {} out of step, its connection dropped", handle.0);
@@ -311,72 +428,132 @@ impl NetStreams<'_> {
         handle
     }
 
-    /// The stream behind `handle`.
-    fn stream(&mut self, handle: Handle) -> Result<&NetStream, NetError> {
-        Ok(&self.streams.get(handle)?.stream)
+    /// Opens the stream of a connect: a TCP one as [`Self::reopen`] does, a
+    /// TLS one on a new connection ([`Streams::connect`]).
+    fn connect<B: HostBuffers>(
+        &mut self,
+        to: &NetConnectTo,
+        buffers: &mut B,
+    ) -> Result<Handle, NetError> {
+        self.wire.streams.borrow_mut().opening = Opening::default();
+        let url = connect_url(to)?;
+
+        if !matches!(to.endpoint, NetEndpoint::Tls { .. }) {
+            let handle = self.reopen(&url, false, buffers);
+            self.wire.streams.borrow_mut().hold(handle);
+            return Ok(handle);
+        }
+
+        let mut streams = self.wire.streams.borrow_mut();
+        let handle = streams.connect(&url, |at| buffers.out_of_step(at))?;
+        self.wire.transport.borrow_mut().stream_close(&url);
+        buffers.remove(handle);
+        Ok(handle)
     }
 
     /// Reads the next octets of `handle`'s stream into `into`, those it
     /// carries first: how many, zero at its end.
     ///
     /// The first octets of an HTTP answer come whole: what does not fit is
-    /// carried.
+    /// carried. A connect's connection is gone once it failed or ended.
     fn read(&mut self, handle: Handle, into: &mut [u8]) -> Result<usize, NetError> {
-        let wire = self.wire;
-        let opened = self.streams.get(handle)?;
+        let mut streams = self.wire.streams.borrow_mut();
+        let opened = streams.live(handle)?;
 
         if let Some(n) = opened.carried(into) {
             return Ok(n);
         }
 
-        let read = wire
-            .transport
-            .borrow_mut()
-            .stream_read(&opened.stream, into);
-        Ok(opened.hand(read.map_err(NetError::failed)?, into))
+        let mut transport = self.wire.transport.borrow_mut();
+        let read = transport.stream_read(&opened.stream, into);
+        let read = read.map_err(|err| {
+            streams.lose(handle, &err);
+            NetError::failed(err)
+        })?;
+
+        let opened = streams.get(handle)?;
+        let n = opened.hand(read, into);
+        if n == 0 && opened.link == Link::Held {
+            opened.link = Link::Gone;
+        }
+        Ok(n)
     }
 
-    /// Writes `bytes` to `handle`'s stream.
+    /// Writes `bytes` to `handle`'s stream, a sign-in over a connect's
+    /// connection noted ([`Opening::signing`]).
     fn write(&mut self, handle: Handle, bytes: &[u8]) -> Result<(), NetError> {
-        let wire = self.wire;
-        let stream = self.stream(handle)?;
-        let written = wire.transport.borrow_mut().stream_write(stream, bytes);
-        written.map_err(NetError::failed)
+        let mut streams = self.wire.streams.borrow_mut();
+        let signing = streams.opening.signing;
+        let opened = streams.live(handle)?;
+
+        let signs = !signing && opened.link == Link::Held && signs_in(bytes);
+        let mut transport = self.wire.transport.borrow_mut();
+        let written = transport.stream_write(&opened.stream, bytes);
+
+        streams.opening.signing |= signs;
+        written.map_err(|err| {
+            streams.lose(handle, &err);
+            NetError::failed(err)
+        })
     }
 
     /// Upgrades a stream to TLS for its URL's host, which `params` must
     /// name, offering no application protocol.
     fn upgrade(&mut self, params: &NetTlsUpgradeParams) -> Result<(), NetError> {
-        let wire = self.wire;
-        let url = &self.stream(params.handle)?.url;
+        let mut streams = self.wire.streams.borrow_mut();
+        let url = &streams.live(params.handle)?.stream.url;
 
         if let Some(err) = upgrade_refusal(url, params) {
             return Err(err);
         }
 
-        let upgraded = wire.transport.borrow_mut().stream_upgrade(url);
-        upgraded.map_err(NetError::failed)
+        let upgraded = self.wire.transport.borrow_mut().stream_upgrade(url);
+        upgraded.map_err(|err| {
+            streams.lose(params.handle, &err);
+            NetError::failed(err)
+        })
     }
 
     /// Drops `handle`'s connection and what the stream carried.
     fn close(&mut self, handle: Handle) -> Result<(), NetError> {
-        let wire = self.wire;
-        let opened = self.streams.get(handle)?;
+        let mut streams = self.wire.streams.borrow_mut();
+        let opened = streams.get(handle)?;
         opened.carry.clear();
-        wire.transport.borrow_mut().stream_close(&opened.stream.url);
+        if opened.link == Link::Held {
+            opened.link = Link::Gone;
+        }
+        let url = &opened.stream.url;
+        self.wire.transport.borrow_mut().stream_close(url);
         Ok(())
     }
 }
 
+/// The URL the transport opens a connect's stream by, or why it is refused
+/// before the transport is asked: network settings other than the default,
+/// an application protocol, or a local socket, none of which it has.
+fn connect_url(to: &NetConnectTo) -> Result<String, NetError> {
+    if to.profile != NetProfile::default() {
+        return Err(failed("The transport has one set of network settings"));
+    }
+
+    match &to.endpoint {
+        NetEndpoint::Tcp { host, port } => Ok(tcp_url(host, *port)),
+        NetEndpoint::Tls { alpn, .. } if !alpn.is_empty() => Err(failed(NO_ALPN)),
+        NetEndpoint::Tls { host, port, .. } => Ok(tls_url(host, *port)),
+        NetEndpoint::Unix(_) => Err(failed("The transport opens no local socket")),
+    }
+}
+
 /// Why a TLS upgrade of the stream on `url` is refused before the
-/// transport is asked: a host other than the URL's, or any application
-/// protocol, which the transport never offers.
+/// transport is asked: a host other than the URL's (an IPv6 one compared
+/// without its brackets), or any application protocol, which the transport
+/// never offers.
 fn upgrade_refusal(url: &str, params: &NetTlsUpgradeParams) -> Option<NetError> {
     let host = Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(String::from));
 
-    if host.as_deref() != Some(params.host.as_str()) {
+    if host.as_deref().map(bare) != Some(bare(&params.host)) {
         let name = &params.host;
         return Some(failed(format!(
             "TLS asked for `{name}`, the stream verifies {url}"
@@ -384,9 +561,7 @@ fn upgrade_refusal(url: &str, params: &NetTlsUpgradeParams) -> Option<NetError> 
     }
 
     if !params.alpn.is_empty() {
-        return Some(failed(
-            "The transport offers no application protocol over TLS",
-        ));
+        return Some(failed(NO_ALPN));
     }
 
     None
@@ -403,17 +578,15 @@ impl<'a> app::Module<'a> for NetStreams<'a> {
     type View = &'a Wire<'a>;
 
     fn new(wire: &'a Wire<'a>) -> Self {
-        Self {
-            wire,
-            streams: Streams::default(),
-        }
+        Self { wire }
     }
 }
 
-/// Serves the network over the transport: a stream by URL, a TCP connect
-/// as a `tcp://` URL; the datagram, accept and wait requests refused. A
-/// close leaves the read buffer to the pump; an open forgets it, the handle
-/// being the origin's own ([`NetStreams::reopen`]).
+/// Serves the network over the transport: a stream by URL, a connect as
+/// the URL of its endpoint ([`NetStreams::connect`]); the datagram, accept
+/// and wait requests refused. A close leaves the read buffer to the pump;
+/// an open forgets it, the handle being the origin's own
+/// ([`NetStreams::reopen`]).
 impl<V> Serve<BridgeNet, V> for NetStreams<'_>
 where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<NetUrlOpen>,
@@ -424,17 +597,12 @@ where
                 let handle = self.reopen(&params.url, params.throttled, answer.buffers());
                 answer.reply(<V as Yields<NetUrlOpen>>::reply(Ok(handle)));
             }
-            BridgeNetYield::Net(NetYield::Connect(NetConnectTo { endpoint, .. })) => match endpoint
-            {
-                NetEndpoint::Tcp { host, port } => {
-                    let handle = self.reopen(&tcp_url(&host, port), false, answer.buffers());
-                    answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle)));
+            BridgeNetYield::Net(NetYield::Connect(to)) => {
+                match self.connect(&to, answer.buffers()) {
+                    Ok(handle) => answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle))),
+                    Err(err) => answer.fail::<NetConnect>(err),
                 }
-                _ => {
-                    let err = failed("The transport opens its streams by URL");
-                    answer.fail::<NetConnect>(err);
-                }
-            },
+            }
             BridgeNetYield::Net(NetYield::Read(params)) => {
                 let handle = params.handle;
                 if let Some(err) = read_refusal(params.timeout) {
@@ -493,13 +661,39 @@ fn origin(url: &str) -> String {
     }
 }
 
-/// The URL the transport opens a resolver's TCP stream by, an IPv6 host
-/// between brackets.
+/// The URL the transport opens a plain TCP stream by, a resolver's say.
 fn tcp_url(host: &str, port: u16) -> String {
+    endpoint_url("tcp", host, port)
+}
+
+/// The URL the transport opens a TLS stream by.
+///
+/// A connect names no protocol and the transport encrypts its three TLS
+/// schemes alike: the scheme the port is registered for keys the stream by
+/// the origin of the account's own URL, `https` standing for any other.
+fn tls_url(host: &str, port: u16) -> String {
+    let scheme = match port {
+        465 => "smtps",
+        993 => "imaps",
+        _ => "https",
+    };
+
+    endpoint_url(scheme, host, port)
+}
+
+/// The URL of `port` on `host`, an IPv6 one between brackets.
+fn endpoint_url(scheme: &str, host: &str, port: u16) -> String {
     match host.contains(':') && !host.starts_with('[') {
-        true => format!("tcp://[{host}]:{port}"),
-        false => format!("tcp://{host}:{port}"),
+        true => format!("{scheme}://[{host}]:{port}"),
+        false => format!("{scheme}://{host}:{port}"),
     }
+}
+
+/// `host` without the brackets a URL puts around an IPv6 one.
+fn bare(host: &str) -> &str {
+    let inner = host.strip_prefix('[');
+    let inner = inner.and_then(|host| host.strip_suffix(']'));
+    inner.unwrap_or(host)
 }
 
 /// A failure of the bridge's own, as a coroutine reads it.
@@ -517,12 +711,16 @@ mod tests {
     use std::time::Duration;
 
     use io_free::buffer::Handle;
-    use io_net::{NetError, tls::NetTlsUpgradeParams};
+    use io_net::{
+        NetError,
+        connect::{NetConnectTo, NetEndpoint, NetProfile},
+        tls::NetTlsUpgradeParams,
+    };
 
     use crate::{
         client::{
             StreamRead,
-            net::{Streams, read_refusal, tcp_url, upgrade_refusal},
+            net::{Link, Streams, connect_url, read_refusal, tcp_url, tls_url, upgrade_refusal},
         },
         error::{BridgeError, host_failure},
     };
@@ -559,6 +757,88 @@ mod tests {
         assert!(host_failure(&alpn.expect("ALPN refused")).is_some());
         assert!(host_failure(&other.expect("another host refused")).is_some());
         assert!(upgrade_refusal(URL, &params("example.org", &[])).is_none());
+    }
+
+    /// The upgrade of a stream a connect opened to an IPv6 host names it as
+    /// the connect did, without the brackets of its URL.
+    #[test]
+    fn an_upgrade_names_an_ipv6_host_without_brackets() {
+        let params = |host: &str| NetTlsUpgradeParams {
+            handle: Handle(0),
+            host: host.into(),
+            alpn: Vec::new(),
+        };
+        let url = tcp_url("2001:db8::25", 587);
+
+        assert!(upgrade_refusal(&url, &params("2001:db8::25")).is_none());
+        assert!(upgrade_refusal(&url, &params("[2001:db8::25]")).is_none());
+        assert!(upgrade_refusal(&url, &params("2001:db8::26")).is_some());
+    }
+
+    /// A connect asking what the transport has not (an application
+    /// protocol, a profile of its own, a local socket) is refused rather
+    /// than opened without it.
+    #[test]
+    fn a_connect_asking_what_the_transport_lacks_is_refused() {
+        let tls = |alpn: &[&str]| NetEndpoint::Tls {
+            host: "example.org".into(),
+            port: 993,
+            alpn: alpn.iter().map(|name| String::from(*name)).collect(),
+        };
+        let url = |endpoint: NetEndpoint, profile: u32| {
+            connect_url(&NetConnectTo {
+                endpoint,
+                profile: NetProfile(profile),
+            })
+        };
+
+        let alpn = url(tls(&["imap"]), 0).expect_err("ALPN refused");
+        let settings = url(tls(&[]), 1).expect_err("a profile refused");
+        let socket = url(NetEndpoint::Unix("/run/mail".into()), 0).expect_err("a socket refused");
+
+        for err in [&alpn, &settings, &socket] {
+            assert!(host_failure(err).is_some(), "{err:?}");
+        }
+        assert_eq!(url(tls(&[]), 0).unwrap(), "imaps://example.org:993");
+    }
+
+    /// A TLS connect is keyed by the origin the account's own URL has in
+    /// the transport, on the ports a mail or web server is registered for.
+    #[test]
+    fn a_tls_connect_is_keyed_by_the_scheme_of_its_port() {
+        assert_eq!(
+            tls_url("mail.example.org", 993),
+            "imaps://mail.example.org:993"
+        );
+        assert_eq!(
+            tls_url("mail.example.org", 465),
+            "smtps://mail.example.org:465"
+        );
+        assert_eq!(tls_url("2001:db8::1", 443), "https://[2001:db8::1]:443");
+        assert_eq!(
+            tls_url("mail.example.org", 1993),
+            "https://mail.example.org:1993"
+        );
+    }
+
+    /// Two sessions never share the one connection of an origin: a second
+    /// connect is refused until the first stream closes or falls out of
+    /// step, then takes its handle back.
+    #[test]
+    fn a_second_connect_to_an_open_stream_is_refused() {
+        let mut streams = Streams::default();
+        let url = tls_url("mail.example.org", 993);
+        let first = streams.connect(&url, |_| false).unwrap();
+
+        let err = streams.connect(&url, |_| false).unwrap_err();
+        assert!(host_failure(&err).is_some(), "{err:?}");
+        assert_eq!(streams.connect(&url, |_| true).unwrap(), first);
+
+        streams.get(first).unwrap().link = Link::Gone;
+        assert_eq!(streams.connect(&url, |_| false).unwrap(), first);
+
+        let other = tls_url("smtp.example.org", 465);
+        assert_ne!(streams.connect(&other, |_| false).unwrap(), first);
     }
 
     /// A failure of the transport survives as the source of the coroutine's

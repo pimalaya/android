@@ -108,7 +108,8 @@ impl Redirects {
 ///
 /// A credential is an `Authorization` header, an IMAP `AUTHENTICATE` or
 /// `LOGIN`, an SMTP `AUTH`. Unencrypted is plain `http`, or `imap` and
-/// `smtp` not `upgraded` by STARTTLS; `tcp` (the DNS resolver's) passes.
+/// `smtp` not `upgraded` by STARTTLS; `tcp`, which names no protocol, is
+/// held to the three of them, a DNS resolver's bytes carrying none.
 pub fn refuse_cleartext_credential(
     url: &str,
     bytes: &[u8],
@@ -119,9 +120,10 @@ pub fn refuse_cleartext_credential(
         .map_or("", |(scheme, _)| scheme)
         .to_ascii_lowercase();
     let carries = match scheme.as_str() {
-        "http" => http_head(bytes).is_some_and(|head| head.iter().any(|line| authorization(line))),
+        "http" => http_credential(bytes),
         "imap" if !upgraded => lines(bytes).any(imap_credential),
-        "smtp" if !upgraded => lines(bytes).any(|line| starts_with_ignore_case(line, b"AUTH ")),
+        "smtp" if !upgraded => lines(bytes).any(smtp_credential),
+        "tcp" if !upgraded => http_credential(bytes) || signs_in(bytes),
         _ => false,
     };
 
@@ -130,6 +132,11 @@ pub fn refuse_cleartext_credential(
     }
 
     Ok(())
+}
+
+/// Whether `bytes` open an IMAP or an SMTP sign-in.
+pub fn signs_in(bytes: &[u8]) -> bool {
+    lines(bytes).any(|line| imap_credential(line) || smtp_credential(line))
 }
 
 /// The scheme, host and port of `url`, for an error to name.
@@ -247,6 +254,11 @@ fn http_head(bytes: &[u8]) -> Option<Vec<&[u8]>> {
     Some(lines.take_while(|line| !line.is_empty()).collect())
 }
 
+/// Whether `bytes` start with an HTTP request carrying `Authorization`.
+fn http_credential(bytes: &[u8]) -> bool {
+    http_head(bytes).is_some_and(|head| head.iter().any(|line| authorization(line)))
+}
+
 /// Whether one header line is `Authorization`.
 fn authorization(line: &[u8]) -> bool {
     starts_with_ignore_case(line, b"authorization:")
@@ -261,6 +273,11 @@ fn imap_credential(line: &[u8]) -> bool {
     words.next().is_some_and(|command| {
         command.eq_ignore_ascii_case(b"AUTHENTICATE") || command.eq_ignore_ascii_case(b"LOGIN")
     })
+}
+
+/// Whether an SMTP line is `AUTH` (RFC 4954 section 4).
+fn smtp_credential(line: &[u8]) -> bool {
+    starts_with_ignore_case(line, b"AUTH ")
 }
 
 /// The CRLF- or LF-separated lines of `bytes`, without their ends.

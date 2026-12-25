@@ -85,6 +85,26 @@ fn credentials_are_refused_an_unencrypted_connection() {
     assert!(refuse_cleartext_credential(smtp, b"EHLO localhost\r\n", false).is_ok());
 }
 
+/// A plain stream a connect opened names no protocol: it carries no
+/// credential of any until upgraded, and a resolver's query passes.
+#[test]
+fn a_plain_tcp_stream_carries_no_credential() {
+    let tcp = "tcp://mail.example.org:587";
+    let credentials: [&[u8]; 3] = [
+        b"GET / HTTP/1.1\r\nAuthorization: Bearer t\r\n\r\n",
+        b"A1 LOGIN jane secret\r\n",
+        b"AUTH XOAUTH2 dXNlcj1q\r\n",
+    ];
+
+    for bytes in credentials {
+        assert!(refuse_cleartext_credential(tcp, bytes, false).is_err());
+        assert!(refuse_cleartext_credential(tcp, bytes, true).is_ok());
+    }
+
+    let query = b"\x00\x1d\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05login\x03org\x00\x00\x0f\x00\x01";
+    assert!(refuse_cleartext_credential("tcp://192.0.2.53:53", query, false).is_ok());
+}
+
 /// Signing in is refused on a scheme unencrypted before the credential.
 #[test]
 fn signing_in_requires_tls() {

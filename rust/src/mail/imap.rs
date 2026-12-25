@@ -5,7 +5,10 @@
 //!
 //! The state outlives the call that opened it ([`ImapState`]), so a pass
 //! logs in once and every verb after it is a command: what makes a
-//! per-mailbox listing affordable.
+//! per-mailbox listing affordable. io-pim's endpoint over io-imap's
+//! binding opens, signs in and closes the connection; the verbs run their
+//! own commands on its session. One left out of step, or lost, is closed
+//! and opened again before the next command ([`ImapSession::ready`]).
 //!
 //! A delta is a QRESYNC `SELECT` from the `(UIDVALIDITY, HIGHESTMODSEQ)`
 //! checkpoint: the UIDs whose markers moved are read for their headers in
@@ -34,13 +37,14 @@ use std::{
 };
 
 use io_free::{
-    buffer::{Handle, HostBuffers, ReadBufferNone, ReadBuffers},
+    buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
     run::Run,
 };
 use io_imap::{
     client::{ImapBodyRun, ImapRun, ImapSession as ImapCommands, error::ImapClientError},
+    pim::ImapPimConfig,
     rfc3501::{
         append::ImapMessageAppendOptions,
         copy::{ImapCopyUid, ImapMessageCopyOptions},
@@ -55,11 +59,8 @@ use io_imap::{
     },
     rfc5256::sort::{ImapMessageSortError, ImapMessageSortOptions},
     rfc6851::r#move::ImapMessageMoveOptions,
-    sasl::{
-        auth_plain::{ImapAuthPlainError, ImapAuthPlainOptions, imap_auth_plain},
-        auth_xoauth2::{ImapAuthXoauth2Error, ImapAuthXoauth2Options, imap_auth_xoauth2},
-    },
     send::{IMAP_MAX_MESSAGE_LEN, ImapCommandOutput, ImapStatusError},
+    session::{ImapSessionOpenOptions, ImapSessionTransport},
     types::{
         IntoStatic,
         command::SelectParameter,
@@ -77,6 +78,7 @@ use io_imap::{
         sequence::SequenceSet,
     },
 };
+use io_pim::endpoint::{PimEndpoint, PimEndpointSession, PimMemo};
 use io_pimdir::summary::{
     PimdirSummary,
     mail::{PimdirMailSummary, derive_meta},
@@ -86,8 +88,8 @@ use log::{debug, warn};
 use url::Url;
 
 use crate::{
-    app::AppWithBuffers,
-    client::{Auth, Client, Host, trust::require_tls, url_user},
+    app::{AppWithBuffers, SessionStreams},
+    client::{Auth, Client, Host, trust::require_tls},
     error::{BridgeError, chain, host_failure},
     mail::{
         self, Mailbox as MailboxEntry,
@@ -99,7 +101,7 @@ use crate::{
         listing::{
             Floor, IMAP_PAGE, Listing, MailPage, MailRequest, Named, SENT_MARGIN_DAYS, Scope,
         },
-        source_path,
+        port, sasl, secret, source_path,
     },
 };
 
@@ -155,21 +157,13 @@ const HEADER_FIELDS: [&str; 9] = [
 /// without it would replay a greeting already answered, blocking until the
 /// read times out. No JNI reference: the JVM invalidates those on return.
 pub struct ImapState {
-    /// The octets read past the last answer, the next command's, and the
-    /// mark io-free sets on the stream when a command is cut off.
-    buffers: ReadBuffers,
-    /// The stream the commands run on, lost once one lost it.
-    ///
-    /// Its handle is the first stream each call's net module opens, so
-    /// every call finds it at `Handle(0)`, its mark included.
-    commands: ImapCommands,
-    url: String,
-    /// What the server says it can do, read once at authentication.
-    ///
-    /// The write verbs' fallbacks are not equivalent: COPY plus a marker
-    /// for MOVE (RFC 6851) is two commands and a half, and EXPUNGE without
-    /// UIDPLUS (RFC 4315) would take messages nobody here deleted.
-    capabilities: Vec<Capability<'static>>,
+    /// The connection's stream, the octets read past the last answer,
+    /// which are the next command's, and the mark io-free sets on it when
+    /// a command is cut off.
+    streams: SessionStreams,
+    /// The account's server and credential, and the session signed in,
+    /// none until it opens or once an opening failed.
+    endpoint: PimEndpoint<ImapPimConfig>,
     /// The mailbox selected on this connection, and how ([`Access`]).
     ///
     /// A run of commands on one mailbox selects once. Every path that
@@ -178,10 +172,6 @@ pub struct ImapState {
     /// What was read of the mailbox last examined, while it has not
     /// moved ([`Cache`]).
     cache: Option<Cache>,
-    /// Whether an answer was left part unread on the connection, or the
-    /// wire failed under it, which is then dropped and opened again before
-    /// its next command ([`Self::stale`]).
-    out_of_step: bool,
     /// Whether the server names no UID on a batched body's FETCH line, so
     /// bodies are read one message after another.
     alone: bool,
@@ -222,30 +212,69 @@ enum Access {
 }
 
 impl ImapState {
-    /// The state of a connection nothing has authenticated yet.
-    fn new(url: &Url) -> Self {
-        Self {
-            buffers: ReadBuffers::new(READ_BUFFER_SIZE, 2 * IMAP_MAX_MESSAGE_LEN),
-            commands: ImapCommands::new(Handle(0)),
-            url: url.to_string(),
-            capabilities: Vec::new(),
+    /// The state of an account whose connection nothing opened yet.
+    ///
+    /// AUTHENTICATE PLAIN for a password: LOGIN would be a second code path for
+    /// no provider this app onboards. A token takes XOAUTH2 as the user the URL
+    /// names, which Google and Microsoft accept, the latter nothing else.
+    fn new(url: &Url, auth: &Auth) -> Result<Self, BridgeError> {
+        // NOTE: the bridge speaks no IMAP STARTTLS, so a plain imap:// URL
+        // could only ever sign in in clear.
+        require_tls(url.as_str())?;
+
+        let config = ImapPimConfig {
+            transport: ImapSessionTransport::Tls {
+                host: url.host_str().unwrap_or_default().to_string(),
+                port: port(url),
+            },
+            session: ImapSessionOpenOptions {
+                sasl_ir: Some(false),
+                ..Default::default()
+            },
+            sasl: Some(sasl(url, auth)?),
+            sort_fallback: None,
+        };
+
+        Ok(Self {
+            streams: SessionStreams::new(READ_BUFFER_SIZE, 2 * IMAP_MAX_MESSAGE_LEN),
+            endpoint: PimEndpoint::new(config, Some(secret(auth))),
             selected: None,
             cache: None,
-            out_of_step: false,
             alone: false,
+        })
+    }
+
+    /// Whether the connection must open before its next command: none is
+    /// signed in, a command lost it, or an answer was left part unread on
+    /// it, its stream marked in the read buffers.
+    fn stale(&self) -> bool {
+        self.endpoint
+            .session()
+            .is_none_or(|session| session.is_lost() || self.streams.out_of_step(session.handle))
+    }
+
+    /// Leaves the connection out of step, an answer part unread on it or
+    /// its wire failed: closed, then opened again, before its next command.
+    fn leave_out_of_step(&mut self) {
+        if let Some(session) = self.endpoint.session() {
+            self.streams.mark_out_of_step(session.handle);
         }
     }
 
-    /// Whether the connection must open again before its next command: an
-    /// answer left part unread or a failed wire ([`Self::out_of_step`]), or
-    /// a command cut off on it, its stream marked in the read buffers.
-    fn stale(&self) -> bool {
-        self.out_of_step || self.buffers.out_of_step(self.commands.handle)
+    /// What the server says it can do, read once at authentication, nothing
+    /// without a session.
+    ///
+    /// The write verbs' fallbacks are not equivalent: COPY plus a marker
+    /// for MOVE (RFC 6851) is two commands and a half, and EXPUNGE without
+    /// UIDPLUS (RFC 4315) would take messages nobody here deleted.
+    fn capabilities(&self) -> &[Capability<'static>] {
+        let session = self.endpoint.session();
+        session.map_or(&[], |session| &session.capability)
     }
 
     /// Whether the server expunges one message alone ([`disposal`]).
     pub fn expunges_one(&self) -> bool {
-        disposal(&self.capabilities) == Disposal::Expunge
+        disposal(self.capabilities()) == Disposal::Expunge
     }
 
     /// Keeps what was read of `mailbox` while its EXAMINE says it has not
@@ -262,18 +291,9 @@ impl ImapState {
             .filter(|cache| cache.mailbox == mailbox && cache.validity == validity)
     }
 
-    /// The state of the connection opened again on `url`: nothing signed
-    /// in, selected nor cached, its read buffers built anew, and whether
-    /// bodies are read one message after another ([`Self::alone`]) kept.
-    fn reopened(&self, url: &Url) -> Self {
-        let mut state = Self::new(url);
-        state.alone = self.alone;
-        state
-    }
-
     /// Whether the server advertises SORT (RFC 5256).
     fn sorts(&self) -> bool {
-        self.capabilities
+        self.capabilities()
             .iter()
             .any(|capability| matches!(capability, Capability::Sort(_)))
     }
@@ -320,63 +340,84 @@ fn observe(cache: &mut Option<Cache>, mailbox: &str, data: &ExamineData) {
 pub struct ImapSession<'a, H> {
     client: &'a mut Client<H>,
     state: &'a mut ImapState,
-    /// The credential the connection signs in with again once out of
-    /// step ([`Self::reopen`]), none for a session that cannot.
-    auth: Option<Auth<'a>>,
 }
 
 impl<'a, H: Host> ImapSession<'a, H> {
-    /// Binds a held session to the call that is about to use it.
-    pub fn bind(client: &'a mut Client<H>, state: &'a mut ImapState) -> Self {
-        Self {
-            client,
-            state,
-            auth: None,
-        }
-    }
-
-    /// [`Self::bind`], signing in with `auth` whenever the connection
-    /// opens again: first of all when an answer was left part unread on
-    /// it or a command cut off ([`ImapState::stale`]), so no command reads
-    /// another's lines.
+    /// Binds a held session to the call that is about to use it, signed in
+    /// ([`Self::ready`]).
     pub fn signed(
         client: &'a mut Client<H>,
         state: &'a mut ImapState,
-        auth: Auth<'a>,
     ) -> Result<Self, BridgeError> {
-        let mut session = Self {
-            client,
-            state,
-            auth: Some(auth),
-        };
-        if session.state.stale() {
-            session.reopen()?;
-        }
+        let mut session = Self { client, state };
+        session.ready()?;
         Ok(session)
     }
 
-    /// Drops the connection, an answer left part unread on it, and opens
-    /// it again signed in, nothing selected, its read buffers built anew;
-    /// with no credential to sign in with, the next [`Self::signed`] does.
-    fn reopen(&mut self) -> Result<(), BridgeError> {
-        debug!("imap connection out of step, opening it again");
-        self.client.reset(&self.state.url);
-        let url = Url::parse(&self.state.url).map_err(|err| err.to_string())?;
-        *self.state = self.state.reopened(&url);
-
-        let Some(auth) = self.auth else {
-            self.state.out_of_step = true;
-            return Err("The IMAP connection left an answer unread, it opens again".into());
-        };
-        let connected = self.connect(&auth);
-        if connected.is_err() {
-            self.state.out_of_step = true;
+    /// Opens the connection signed in, unless the one kept can take a
+    /// command ([`ImapState::stale`]), which is closed first otherwise: no
+    /// command reads another's lines. Nothing is selected nor cached on
+    /// the new one, and QRESYNC is enabled again.
+    fn ready(&mut self) -> Result<(), BridgeError> {
+        if !self.state.stale() {
+            return Ok(());
         }
-        connected
+
+        self.state.selected = None;
+        self.state.cache = None;
+
+        let ImapState {
+            streams, endpoint, ..
+        } = &mut *self.state;
+        let mut memo = PimMemo::new();
+
+        let opened = self.client.session_app(streams, |app| {
+            if endpoint.is_open() {
+                debug!("imap connection out of step, opening it again");
+                if let Err(err) = app.run(|io| endpoint.close(io)) {
+                    debug!("imap connection not closed cleanly: {err}");
+                }
+            }
+            app.run(|io| endpoint.open(io, &mut memo))
+        });
+        opened.map_err(|err| self.state.streams.opening_failure(&err))?;
+
+        self.enable_qresync();
+        Ok(())
     }
 
-    /// Runs a command to completion on the catalogue, over the [`Client`]'s
-    /// stream for this URL, its failure read as its chain of messages.
+    /// Enables QRESYNC where the server advertises it, forgetting the
+    /// capability otherwise.
+    ///
+    /// RFC 7162 section 3.1 requires ENABLE before a SELECT may carry
+    /// QRESYNC (else `BAD invalid select modifier`), once per connection. A
+    /// refused one costs only the incremental round: every listing after
+    /// takes the full round directly.
+    fn enable_qresync(&mut self) {
+        if !self.supports_qresync() {
+            return;
+        }
+
+        let enabled = Vec1::try_from(vec![
+            CapabilityEnable::CondStore,
+            CapabilityEnable::from(
+                Atom::try_from("QRESYNC").expect("`QRESYNC` is a valid IMAP atom"),
+            ),
+        ])
+        .expect("two capabilities are not none");
+
+        let enabled = self.run(|app, imap| app.imap_extension_enable(imap, enabled));
+        if !qresync_kept(enabled) {
+            debug!("QRESYNC not named enabled, enumerating whole");
+            if let Some(session) = self.state.endpoint.session_mut() {
+                let capabilities = &mut session.capability;
+                capabilities.retain(|capability| capability != &Capability::QResync);
+            }
+        }
+    }
+
+    /// Runs a command to completion on the connection, its failure read as
+    /// its chain of messages.
     fn run<T, E>(
         &mut self,
         command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut ImapCommands) -> Result<T, E>,
@@ -401,15 +442,13 @@ impl<'a, H: Host> ImapSession<'a, H> {
     where
         E: Error + AnswerFailure + 'static,
     {
-        if self.state.stale() {
-            self.reopen()?;
-        }
+        self.ready()?;
 
-        let output = self.on_app(None, command);
+        let output = self.on_app(None, command)?;
 
         if let Err(err) = &output {
             if leaves_out_of_step(err) {
-                self.state.out_of_step = true;
+                self.state.leave_out_of_step();
             }
             if let Some(wire) = host_failure(err) {
                 return Err(wire.clone());
@@ -434,10 +473,9 @@ impl<'a, H: Host> ImapSession<'a, H> {
         })
     }
 
-    /// Runs `command` on a catalogue over the [`Client`] and the state that
-    /// outlives the call: the session's read buffers, borrowed, and its
-    /// stream, opened on its URL; bodies written into `files`, which a
-    /// batch alone hands.
+    /// Runs `command` on a catalogue over the [`Client`] and the session's
+    /// streams, on the connection signed in; bodies written into `files`,
+    /// which a batch alone hands.
     ///
     /// Nothing of the session moves into the `App`: a panic cutting the
     /// command off marks the stream out of step in the session's buffers,
@@ -446,113 +484,29 @@ impl<'a, H: Host> ImapSession<'a, H> {
         &mut self,
         files: Option<&mut BodyFiles>,
         command: impl FnOnce(&mut AppWithBuffers<'_, '_>, &mut ImapCommands) -> T,
-    ) -> T {
+    ) -> Result<T, BridgeError> {
         let ImapState {
-            buffers,
-            commands,
-            url,
-            ..
+            streams, endpoint, ..
         } = &mut *self.state;
+        let session = endpoint.session_mut().ok_or("No IMAP session open")?;
 
-        self.client.app(|app| {
+        Ok(self.client.session_app(streams, |app| {
             if let Some(files) = &files {
                 app.modules.body.sink.dir = files.dir.clone();
             }
-            commands.handle = app.modules.net.open(url, false);
 
-            let output = command(&mut app.with_buffers(buffers), commands);
+            let output = command(app, session);
 
             if let Some(files) = files {
                 *files = mem::take(&mut app.modules.body.sink);
             }
             output
-        })
-    }
-
-    /// Consumes the greeting, then authenticates.
-    ///
-    /// AUTHENTICATE PLAIN for a password: LOGIN would be a second code path for
-    /// no provider this app onboards. A token takes XOAUTH2 as the user the URL
-    /// names, which Google and Microsoft accept, the latter nothing else.
-    pub fn connect(&mut self, auth: &Auth) -> Result<(), BridgeError> {
-        // NOTE: the bridge speaks no IMAP STARTTLS, so a plain imap:// URL
-        // could only ever sign in in clear.
-        require_tls(&self.state.url)?;
-
-        self.run(|app, imap| app.imap_greeting_get(imap))?;
-
-        self.state.capabilities = match *auth {
-            Auth::Bearer(token) => {
-                let user = url_user(&self.state.url)?;
-                // NOTE: a refused token is the 401 of the HTTP backends,
-                // which is what the caller renews an access token on, an
-                // hour being all a provider's token lasts.
-                let options = ImapAuthXoauth2Options {
-                    initial_request: false,
-                    ensure_capabilities: true,
-                    auto_id: None,
-                };
-                self.run(|app, imap| {
-                    let at = imap.handle;
-                    app.run(|io| imap_auth_xoauth2(io, at, &user, token, options))
-                })
-                .map_err(|err| BridgeError {
-                    message: err.message,
-                    status: Some(401),
-                    ..Default::default()
-                })?
-            }
-            Auth::Basic { login, password } => {
-                // NOTE: past the greeting, a failed login is the server
-                // refusing the password, reported as the 401 of the HTTP
-                // backends so the setup can say which domain refused it.
-                let options = ImapAuthPlainOptions {
-                    initial_request: false,
-                    ensure_capabilities: true,
-                    auto_id: None,
-                };
-                self.run(|app, imap| {
-                    let at = imap.handle;
-                    app.run(|io| imap_auth_plain(io, at, None, login, password, options))
-                })
-                .map_err(|err| BridgeError {
-                    message: err.message,
-                    status: Some(401),
-                    ..Default::default()
-                })?
-            }
-        };
-
-        // NOTE: RFC 7162 section 3.1 requires ENABLE before a SELECT may
-        // carry QRESYNC (else `BAD invalid select modifier`). Sent once,
-        // here: ENABLE is a property of the connection, which lasts the pass.
-        if self.supports_qresync() {
-            let enabled = Vec1::try_from(vec![
-                CapabilityEnable::CondStore,
-                CapabilityEnable::from(
-                    Atom::try_from("QRESYNC").expect("`QRESYNC` is a valid IMAP atom"),
-                ),
-            ])
-            .expect("two capabilities are not none");
-
-            // NOTE: a refused ENABLE costs only the incremental round, so
-            // the capability is forgotten rather than the connection failed,
-            // and every listing after takes the full round directly.
-            let enabled = self.run(|app, imap| app.imap_extension_enable(imap, enabled));
-            if !qresync_kept(enabled) {
-                debug!("QRESYNC not named enabled, enumerating whole");
-                self.state
-                    .capabilities
-                    .retain(|capability| capability != &Capability::QResync);
-            }
-        }
-
-        Ok(())
+        }))
     }
 
     /// Whether the server advertises QRESYNC (RFC 7162).
     fn supports_qresync(&self) -> bool {
-        self.state.capabilities.contains(&Capability::QResync)
+        self.state.capabilities().contains(&Capability::QResync)
     }
 
     /// LIST, as `(name, attributes)` pairs, the unselectable ones out.
@@ -1032,7 +986,7 @@ impl<H: Host> ImapSession<'_, H> {
     /// is read one message at a time, one the server fails to hand left out.
     /// A batch failing with its answer part unread (a body over its bound,
     /// a FETCH line naming no UID) opens the connection again first
-    /// ([`Self::reopen`]); one naming no UID reads every batch after it one
+    /// ([`Self::ready`]); one naming no UID reads every batch after it one
     /// message at a time.
     pub fn fetch_sources(
         &mut self,
@@ -1076,7 +1030,7 @@ impl<H: Host> ImapSession<'_, H> {
                 Ok(()) => None,
                 Err(Refusal::Refused(err)) => Some(err),
                 Err(Refusal::OutOfStep(err)) => {
-                    self.reopen()?;
+                    self.ready()?;
                     Some(err)
                 }
                 Err(Refusal::Failed(err)) => return Err(err),
@@ -1146,15 +1100,17 @@ impl<H: Host> ImapSession<'_, H> {
         let mut files = BodyFiles::new(dir.to_path_buf());
         let batched = self.on_app(Some(&mut files), |app, imap| {
             app.imap_message_fetch_stream_batch(imap, set, opts)
-        });
+        })?;
         written.append(&mut files.written);
 
         let Err(err) = batched else {
             return Ok(());
         };
         let (refusal, alone) = refusal_of(&err);
+        if !matches!(refusal, Refusal::Refused(_)) {
+            self.state.leave_out_of_step();
+        }
         if let Refusal::Failed(_) = refusal {
-            self.state.out_of_step = true;
             return Err(refusal);
         }
         files.discard();
@@ -1307,7 +1263,7 @@ impl<H: Host> ImapSession<'_, H> {
         uid: &str,
         target: &str,
     ) -> Result<Option<String>, BridgeError> {
-        let copied = match relocation(&self.state.capabilities) {
+        let copied = match relocation(self.state.capabilities()) {
             Relocation::Move => {
                 self.select(mailbox)?;
                 let (set, into) = (uids(uid)?, mailbox_name(target)?);
@@ -1324,7 +1280,7 @@ impl<H: Host> ImapSession<'_, H> {
                     set: uids(uid)?,
                     target: target.to_string(),
                     into: mailbox_name(target)?,
-                    disposal: disposal(&self.state.capabilities),
+                    disposal: disposal(self.state.capabilities()),
                 };
                 self.relocate_by_copy(relocate)?
             }
@@ -1340,9 +1296,7 @@ impl<H: Host> ImapSession<'_, H> {
         &mut self,
         relocate: ImapRelocate,
     ) -> Result<Option<ImapCopyUid>, BridgeError> {
-        if self.state.stale() {
-            self.reopen()?;
-        }
+        self.ready()?;
 
         let mut selected = self.state.selected.take();
         let mut cache = self.state.cache.take();
@@ -1356,9 +1310,11 @@ impl<H: Host> ImapSession<'_, H> {
         self.state.selected = selected;
         self.state.cache = cache;
 
-        relocated.map_err(|err| {
+        relocated?.map_err(|err| {
             let (err, out_of_step) = err.bridge();
-            self.state.out_of_step |= out_of_step;
+            if out_of_step {
+                self.state.leave_out_of_step();
+            }
             err
         })
     }
@@ -1436,7 +1392,7 @@ impl<H: Host> ImapSession<'_, H> {
             })
         })?;
 
-        if disposal(&self.state.capabilities) == Disposal::Expunge {
+        if disposal(self.state.capabilities()) == Disposal::Expunge {
             let set = uids(uid)?;
             self.write(|app, imap| app.imap_message_expunge_uid(imap, set))?;
         }
@@ -1894,19 +1850,6 @@ impl AnswerFailure for ImapClientError {
     }
 }
 
-impl AnswerFailure for ImapAuthPlainError {
-    fn left_unread(&self) -> bool {
-        !matches!(self, Self::Command(err) if err.status().is_some())
-    }
-}
-
-impl AnswerFailure for ImapAuthXoauth2Error {
-    fn left_unread(&self) -> bool {
-        !matches!(self, Self::NoWithError { .. })
-            && !matches!(self, Self::Command(err) if err.status().is_some())
-    }
-}
-
 /// The failure of a write's command, read for the `NO` it answered.
 trait WriteFailure {
     /// The `NO` completion the server answered, none for another failure.
@@ -2127,8 +2070,8 @@ pub fn open<H: Host>(
     url: &Url,
     auth: &Auth,
 ) -> Result<ImapState, BridgeError> {
-    let mut state = ImapState::new(url);
-    ImapSession::bind(client, &mut state).connect(auth)?;
+    let mut state = ImapState::new(url, auth)?;
+    ImapSession::signed(client, &mut state)?;
 
     Ok(state)
 }

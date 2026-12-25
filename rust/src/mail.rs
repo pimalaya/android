@@ -24,16 +24,53 @@ pub mod msgraph;
 pub mod read;
 pub mod session;
 pub mod smtp;
+#[cfg(test)]
+mod wire;
 
 use std::path::{Path, PathBuf};
 
+use io_pim::sasl::PimSasl;
 use mime::{
     header::marker::MESSAGE_ID,
     tree::{cst::MimeCst, parse::MimeParseOptions},
 };
+use pimalaya_config::secret::Secret;
 use serde::Serialize;
+use url::Url;
 
-use crate::error::BridgeError;
+use crate::{
+    client::{Auth, url_user},
+    error::BridgeError,
+};
+
+/// How `auth` signs in to the mail server at `url`: PLAIN for a password,
+/// XOAUTH2 for a token as the user the URL names.
+fn sasl(url: &Url, auth: &Auth) -> Result<PimSasl, BridgeError> {
+    Ok(match *auth {
+        Auth::Basic { login, .. } => PimSasl::Plain {
+            authzid: None,
+            authcid: login.to_string(),
+        },
+        Auth::Bearer(_) => PimSasl::Xoauth2(url_user(url.as_str())?),
+    })
+}
+
+/// The password or token of `auth`, as an endpoint keeps it.
+fn secret(auth: &Auth) -> Secret {
+    Secret::Raw(auth.secret().to_string().into())
+}
+
+/// The port of `url`, its scheme's own when it names none, as the app's
+/// transport reads it.
+fn port(url: &Url) -> u16 {
+    let scheme = match url.scheme() {
+        "imaps" => 993,
+        "smtps" => 465,
+        "smtp" => 587,
+        _ => 443,
+    };
+    url.port().unwrap_or(scheme)
+}
 
 /// A message's `Message-ID`, its angle brackets taken off, read from its
 /// header alone; [`None`] when it carries none.

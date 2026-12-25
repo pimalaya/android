@@ -17,6 +17,8 @@ pub mod http;
 pub mod jmap;
 pub mod msgraph;
 pub mod net;
+#[cfg(test)]
+pub mod script;
 pub mod throttle;
 pub mod trust;
 pub mod webdav;

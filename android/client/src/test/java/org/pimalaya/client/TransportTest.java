@@ -284,7 +284,21 @@ public class TransportTest {
         assertFalse(
                 "a body chunk is no head",
                 Transport.cleartextCredential("http", bytes("Authorization: in a body\r\n")));
-        assertFalse(Transport.cleartextCredential("tcp", bytes("AUTH x\r\n")));
+    }
+
+    /** A plain TCP stream names no protocol: it carries none's credential. */
+    @Test
+    public void aPlainTcpStreamCarriesNoCredential() {
+        assertTrue(
+                Transport.cleartextCredential(
+                        "tcp", bytes("GET / HTTP/1.1\r\nAuthorization: Basic eA==\r\n\r\n")));
+        assertTrue(Transport.cleartextCredential("tcp", bytes("A1 AUTHENTICATE PLAIN\r\n")));
+        assertTrue(Transport.cleartextCredential("tcp", bytes("A1 LOGIN jane secret\r\n")));
+        assertTrue(Transport.cleartextCredential("tcp", bytes("AUTH PLAIN AGphbmUAcw==\r\n")));
+        assertFalse(Transport.cleartextCredential("tcp", bytes("EHLO localhost\r\nSTARTTLS\r\n")));
+        assertFalse(
+                "a DNS query",
+                Transport.cleartextCredential("tcp", new byte[] {0, 2, (byte) 0xab, 0x0a}));
     }
 
     /** A host java.net.URI cannot parse is a typed failure, not a crash. */

@@ -223,8 +223,8 @@ impl MailSession {
     }
 
     /// The IMAP session bound to the call about to use it, opened again
-    /// first where a call before left an answer part unread on it
-    /// ([`imap::ImapSession::signed`]).
+    /// first where a call before lost it or left an answer part unread on
+    /// it ([`imap::ImapSession::signed`]).
     ///
     /// Refuses an HTTP session rather than opening a second connection
     /// behind the caller's back: a verb reaching for this there has not
@@ -233,9 +233,8 @@ impl MailSession {
         &'a mut self,
         client: &'a mut Client<H>,
     ) -> Result<imap::ImapSession<'a, H>, BridgeError> {
-        let auth = self.account.account().auth;
         match &mut self.kind {
-            MailKind::Imap(state) => imap::ImapSession::signed(client, state, auth),
+            MailKind::Imap(state) => imap::ImapSession::signed(client, state),
             MailKind::Jmap(_) | MailKind::Graph(_) | MailKind::Gmail(_) => {
                 Err("This account speaks HTTP, which has no IMAP session".into())
             }
