@@ -171,6 +171,20 @@ final class E2eDevice {
     }
 
     /**
+     * The first listing of a mailbox, as ticking it in the filter runs it.
+     *
+     * <p>Its newest headers, its frontier at what they reached.
+     */
+    Exception tick(String email, String collection) {
+        AccountEntry account = account(email);
+        try (MailSession session = passes.openMail(account)) {
+            return passes.firstOf(account, session, collection);
+        } catch (Exception opened) {
+            return opened;
+        }
+    }
+
+    /**
      * One mail pass over the account as {@code syncMail} asks for it.
      *
      * <p>Scoped as the filter scopes one: the roster listed whole, these

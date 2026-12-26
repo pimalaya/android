@@ -72,11 +72,14 @@ public class E2eMailListTest extends E2eCase {
                 phone.message(collection, subject("mixed")).hasAttachment);
 
         // NOTE: last, so a backend still stepping from the store reports
-        // everything above first.
-        for (MailStore.StoredMessage message : phone.messages(collection, tag)) {
-            assertTrue(
-                    "the first step brought it whole: " + message.subject,
-                    phone.mail.holdsBody(message));
+        // everything above first. Off Gmail the first step takes the inbox
+        // alone: the pass listed this mailbox, headers only.
+        if (target.service.equals("gmail")) {
+            for (MailStore.StoredMessage message : phone.messages(collection, tag)) {
+                assertTrue(
+                        "the first step brought it whole: " + message.subject,
+                        phone.mail.holdsBody(message));
+            }
         }
     }
 

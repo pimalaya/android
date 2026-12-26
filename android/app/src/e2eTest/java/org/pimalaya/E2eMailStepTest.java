@@ -48,18 +48,24 @@ public class E2eMailStepTest extends E2eCase {
         String collection = phone.collection(address, mailbox);
         String accountId = phone.mail.accountIdOf(address);
         int first = phone.messages(collection, tag).size();
-        String floor = MailWindow.since(phone.context, accountId);
-        assertNotNull("a frontier left", floor);
-        if (target.service.equals("imap")) {
-            // NOTE: off Gmail the first step takes the mailboxes the filter
-            // ticks, the inbox alone to begin with: the scratch mailbox is
-            // left to its own step, from its own frontier.
-            assertEquals("the scratch mailbox is not ticked", 0, first);
-        } else {
-            // NOTE: Gmail and JMAP step the account, newest first wherever
-            // filed, so other mailboxes' newer mail takes part of the step:
-            // no lower bound holds for the scratch mailbox.
+        if (target.service.equals("gmail")) {
+            // NOTE: Gmail steps the account, newest first wherever filed, so
+            // other mailboxes' newer mail takes part of the step: no lower
+            // bound holds for the scratch mailbox.
+            assertNotNull("a frontier left", MailWindow.since(phone.context, accountId));
             assertTrue("the first step stops short of " + SEEDED + ": " + first, first < SEEDED);
+        } else {
+            // NOTE: off Gmail the first step takes the mailboxes the filter
+            // ticks, the inbox alone to begin with, and leaves no frontier
+            // when it holds that inbox whole: the scratch mailbox takes its
+            // own once ticked.
+            assertEquals("the scratch mailbox is not ticked", 0, first);
+            tick(phone, collection);
+            int ticked = phone.messages(collection, tag).size();
+            assertTrue("its newest alone are listed: " + ticked, ticked > 0 && ticked < SEEDED);
+            assertNotNull(
+                    "a frontier of its own",
+                    MailWindow.since(phone.context, accountId, collection));
         }
 
         // NOTE: the view filtered to the scratch mailbox steps it alone.

@@ -257,6 +257,23 @@ public abstract class E2eCase {
         }
     }
 
+    /**
+     * Ticks a mailbox the first step left out, which must not fail.
+     *
+     * <p>Off Gmail a first step takes the inbox alone; a Gmail one takes
+     * every label but the trash and the spam, so there is nothing to tick.
+     */
+    protected void tick(E2eDevice device, String collection) {
+        if (target.service.equals("gmail")) {
+            return;
+        }
+        Exception failure = device.tick(address, collection);
+        if (failure != null) {
+            throw new AssertionError(
+                    "the first listing failed: " + failure.getMessage(), failure);
+        }
+    }
+
     /** One pass over some collections of a device's account; must not fail. */
     protected void pass(E2eDevice device, String... collections) {
         SyncPasses.MailPass pass = device.sync(address, List.of(collections));

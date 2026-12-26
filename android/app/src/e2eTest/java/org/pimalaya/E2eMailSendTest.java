@@ -119,7 +119,8 @@ public class E2eMailSendTest extends E2eCase {
         connected();
         String collection = phone.collection(address, mailbox);
         String outbox = phone.outbox(address);
-        assertNotNull("the first step listed the scratch mailbox", phone.message(collection, subject("before")));
+        tick(phone, collection);
+        assertNotNull("listed on Wi-Fi", phone.message(collection, subject("before")));
 
         fixture.seed(mailbox, message("after"));
         E2eDevice.network(RuntimeEnvironment.getApplication(), E2eDevice.Network.MOBILE);
