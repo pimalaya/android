@@ -49,7 +49,8 @@ use io_free::{
     vocab::{Fallible, Request, Yields},
 };
 use io_net::{
-    NetAnswer, NetClose, NetError, NetIo, NetOpenIo, NetRead, NetSlot, NetWrite, NetYield,
+    NetAnswer, NetClose, NetError, NetIo, NetOpenIo, NetRead, NetSlot, NetTimeoutRefused, NetWrite,
+    NetYield,
     connect::{NetConnect, NetConnectTo, NetEndpoint, NetOpen, NetProfile},
     datagram::{DatagramIo, NetBind, NetSendTo},
     tls::{NetTlsAccept, NetTlsUpgrade, NetTlsUpgradeParams},
@@ -570,7 +571,7 @@ fn upgrade_refusal(url: &str, params: &NetTlsUpgradeParams) -> Option<NetError> 
 /// Why a read is refused before the transport is asked: a deadline of its
 /// own, a zero one included, as the transport reads under its own alone.
 fn read_refusal(timeout: Option<Duration>) -> Option<NetError> {
-    timeout.map(|_| failed("The transport reads under its own deadline only"))
+    timeout.map(|_| NetError::failed(NetTimeoutRefused))
 }
 
 impl<'a> app::Module<'a> for NetStreams<'a> {
@@ -712,7 +713,7 @@ mod tests {
 
     use io_free::buffer::Handle;
     use io_net::{
-        NetError,
+        NetError, NetTimeoutRefused,
         connect::{NetConnectTo, NetEndpoint, NetProfile},
         tls::NetTlsUpgradeParams,
     };
@@ -730,13 +731,17 @@ mod tests {
     const HTTPS: &str = "https://example.org/";
 
     /// A read asking a deadline of its own, a zero one included, is refused
-    /// before the transport is read; one asking none is let through.
+    /// before the transport is read, as io-net has a host say it; one asking
+    /// none is let through.
     #[test]
     fn a_read_asking_a_timeout_is_refused_unread() {
-        let err = read_refusal(Some(Duration::ZERO)).expect("refused");
+        for timeout in [Duration::ZERO, Duration::from_secs(5)] {
+            let Some(NetError::Failed(err)) = read_refusal(Some(timeout)) else {
+                panic!("a read asking {timeout:?} is let through");
+            };
+            assert!(err.is::<NetTimeoutRefused>(), "{err:?}");
+        }
 
-        assert!(host_failure(&err).is_some(), "{err:?}");
-        assert!(read_refusal(Some(Duration::from_secs(5))).is_some());
         assert!(read_refusal(None).is_none());
     }
 

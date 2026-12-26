@@ -59,12 +59,17 @@ The bridge SHALL ask the transport for at most the free space of the stream's re
 - THEN the answer is read to its end, no octet lost and the read buffer never full
 
 ### Requirement: A read waits on the transport's deadlines alone
-The transport SHALL give up connecting after 10 s and reading after 30 s of silence, and the bridge SHALL refuse a read asking a deadline of its own, a zero one included, without reading the transport. A coroutine needing a bounded or a zero-timeout read (IMAP IDLE, a push channel, a peek at bytes not yet sent) SHALL NOT be run on Android until the transport offers one.
+The transport SHALL give up connecting after 10 s and reading after 30 s of silence, and the bridge SHALL refuse a read asking a deadline of its own, a zero one included, without reading the transport, the refusal being io-net's `NetTimeoutRefused`. A coroutine that then reads without a deadline (the closing of an IMAP or an SMTP session) SHALL wait under the transport's own. A coroutine needing a bounded or a zero-timeout read (IMAP IDLE, a push channel, a peek at bytes not yet sent) SHALL NOT be run on Android until the transport offers one.
 
 #### Scenario: A coroutine asks for a read deadline
 - GIVEN a coroutine reading with a timeout of its own
 - WHEN the bridge serves the read
-- THEN the read fails at once and the transport is not read
+- THEN the read fails at once with `NetTimeoutRefused` and the transport is not read
+
+#### Scenario: A session closed
+- GIVEN an SMTP session whose message the server took
+- WHEN it is closed
+- THEN `QUIT` is written and its reply read under the transport's deadline, and a connection lost meanwhile leaves the message sent
 
 ### Requirement: A server-named href stays on the server
 A principal or home set a DAV server names SHALL be used only on the origin that named it, or over https on a sibling host under the same site, a generic second level (`co.uk`) being no site.
