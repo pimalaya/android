@@ -37,6 +37,7 @@ use crate::{
     calendar::{
         PRODID, child, child_mut, cst_of, decoded,
         edit::{date_prop, prop, remove_named},
+        expand::STEPS,
         line, line_mut, raw_value,
         read::{organizes, user_address},
         scheduled,
@@ -61,10 +62,6 @@ const LISTED_MAX: usize = 1000;
 /// How many periods of its frequency the provider's expansion walks
 /// before it gives up.
 const PERIODS_MAX: i64 = 2000;
-
-/// How many instances a list walks at most, so a `FREQ=SECONDLY` rule
-/// started years ago costs a bounded walk.
-const WALK_MAX: usize = 200_000;
 
 /// One date or date-time of the view: civil, with what it is relative
 /// to, as [`EventTime`] carries it.
@@ -703,14 +700,15 @@ fn instances(
     }
 
     let until = IcalRecurDateTime::from_seconds(now.seconds() + LISTED_AHEAD);
-    let walk = match zones.find(&start.tzid) {
+    let mut walk = match zones.find(&start.tzid) {
         Some(zone) if start.kind == EventTimeKind::Zoned => set.expand_in_zone(zone),
         _ => set.expand(),
     };
 
     let mut past = VecDeque::new();
     let mut future = Vec::new();
-    for occurrence in walk.take(WALK_MAX) {
+    let mut steps = STEPS;
+    while let Some(occurrence) = walk.next_within(&mut steps) {
         if occurrence.id >= until && occurrence.start >= until {
             break;
         }
@@ -2544,6 +2542,19 @@ mod tests {
             !view(&monthly).listed,
             "plain weekdays the provider expands"
         );
+    }
+
+    #[test]
+    fn a_series_removing_its_every_instance_lists_none() {
+        let ical = object(
+            "BEGIN:VEVENT\r\nUID:l\r\nDTSTART:20261001T090000Z\r\nDURATION:PT1H\r\n\
+             RRULE:FREQ=MINUTELY\r\nEXRULE:FREQ=MINUTELY\r\nEND:VEVENT\r\n",
+        );
+
+        let event = view(&ical);
+
+        assert!(event.listed);
+        assert!(event.master.unwrap().rdates.unwrap().is_empty());
     }
 
     #[test]

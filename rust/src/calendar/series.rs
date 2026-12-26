@@ -8,6 +8,8 @@
 //! following is a split, as many servers refuse `RANGE=THISANDFUTURE`:
 //! an `UNTIL` ends the series, a fresh `UID` carries the rest on.
 
+use std::iter;
+
 use ical::{
     component::IcalComponent,
     prop::{IcalProp, IcalPropKind, IcalPropName},
@@ -33,7 +35,7 @@ use crate::{
             DateEdit, EventEdit, EventScope, date_prop, define_zone, patch, prop, remove_named,
             touch,
         },
-        expand::MAX_WALKED,
+        expand::STEPS,
         has, line, line_mut, scheduled, text,
         zone::{EventTime, EventTimeKind, Zones, stamp},
     },
@@ -42,6 +44,10 @@ use crate::{
 
 /// Seconds in a day.
 const DAY: i64 = 86_400;
+
+/// How many occurrences of a `COUNT` a split counts at most, the others
+/// being left to the series that follows.
+const COUNTED_MAX: usize = 200_000;
 
 /// The recurrence set of one series and the overrides it holds, each
 /// by the identity it replaces, every time told on the series' clock.
@@ -78,12 +84,12 @@ pub fn set_of<'c>(
         }
     };
 
-    let mut set = IcalRecurSet::of_component_in(master, &zones.0);
+    let mut set = IcalRecurSet::of_component_in(master, &zones.all);
     let mut replaced = Vec::new();
     for over in overrides {
         // NOTE: one by one rather than through `with_override_in`, which
         // keeps no trace of which component replaced which identity.
-        let Some(entry) = IcalRecurOverride::of_component(over, &set.zone, &zones.0) else {
+        let Some(entry) = IcalRecurOverride::of_component(over, &set.zone, &zones.all) else {
             continue;
         };
         set.overrides.push(entry);
@@ -489,11 +495,12 @@ impl Series {
                 if let Some(zone) = zone {
                     walk = walk.in_zone(zone.clone());
                 }
-                let before = walk
+                let mut steps = STEPS;
+                let before = iter::from_fn(|| walk.next_within(&mut steps))
                     .take_while(|moment| *moment < id)
-                    // NOTE: a COUNT runs to u32::MAX; past MAX_WALKED the
+                    // NOTE: a COUNT runs to u32::MAX; past COUNTED_MAX the
                     // rest is counted as left rather than walked.
-                    .take((count as usize).min(MAX_WALKED))
+                    .take((count as usize).min(COUNTED_MAX))
                     .count() as u32;
                 Some(count - before)
             })
@@ -909,9 +916,9 @@ mod tests {
 
     use crate::calendar::{
         edit::write,
-        expand::{MAX_WALKED, expand},
+        expand::expand,
         read::read,
-        series::{remove, split},
+        series::{COUNTED_MAX, remove, split},
     };
 
     fn object(body: &str) -> String {
@@ -1386,7 +1393,7 @@ mod tests {
         let (_, series) = split(&ical, &edit.to_string()).unwrap();
 
         assert!(started.elapsed() < Duration::from_secs(2));
-        let left = u32::MAX as usize - MAX_WALKED;
+        let left = u32::MAX as usize - COUNTED_MAX;
         assert!(series.unwrap().contains(&format!("COUNT={left}\r\n")));
     }
 }

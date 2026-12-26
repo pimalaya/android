@@ -71,5 +71,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Fixed a contact edited or deleted on the phone taking with it an edit made elsewhere during the same sync.
 - Fixed a contact or an event deleted, then written again while its server answered a listing in several pages, disappearing from the phone.
 - Fixed the change of a contact or an event its server failed to answer once being missed for good.
+- Fixed an event removing its own every occurrence (`RRULE:FREQ=MINUTELY` beside `EXRULE:FREQ=MINUTELY`), which an invitation is enough to add, holding the sync and the agenda for ever.
 - Fixed a connection a stopped request left waiting for its reply being reused, its late reply read as the next request's.
 - Fixed an IMAP session failing its next command after an internal error cut one off.

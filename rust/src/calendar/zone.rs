@@ -11,6 +11,8 @@
 //! for comparing dates spelled in another zone than their series (a
 //! `RECURRENCE-ID`, an `EXDATE`), which the recurrence set does itself.
 
+use std::{cell::RefCell, collections::BTreeMap};
+
 use ical::{
     component::{IcalComponentKind, IcalComponentName},
     ical::Ical,
@@ -18,7 +20,7 @@ use ical::{
     prop::IcalProp,
     recur::IcalRecurDateTime,
     tree::{cst::IcalCst, line::IcalLine},
-    tz::IcalTz,
+    tz::{IcalTz, IcalTzOffset, IcalTzTransitions},
     value::IcalValue,
     version::IcalVersion,
 };
@@ -162,23 +164,32 @@ pub fn stamp(moment: IcalRecurDateTime, date: bool) -> String {
 
 /// The zones one calendar object defines for itself.
 #[derive(Default)]
-pub struct Zones(pub Vec<IcalTz>);
+pub struct Zones {
+    pub all: Vec<IcalTz>,
+    /// The transitions of each zone asked for, by its place: a series asks
+    /// its zone three times an occurrence.
+    held: RefCell<BTreeMap<usize, IcalTzTransitions>>,
+}
 
 impl Zones {
     /// Every `VTIMEZONE` of a decoded calendar.
     pub fn of(ical: &Ical) -> Self {
-        Self(
-            ical.components
-                .iter()
-                .filter(|component| {
-                    matches!(
-                        component.name,
-                        IcalComponentName::Kind(IcalComponentKind::VTimezone)
-                    )
-                })
-                .filter_map(IcalTz::of_component)
-                .collect(),
-        )
+        let all = ical
+            .components
+            .iter()
+            .filter(|component| {
+                matches!(
+                    component.name,
+                    IcalComponentName::Kind(IcalComponentKind::VTimezone)
+                )
+            })
+            .filter_map(IcalTz::of_component)
+            .collect();
+
+        Self {
+            all,
+            held: RefCell::default(),
+        }
     }
 
     /// The same, off a calendar's syntax tree.
@@ -188,7 +199,19 @@ impl Zones {
 
     /// The zone the object defines under a `TZID`.
     pub fn find(&self, tzid: &str) -> Option<&IcalTz> {
-        self.0.iter().find(|zone| zone.id == tzid)
+        self.all.iter().find(|zone| zone.id == tzid)
+    }
+
+    /// The offset the zone defined under a `TZID` puts in force at a local
+    /// time.
+    fn offset(&self, tzid: &str, local: IcalRecurDateTime) -> Option<IcalTzOffset> {
+        let index = self.all.iter().position(|zone| zone.id == tzid)?;
+        let mut held = self.held.borrow_mut();
+        let zone = held
+            .entry(index)
+            .or_insert_with(|| IcalTzTransitions::of_zone(self.all[index].clone()));
+
+        Some(zone.resolve(local))
     }
 
     /// A time with the offset its zone puts in force, if the object defines it.
@@ -201,8 +224,8 @@ impl Zones {
             && let Some(local) = time.civil()
         {
             time.offset = self
-                .find(&time.tzid)
-                .map(|zone| zone.resolve(local).literal_offset());
+                .offset(&time.tzid, local)
+                .map(|offset| offset.literal_offset());
         }
         time
     }
@@ -213,9 +236,7 @@ impl Zones {
     pub fn instant(&self, zone: &EventTime, local: IcalRecurDateTime) -> Option<i64> {
         match zone.kind {
             EventTimeKind::Utc => Some(local.seconds()),
-            EventTimeKind::Zoned => {
-                Some(self.find(&zone.tzid)?.resolve(local).literal_instant(local))
-            }
+            EventTimeKind::Zoned => Some(self.offset(&zone.tzid, local)?.literal_instant(local)),
             _ => None,
         }
     }

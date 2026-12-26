@@ -3,7 +3,7 @@
 //! One calendar object's occurrences inside a window, walked as the
 //! recurrence set RFC 5545 composes and bounded against hostile rules.
 
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
 
 use ical::{
     component::{IcalComponent, IcalComponentKind},
@@ -27,18 +27,20 @@ use crate::{
 /// from filling the agenda with a million rows.
 const MAX_OCCURRENCES: usize = 1024;
 
-/// How many occurrences one series is walked through, placed or not.
+/// What walking the series of one object takes at most, all of them
+/// together, in ical-rs's steps: about 50 ms on a computer.
 ///
 /// A walk jumps to its window ([`IcalRecurSetExpand::skip_to`]) except
 /// under `COUNT`, stepping from DTSTART: `FREQ=SECONDLY;COUNT=` from 1970
-/// is billions of steps. Past this bound (about 50 ms) it places no more.
+/// is billions of steps, and so is a rule whose every instance an `EXRULE`
+/// removes. Past this bound it places no more. An ordinary series takes a
+/// dozen steps an instance.
+///
+/// A row copies the title and the place, each byte of them costing a step:
+/// a long title recurring every minute fills no memory.
 ///
 /// [`IcalRecurSetExpand::skip_to`]: ical::recur::set::IcalRecurSetExpand::skip_to
-pub const MAX_WALKED: usize = 200_000;
-
-/// How long one expansion may walk, all its series together: the
-/// backstop of [`MAX_WALKED`] for an object carrying many series.
-const MAX_EXPANSION: Duration = Duration::from_secs(2);
+pub const STEPS: u64 = 2_000_000;
 
 /// A day, in seconds: the slack an expansion's skip keeps below its
 /// window for an override told on another clock.
@@ -91,41 +93,56 @@ pub fn expand(ical: &str, from: &str, until: &str) -> Result<Vec<Occurrence>, Br
         collect_scheduled(component, &mut found);
     }
 
-    let window = Window {
-        from,
-        until,
-        deadline: Instant::now() + MAX_EXPANSION,
-    };
+    let mut uids: BTreeMap<String, Uid> = BTreeMap::new();
+    for &(component, _) in &found {
+        let Some(uid) = text_of(component, IcalPropKind::Uid) else {
+            continue;
+        };
+        let uid = uids.entry(uid).or_default();
+        match has(component, IcalPropKind::RecurrenceId) {
+            true => uid.overrides.push(component),
+            false => uid.series = true,
+        }
+    }
+
+    let window = Window { from, until };
+    let mut steps = STEPS;
     let mut occurrences = Vec::new();
     for &(component, kind) in &found {
-        let uid = text_of(component, IcalPropKind::Uid);
-        let mut overrides = Vec::new();
-        let mut series = false;
-        for (other, _) in &found {
-            if uid.is_none() || text_of(other, IcalPropKind::Uid) != uid {
-                continue;
-            }
-            match has(other, IcalPropKind::RecurrenceId) {
-                true => overrides.push(*other),
-                false => series = true,
-            }
-        }
+        let uid = text_of(component, IcalPropKind::Uid).and_then(|uid| uids.get(&uid));
 
         // NOTE: an override is placed by its series' walk. One whose series
         // the object does not hold (an invitation to a single instance)
         // stands alone.
-        if has(component, IcalPropKind::RecurrenceId) {
-            if !series {
-                window.place(component, kind, &[], &zones, &mut occurrences);
-            }
-            continue;
-        }
+        let overrides = match uid {
+            Some(uid) if has(component, IcalPropKind::RecurrenceId) => match uid.series {
+                true => continue,
+                false => &[],
+            },
+            Some(uid) => uid.overrides.as_slice(),
+            None => &[],
+        };
 
-        window.place(component, kind, &overrides, &zones, &mut occurrences);
+        window.place(
+            component,
+            kind,
+            overrides,
+            &zones,
+            &mut steps,
+            &mut occurrences,
+        );
     }
 
     occurrences.sort_by(|left, right| left.start.time.cmp(&right.start.time));
     Ok(occurrences)
+}
+
+/// The components of an object sharing one `UID`.
+#[derive(Default)]
+struct Uid<'a> {
+    overrides: Vec<&'a IcalComponent<'a>>,
+    /// Whether one of them is the series itself.
+    series: bool,
 }
 
 /// The civil span an expansion keeps the starts of.
@@ -133,8 +150,6 @@ pub fn expand(ical: &str, from: &str, until: &str) -> Result<Vec<Occurrence>, Br
 struct Window {
     from: IcalRecurDateTime,
     until: IcalRecurDateTime,
-    /// When the expansion stops walking ([`MAX_EXPANSION`]).
-    deadline: Instant,
 }
 
 impl Window {
@@ -142,13 +157,15 @@ impl Window {
         moment >= self.from && moment < self.until
     }
 
-    /// Places one series, or one lone component, on the window.
-    fn place(
+    /// Places one series, or one lone component, on the window, a walk
+    /// ending once no step is left.
+    fn place<'c>(
         &self,
         component: &IcalComponent,
         kind: IcalComponentKind,
-        overrides: &[&IcalComponent],
+        overrides: &[&'c IcalComponent<'c>],
         zones: &Zones,
+        steps: &mut u64,
         out: &mut Vec<Occurrence>,
     ) {
         let Some(start) = start_of(component, kind) else {
@@ -219,7 +236,7 @@ impl Window {
         };
         // NOTE: a rule bounded by `COUNT` cannot jump, and skipping it
         // walks every earlier occurrence unbounded: it is walked instead,
-        // under [`MAX_WALKED`].
+        // under [`STEPS`].
         if set
             .rules
             .iter()
@@ -229,12 +246,11 @@ impl Window {
             walk.skip_to(IcalRecurDateTime::from_seconds(skip));
         }
 
+        walk.stop_after(cutoff);
+
         let mut placed = 0;
-        let walk = walk.take_while(|occurrence| occurrence.id < cutoff);
-        for (walked, occurrence) in walk.take(MAX_WALKED).enumerate() {
-            // NOTE: the clock is read once every 4096 steps, a read per
-            // step costing more than the step.
-            if walked % 4096 == 4095 && Instant::now() >= self.deadline {
+        while let Some(occurrence) = walk.next_within(steps) {
+            if occurrence.id >= cutoff {
                 break;
             }
             let id = Some(start.at(occurrence.id));
@@ -272,6 +288,10 @@ impl Window {
                 }
             }
 
+            if let Some(row) = out.last() {
+                *steps = steps.saturating_sub((row.summary.len() + row.location.len()) as u64);
+            }
+
             placed += 1;
             if placed == MAX_OCCURRENCES {
                 break;
@@ -307,6 +327,8 @@ fn end_of(component: &IcalComponent, kind: IcalComponentKind) -> Option<EventTim
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use crate::calendar::expand::*;
 
     fn object(body: &str) -> String {
@@ -659,7 +681,7 @@ mod tests {
 
         assert_eq!(found.len(), MAX_OCCURRENCES);
         assert_eq!(found[0].start.time, "20260101T000000");
-        assert!(started.elapsed() < MAX_EXPANSION);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -673,7 +695,32 @@ mod tests {
         let found = expand(&ical, "20260101T000000", "20260201T000000").unwrap();
 
         assert!(found.is_empty());
-        assert!(started.elapsed() < MAX_EXPANSION);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_series_removing_its_every_instance_places_nothing() {
+        let ical = object(
+            "BEGIN:VEVENT\r\nUID:1\r\nDTSTART:20260105T090000\r\nSUMMARY:Tick\r\n\
+             RRULE:FREQ=MINUTELY\r\nEXRULE:FREQ=MINUTELY\r\nEND:VEVENT\r\n",
+        );
+
+        let found = expand(&ical, "20260101T000000", "20260201T000000").unwrap();
+
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_long_title_recurring_every_minute_places_few_rows() {
+        let title = "x".repeat(200_000);
+        let ical = object(&format!(
+            "BEGIN:VEVENT\r\nUID:1\r\nDTSTART:20260105T090000\r\nSUMMARY:{title}\r\n\
+             RRULE:FREQ=MINUTELY\r\nEND:VEVENT\r\n"
+        ));
+
+        let found = expand(&ical, "20260101T000000", "20260201T000000").unwrap();
+
+        assert!((1..20).contains(&found.len()), "{}", found.len());
     }
 
     #[test]
