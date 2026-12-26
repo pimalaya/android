@@ -13,6 +13,6 @@ The owner signed in to Fastmail by the browser over IMAP and SMTP and got `inval
 - The calendar grant failed the same way since 2026-11-04: merging kept Fastmail's SRV backend (`dNNNNNN.caldav.fastmail.com`) over the host its PACC document names bare. `search_pacc` resolves that host first, so both are resolved and the parent wins.
 - Grouping is unchanged: mail, contacts and calendars over IMAP, CardDAV and CalDAV stay three consents (one-fastmail-consent).
 
-Not proven: that Fastmail takes two resources in one grant, and that its IMAP, CalDAV and CardDAV servers take the tokens. The owner's next try on the device tells.
+Seen on the owner's device the same day, with this build: the sign-in and the first sync over IMAP go through, so Fastmail takes two resources in one grant and its IMAP server the token. Not confirmed yet: a message sent over SMTP, contacts and calendars one by one.
 
 Capabilities moved: onboarding.
