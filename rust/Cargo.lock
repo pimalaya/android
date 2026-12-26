@@ -558,7 +558,7 @@ dependencies = [
 [[package]]
 name = "io-gcal"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#84b825061521e3f7cfa40d3b3123a12188f61849"
+source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#0c0c2eecf75998a5d289ab531357a0dea63d631e"
 dependencies = [
  "ical-rs",
  "io-free",
