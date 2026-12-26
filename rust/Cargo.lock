@@ -558,7 +558,7 @@ dependencies = [
 [[package]]
 name = "io-gcal"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#0c0c2eecf75998a5d289ab531357a0dea63d631e"
+source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#71b1a8816e46216e81a8537c7824ff6a342fa3b4"
 dependencies = [
  "ical-rs",
  "io-free",
@@ -575,7 +575,7 @@ dependencies = [
 [[package]]
 name = "io-gmail"
 version = "0.10.0"
-source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#65b255c76eaa87092d0e99ed6907efdda0b5ae2f"
+source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#5a8d3c3b4f28b811badd8328e3ef1a1fb59538e6"
 dependencies = [
  "base64-codec",
  "chrono",
@@ -595,7 +595,7 @@ dependencies = [
 [[package]]
 name = "io-gpeople"
 version = "0.9.1"
-source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#29a4b0e1fd0dd79cbb9913272d9675522648d377"
+source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#1c8f0a49a63977de290f019cf3af549d6e871a80"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -612,7 +612,7 @@ dependencies = [
 [[package]]
 name = "io-gtasks"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-gtasks?branch=coroutine-v2#facd19993a6075fd2e1e4d3aed45f59b5e84afd2"
+source = "git+https://github.com/pimalaya/io-gtasks?branch=coroutine-v2#ce1e193f94d05e6a2c65bc7eb38701de5c053592"
 dependencies = [
  "ical-rs",
  "io-free",
@@ -645,7 +645,7 @@ dependencies = [
 [[package]]
 name = "io-imap"
 version = "0.12.0"
-source = "git+https://github.com/pimalaya/io-imap?branch=coroutine-v2#3238c3d2be5a1ce8e71f005619e23b8bb092c82c"
+source = "git+https://github.com/pimalaya/io-imap?branch=coroutine-v2#cdfc295f2482bb257b1cde2de0bac3d1af6eb64c"
 dependencies = [
  "base64-codec",
  "chrono",
@@ -842,7 +842,7 @@ dependencies = [
 [[package]]
 name = "io-smtp"
 version = "0.10.0"
-source = "git+https://github.com/pimalaya/io-smtp?branch=coroutine-v2#1abc982e2e24c42e9b90134f7e650c9444f9d021"
+source = "git+https://github.com/pimalaya/io-smtp?branch=coroutine-v2#178f8e5b2c750e3a9e14df25993bf0a15c3707df"
 dependencies = [
  "base64-codec",
  "bounded-static",
@@ -869,7 +869,7 @@ dependencies = [
 [[package]]
 name = "io-webdav"
 version = "0.14.0"
-source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#802b42a7340efe62001bec3547df50631dff728e"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#1c05799041c821b62f992996a51fb3f9b5c6d65f"
 dependencies = [
  "io-free",
  "io-http",
