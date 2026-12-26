@@ -286,9 +286,10 @@ final class SetupPlan {
     /**
      * The RFC 8707 resource an OAuth grant asks for, null for provider rules.
      *
-     * <p>An HTTP service's discovery URL. A text one (IMAP: Fastmail answers
-     * {@code invalid_target} without) takes its authorization endpoint's
-     * origin, pending RFC 9728. Google and Microsoft reject one.
+     * <p>An HTTP service's discovery URL. A text one takes its authorization
+     * endpoint's origin, or none at an issuer, whose metadata names every
+     * server's resource when the grant starts ({@link
+     * OauthFlow#startIssuerOauth}). Google and Microsoft reject one.
      */
     static String resourceOf(ServiceConfig config, AuthMethod method) {
         if (fromProvider(config)) {

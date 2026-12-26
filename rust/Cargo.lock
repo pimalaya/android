@@ -724,7 +724,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#54c316a2ebc81271ad729e22b1f6f41eff1573e7"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#99c85892c99f0b287c0dfa88f5ed7b62421fd636"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -757,7 +757,7 @@ dependencies = [
 [[package]]
 name = "io-pim-discovery"
 version = "0.15.0"
-source = "git+https://github.com/pimalaya/io-pim-discovery?branch=coroutine-v2#b0dd0e7c40bf264f3985edc9412cbfb95590c502"
+source = "git+https://github.com/pimalaya/io-pim-discovery?branch=coroutine-v2#c2147e53af7a5fb75682339e859b2f24b99eae09"
 dependencies = [
  "base64-codec",
  "domain",

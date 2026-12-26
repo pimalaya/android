@@ -39,7 +39,10 @@ use io_pim_discovery::{
     },
     coroutine::{Discovery, DiscoveryOutput, DiscoveryYield},
     pacc::discover::discovery_pacc_resolve,
-    rfc6764::{resolve::discovery_dav_resolve, service::DiscoveryDavService},
+    rfc6764::{
+        resolve::discovery_dav_resolve, service::DiscoveryDavService,
+        well_known::discovery_dav_well_known_probe,
+    },
     rfc8620::resolve::discovery_jmap_resolve,
     rfc9110::discovery_auth_probe,
 };
@@ -129,6 +132,11 @@ impl<H: Host> Client<H> {
     }
 
     /// Discovers the domain's PACC document, flattened into service configs.
+    ///
+    /// A CalDAV or CardDAV host it names bare is resolved to its context
+    /// root (RFC 6764 §5), so that merging keeps it over the backend an SRV
+    /// record names: Fastmail's authorization server lists the first and
+    /// refuses the other (`invalid_target`).
     pub fn search_pacc(
         &mut self,
         email: &str,
@@ -140,7 +148,30 @@ impl<H: Host> Client<H> {
         let pacc = discovery_pacc_resolve(DISCOVERY_IO, &resolver, &domain);
         let output = self.run_mechanism(pacc)?;
 
-        Ok(DiscoveryServiceConfig::from_pacc(&output.config))
+        let mut configs = DiscoveryServiceConfig::from_pacc(&output.config);
+        for config in &mut configs {
+            self.resolve_dav_root(config);
+        }
+
+        Ok(configs)
+    }
+
+    /// Asks the well-known URI of an advertised https DAV host for its
+    /// context root; no answer, or a root in clear, leaves `config` as it is.
+    fn resolve_dav_root(&mut self, config: &mut DiscoveryServiceConfig) {
+        let Some((service, origin)) = config.dav_origin() else {
+            return;
+        };
+        if origin.scheme() != "https" {
+            return;
+        }
+
+        let probe = discovery_dav_well_known_probe(DISCOVERY_IO, &origin, service);
+        if let Ok(Some(root)) = self.run_mechanism(probe)
+            && root.scheme() == "https"
+        {
+            config.set_dav_root(&root);
+        }
     }
 
     /// Resolves the domain's CardDAV context root (RFC 6764) into a config.
@@ -536,7 +567,77 @@ fn search_domain(input: &str) -> Result<(String, String), BridgeError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::account::discovery::*;
+    use std::collections::BTreeSet;
+
+    use io_pim_discovery::compose::{collect::DiscoveryConfigCollector, config::DiscoveryEndpoint};
+    use serde_json::from_str;
+
+    use crate::{
+        account::discovery::*,
+        client::script::{Script, answer},
+    };
+
+    /// Discovers calendars as Fastmail publishes them: a host named bare,
+    /// answering its well-known URI with `led`, then the backend its SRV
+    /// record names.
+    fn calendars(led: Vec<&str>) -> (Vec<DiscoveryServiceConfig>, Vec<String>) {
+        let mut advertised: DiscoveryServiceConfig = from_str(
+            r#"{"service":"caldav","endpoint":{"http":"https://caldav.example.org"},
+                "username":null,"auth":[{"oauthIssuer":"https://api.example.org"}],
+                "source":"pacc","resolved":false,"trust":"domain"}"#,
+        )
+        .unwrap();
+        let script = Script::new("");
+        script.then(led.into_iter().map(answer));
+        Client::new(script.clone()).resolve_dav_root(&mut advertised);
+
+        let backend = DiscoveryServiceConfig::from_dav(
+            DiscoveryService::Caldav,
+            "https://d1.caldav.example.org/dav/calendars",
+            DiscoveryConfigTrust::Domain,
+        );
+        let mut collector = DiscoveryConfigCollector::new(BTreeSet::new());
+        collector.collect(vec![advertised]);
+        collector.collect(vec![backend]);
+        (collector.finish(), script.seen())
+    }
+
+    /// A DAV host the provider names bare is kept over the backend of its
+    /// SRV record, to which its authorization server gives no token; one
+    /// leading nowhere, or to a root in clear, gives way to it.
+    #[test]
+    fn a_dav_host_the_provider_names_is_kept_over_its_backend() {
+        let moved = "HTTP/1.1 301 Moved Permanently\r\n\
+            Location: https://caldav.example.org/dav/calendars\r\nContent-Length: 0\r\n\r\n";
+        let guarded = "HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Basic realm=\"dav\"\r\nContent-Length: 0\r\n\r\n";
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+
+        let (kept, seen) = calendars(vec![moved, guarded]);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            kept[0].endpoint,
+            DiscoveryEndpoint::Http("https://caldav.example.org/dav/calendars".into())
+        );
+        let asked: Vec<_> = seen
+            .iter()
+            .filter(|line| line.starts_with("PROPFIND"))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "PROPFIND /.well-known/caldav HTTP/1.1",
+                "PROPFIND /dav/calendars HTTP/1.1"
+            ]
+        );
+
+        let (backend, _) = calendars(vec![missing]);
+        assert_eq!(backend.len(), 1, "{backend:?}");
+        assert_eq!(
+            backend[0].endpoint,
+            DiscoveryEndpoint::Http("https://d1.caldav.example.org/dav/calendars".into())
+        );
+    }
 
     /// An address searches by its domain, a bare domain as itself with no
     /// email, and an input without a domain is rejected.

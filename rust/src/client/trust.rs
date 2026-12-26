@@ -140,7 +140,7 @@ pub fn signs_in(bytes: &[u8]) -> bool {
 }
 
 /// The scheme, host and port of `url`, for an error to name.
-fn server(url: &str) -> String {
+pub fn server(url: &str) -> String {
     match Url::parse(url) {
         Ok(url) => {
             let host = url.host_str().unwrap_or_default();

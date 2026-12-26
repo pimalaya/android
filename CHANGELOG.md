@@ -66,6 +66,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed the browser sign-in at Fastmail over IMAP, CalDAV and CardDAV, refused with `invalid_target`: a grant now names every server it signs in to, and calendars and contacts connect to the host Fastmail publishes.
 - Fixed a message moved or deleted into a mailbox the server renamed or deleted meanwhile being lost: the phone keeps that mailbox until the message has left it.
 - Fixed a contact edited or deleted on the phone taking with it an edit made elsewhere during the same sync.
 - Fixed a contact or an event deleted, then written again while its server answered a listing in several pages, disappearing from the phone.

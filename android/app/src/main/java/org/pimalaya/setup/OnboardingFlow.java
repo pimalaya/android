@@ -3498,6 +3498,7 @@ public final class OnboardingFlow {
 
         Set<String> scopes = new java.util.LinkedHashSet<>();
         List<String> endpoints = new ArrayList<>();
+        Set<String> servers = new java.util.LinkedHashSet<>();
         List<Page> group = new ArrayList<>();
         for (Page other : pages) {
             if (sameGrant(other, page)) {
@@ -3508,6 +3509,9 @@ public final class OnboardingFlow {
             DomainSetup setup = setups.get(member.domain);
             oauthGroup.put(member.domain, member.url);
             endpoints.add(member.url);
+            // NOTE: a JMAP account's base is the internal jmap:// marker, its
+            // resource the session URL behind it.
+            servers.add(member.option.resource == null ? member.url : member.option.resource);
             SetupPlan.addScopes(scopes, member.option.method.scope());
             // NOTE: submission signs in with mail's credential, so the grant
             // that reads mail has to cover sending it too.
@@ -3517,6 +3521,7 @@ public final class OnboardingFlow {
                     && setup.submitSelected.url != null) {
                 SetupPlan.addScopes(scopes, setup.submitSelected.scope);
                 endpoints.add(setup.submitSelected.url);
+                servers.add(setup.submitSelected.url);
             }
         }
 
@@ -3528,15 +3533,24 @@ public final class OnboardingFlow {
         // NOTE: the resource, never the base URL. A JMAP account's base is the
         // internal jmap:// marker and a mailbox's is imaps://, and an
         // authorization server asked to issue a token for either answers
-        // invalid_target: neither is a URI it protects.
-        OauthFlow.Target target = new OauthFlow.Target(pendingEmail, option.resource);
+        // invalid_target: neither is a URI it protects. An issuer's metadata
+        // names them itself (startIssuerOauth).
+        OauthFlow.Target target =
+                new OauthFlow.Target(
+                        pendingEmail,
+                        option.resource == null ? List.of() : List.of(option.resource));
         if (page.client != null) {
             OauthRequest request =
                     new OauthRequest(
                             page.client.id(), page.client.secret(), page.client.redirect(), scope);
             if (option.method.type() == AuthMethod.Type.OAUTH_ISSUER) {
                 oauth.startIssuerOauth(
-                        target, option.method.issuer(), grantedDomains(), heading, request);
+                        pendingEmail,
+                        option.method.issuer(),
+                        servers,
+                        grantedDomains(),
+                        heading,
+                        request);
             } else {
                 oauth.startClientOauth(
                         target,
@@ -3597,7 +3611,8 @@ public final class OnboardingFlow {
             return;
         }
         if (option.method.type() == AuthMethod.Type.OAUTH_ISSUER) {
-            oauth.startIssuerOauth(target, option.method.issuer(), grantedDomains(), heading, null);
+            oauth.startIssuerOauth(
+                    pendingEmail, option.method.issuer(), servers, grantedDomains(), heading, null);
             return;
         }
         oauth.promptOauthClient(

@@ -1,6 +1,8 @@
 package org.pimalaya.client;
 
+import java.util.List;
 import java.util.Map;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -67,6 +69,12 @@ public final class OauthSession {
      * which no refresh token is issued.
      */
     public String authorizeUrl(String authorizationEndpoint, Map<String, String> extras) {
+        return authorizeUrl(authorizationEndpoint, List.of(), extras);
+    }
+
+    /** {@link #authorizeUrl(String, Map)}, also asking for RFC 8707 resources. */
+    public String authorizeUrl(
+            String authorizationEndpoint, List<String> resources, Map<String, String> extras) {
         JSONObject reply =
                 Replies.object(
                         Native.oauthAuthorizeUrl(
@@ -76,6 +84,7 @@ public final class OauthSession {
                                 scope,
                                 state,
                                 pkceVerifier,
+                                new JSONArray(resources).toString(),
                                 extras == null ? "" : new JSONObject(extras).toString()));
         return Json.string(reply, "url");
     }
