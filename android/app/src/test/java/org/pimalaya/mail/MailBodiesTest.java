@@ -189,8 +189,12 @@ public class MailBodiesTest {
         }
     }
 
+    /** The date that many days ago, to the second as a mail's header has it. */
     private static String daysBack(int days) {
-        return Instant.now().minus(days, ChronoUnit.DAYS).toString();
+        return Instant.now()
+                .minus(days, ChronoUnit.DAYS)
+                .truncatedTo(ChronoUnit.SECONDS)
+                .toString();
     }
 
     private static JSONObject named(String handle, String date, long size, boolean attachment)
