@@ -44,6 +44,7 @@ change: the-bridge-on-endpoints
 
 - [ ] IMAP: mailbox list, flag write, copy, append, one at a time (check: same commands on the wire)
 - [ ] IMAP: move, blocked until a move answers its new ids
+- [ ] IMAP: a command naming UIDs compares the `UIDVALIDITY` of its `SELECT` with the one of the listing they come from, and is refused when they differ, as Neverest does since 2026-12-26: a mailbox renumbered between a pass's listing and its writes has another message flagged, moved or deleted. Places: rust/src/mail/imap.rs (the four commands naming UIDs) and rust/src/mail/imap/relocate.rs, the value coming from the two listings alone. Confirmed by reading only (audit of 2026-12-25, C5); before the publication
 - [ ] Gmail, Graph and JMAP, blocked until the pacing exists (R7)
 
 ## 6. Sync verbs

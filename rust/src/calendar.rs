@@ -733,7 +733,7 @@ fn task_lists(
 
 /// One WebDAV sync round as the calendar delta it stands for, complete as
 /// far as the listing goes unless the server cut it short or refused a
-/// member row.
+/// member row, whose change the token is past: none is given then.
 fn into_event_delta(delta: WebdavSyncDelta) -> EventDelta {
     let changed = delta
         .changed
@@ -755,7 +755,7 @@ fn into_event_delta(delta: WebdavSyncDelta) -> EventDelta {
         changed,
         bodies: Vec::new(),
         vanished,
-        token: delta.sync_token,
+        token: delta.sync_token.filter(|_| delta.unreadable.is_empty()),
         complete: !delta.truncated && delta.unreadable.is_empty(),
     }
 }
@@ -1142,6 +1142,19 @@ mod tests {
             !round_complete(true, None, delta.complete),
             "the refused entry is not retired"
         );
+        assert_eq!(delta.changed.len(), 1);
+    }
+
+    /// The token of a delta holding a refused entry is past its change: kept,
+    /// no later delta lists it.
+    #[test]
+    fn a_delta_with_a_refused_entry_moves_no_token() {
+        let mut refused = delta(false);
+        refused.unreadable.push(WebdavUnreadableEntry::default());
+
+        let delta = into_event_delta(refused);
+
+        assert_eq!(delta.token, None);
         assert_eq!(delta.changed.len(), 1);
     }
 }

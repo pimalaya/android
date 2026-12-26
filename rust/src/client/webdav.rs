@@ -7,7 +7,7 @@
 //! collection what changed since a token and answers hrefs and ETags.
 
 use core::future::Future;
-use std::pin::pin;
+use std::{collections::HashSet, pin::pin};
 
 use io_free::io::Io;
 use io_http::coroutine::Http;
@@ -252,15 +252,27 @@ enum Drain {
 /// Takes `page`, the `rounds`th of a drain sent under `token`, into
 /// `delta`, the rows the server refused kept as unreadable.
 ///
-/// A page cut short with no new token, or the last round spent, ends the
-/// drain, the delta truncated under the last token known, so the caller
-/// reads it as no complete listing (RFC 6578 section 3.6).
+/// The last page naming a member says where it stands: one gone may have
+/// been written again before the next page. A page cut short with no new
+/// token, or the last round spent, ends the drain, the delta truncated
+/// under the last token known, so the caller reads it as no complete
+/// listing (RFC 6578 section 3.6).
 fn drain_page(
     delta: &mut WebdavSyncDelta,
     page: WebdavSyncDelta,
     token: Option<&str>,
     rounds: usize,
 ) -> Drain {
+    let named = page.changed.iter().map(|change| &change.href);
+    let named = named.chain(&page.vanished);
+    let named = named.chain(page.unreadable.iter().map(|entry| &entry.href));
+    let named: HashSet<&String> = named.collect();
+    delta.changed.retain(|change| !named.contains(&change.href));
+    delta.vanished.retain(|href| !named.contains(href));
+    delta
+        .unreadable
+        .retain(|entry| !named.contains(&entry.href));
+
     delta.changed.extend(page.changed);
     delta.vanished.extend(page.vanished);
     delta.unreadable.extend(page.unreadable);
@@ -466,15 +478,33 @@ mod tests {
         let drain = drain_page(&mut delta, page(true, Some("t1")), Some("t0"), 1);
         assert_eq!(drain, Drain::Next("t1".into()));
         assert!(!delta.truncated);
-        let last = drain_page(
-            &mut delta,
-            page(true, Some("t2")),
-            Some("t1"),
-            MAX_SYNC_ROUNDS,
-        );
+        let mut second = page(true, Some("t2"));
+        second.changed[0].href = "/book/c2.vcf".into();
+        let last = drain_page(&mut delta, second, Some("t1"), MAX_SYNC_ROUNDS);
         assert_eq!(last, Drain::CutShort, "the last round spent");
         assert_eq!(delta.sync_token.as_deref(), Some("t2"));
         assert_eq!(delta.changed.len(), 2, "each page's members once");
+    }
+
+    /// The last page naming a member says where it stands. One gone, then
+    /// written again before the next page, read as gone: the phone dropped
+    /// it, the token past both.
+    #[test]
+    fn a_member_stands_where_the_last_page_naming_it_says() {
+        let mut first = page(true, Some("t1"));
+        first.vanished.push("/book/c2.vcf".into());
+        let mut second = page(false, Some("t2"));
+        second.changed[0].href = "/book/c2.vcf".into();
+        second.vanished.push("/book/c1.vcf".into());
+
+        let mut delta = WebdavSyncDelta::default();
+        drain_page(&mut delta, first, Some("t0"), 1);
+        let drain = drain_page(&mut delta, second, Some("t1"), 2);
+
+        assert_eq!(drain, Drain::Whole);
+        assert_eq!(delta.changed.len(), 1, "{:?}", delta.changed);
+        assert_eq!(delta.changed[0].href, "/book/c2.vcf");
+        assert_eq!(delta.vanished, ["/book/c1.vcf"]);
     }
 
     /// A refusal of status 400 from Google.

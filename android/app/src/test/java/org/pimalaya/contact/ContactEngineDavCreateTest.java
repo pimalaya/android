@@ -82,6 +82,28 @@ public class ContactEngineDavCreateTest {
 
         int revisions;
 
+        /** Whether a write is refused whose If-Match is not the ETag held. */
+        boolean guards;
+
+        /** Whether every If-Match is refused, the server's own ETags too. */
+        boolean refusesItsEtags;
+
+        /** What another client does right before the next write. */
+        Runnable before;
+
+        private void guard(Card card) {
+            if (before != null) {
+                Runnable now = before;
+                before = null;
+                now.run();
+            }
+            String[] held = cards.get(card.uri());
+            boolean stale = guards && held != null && !held[0].equals(card.etag());
+            if (card.etag() != null && (refusesItsEtags || stale)) {
+                throw new PimalayaException("HTTP 412", 412);
+            }
+        }
+
         Dav(boolean renames, boolean answersEtag) {
             this.renames = renames;
             this.answersEtag = answersEtag;
@@ -148,6 +170,7 @@ public class ContactEngineDavCreateTest {
             if (refused != null) {
                 throw refused;
             }
+            guard(card);
             String[] held = cards.get(card.uri());
             if (held == null) {
                 throw new PimalayaException("not found: " + card.uri(), 404);
@@ -161,6 +184,7 @@ public class ContactEngineDavCreateTest {
         public synchronized void deleteCard(
                 Transport transport, Account account, BookCard removed) {
             Card card = removed.card();
+            guard(card);
             if (cards.remove(card.uri()) == null) {
                 throw new PimalayaException("not found: " + card.uri(), 404);
             }
@@ -268,6 +292,65 @@ public class ContactEngineDavCreateTest {
         assertEquals(List.of("g1"), dav.deleted);
         sync(dav);
         assertEquals("not pulled back", List.of(), names());
+    }
+
+    /**
+     * An edit made elsewhere after the listing of the pass is what a 412
+     * refuses to lose: the push waits, and the next pass merges both.
+     */
+    @Test
+    public void anEditMadeElsewhereAfterTheListingIsNotOverwritten() throws Exception {
+        Dav dav = new Dav(false, true);
+        dav.guards = true;
+        dav.cards.put("c1.vcf", new String[] {"e1", listed("c1", "Created")});
+        dav.revisions = 1;
+        sync(dav);
+
+        Card created = held("Created");
+        contacts().save(
+                BOOK,
+                new Card(created.id(), created.uri(), created.etag(),
+                        created.vcard().replace("FN:Created", "FN:Edited")));
+        dav.before = () -> dav.editElsewhere("c1.vcf", "END:VCARD", "TEL:+33100000000\r\nEND:VCARD");
+        sync(dav);
+        assertTrue(dav.cards.get("c1.vcf")[1], dav.cards.get("c1.vcf")[1].contains("TEL:+33"));
+
+        sync(dav);
+        String server = dav.cards.get("c1.vcf")[1];
+        assertTrue(server, server.contains("TEL:+33") && server.contains("FN:Edited"));
+    }
+
+    /** The same under a card deleted on the phone. */
+    @Test
+    public void aCardEditedElsewhereAfterTheListingIsNotDeleted() throws Exception {
+        Dav dav = new Dav(false, true);
+        dav.guards = true;
+        dav.cards.put("c1.vcf", new String[] {"e1", listed("c1", "Created")});
+        dav.revisions = 1;
+        sync(dav);
+
+        contacts().stageDelete(BOOK, held("Created").id());
+        dav.before = () -> dav.editElsewhere("c1.vcf", "END:VCARD", "TEL:+33100000000\r\nEND:VCARD");
+        sync(dav);
+        assertEquals(List.of(), dav.deleted);
+    }
+
+    /** A server whose If-Match never matches the ETags it lists. */
+    @Test
+    public void aServerRefusingItsOwnEtagsStillTakesTheEdit() throws Exception {
+        Dav dav = new Dav(false, true);
+        dav.refusesItsEtags = true;
+        dav.cards.put("c1.vcf", new String[] {"e1", listed("c1", "Created")});
+        dav.revisions = 1;
+        sync(dav);
+
+        Card created = held("Created");
+        contacts().save(
+                BOOK,
+                new Card(created.id(), created.uri(), created.etag(),
+                        created.vcard().replace("FN:Created", "FN:Edited")));
+        sync(dav);
+        assertTrue(dav.cards.get("c1.vcf")[1].contains("FN:Edited"));
     }
 
     /** A listed card stating {@code uid}, named {@code name}. */

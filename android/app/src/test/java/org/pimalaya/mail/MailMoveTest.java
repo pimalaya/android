@@ -309,6 +309,61 @@ public class MailMoveTest {
     }
 
     /**
+     * A mailbox gone from the roster stays while it holds the target of a
+     * staged move: dropped with it, the source's removal went to the server
+     * as a delete, and the message was in no mailbox at all.
+     */
+    @Test
+    public void aMoveIntoAMailboxGoneFromTheRosterDeletesNothing() throws Exception {
+        String archive = store.collectionOf(EMAIL, "Archive");
+        stager().mutateMove(inbox, "42", archive);
+
+        roster("Trash", "Old");
+        assertEquals(List.of("relocate INBOX 42 Archive"), pushed());
+
+        roster("Trash", "Old");
+        assertEquals("it leaves once the server took the message", "0",
+                scalar("SELECT count(*) FROM collections WHERE id = ?", archive));
+    }
+
+    /** The same for a delete, which is a move into the trash. */
+    @Test
+    public void aDeleteIntoATrashRenamedSinceDeletesNothing() throws Exception {
+        stager().mutateMove(inbox, "42", trash);
+
+        roster("Corbeille", "Archive");
+        assertEquals(List.of("relocate INBOX 42 Trash"), pushed());
+    }
+
+    /** A removed account takes its mailboxes along, whatever they hold. */
+    @Test
+    public void aForgottenAccountDropsAStagedMove() throws Exception {
+        stager().mutateMove(inbox, "42", trash);
+
+        store.forget(EMAIL);
+        assertEquals("0", scalar("SELECT count(*) FROM items"));
+    }
+
+    /** Reads the roster again, its trash and its last mailbox so named. */
+    private void roster(String trash, String last) {
+        store.replaceMailboxes(
+                EMAIL,
+                List.of(
+                        new Mailbox("INBOX", "inbox"),
+                        new Mailbox(trash, "trash"),
+                        new Mailbox("Sent", "sent"),
+                        new Mailbox(last, "")));
+    }
+
+    /** Syncs the inbox, its message listed: what the server was asked. */
+    private List<String> pushed() throws Exception {
+        Server server = new Server();
+        server.listed.put(named("42", "Hello"));
+        sync(server, inbox);
+        return server.calls;
+    }
+
+    /**
      * A move into a collection no source syncs is refused, staging nothing
      * (pimdir SYNC §7, vector 229): no source could push its create. A
      * mailbox no roster declared, as one a store held before its roster

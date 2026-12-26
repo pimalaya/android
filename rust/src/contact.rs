@@ -582,12 +582,6 @@ impl<H: Host> Contacts<'_, H> {
     }
 }
 
-/// A sync-collection delta as a [`CardDelta`], hrefs as resource names,
-/// complete as far as the listing goes unless the server cut it short or
-/// refused a member row.
-///
-/// The collection's own href, when a server lists it, yields an empty
-/// name and is skipped.
 /// Whether a round asked from `cursor` is a complete listing, a DAV one
 /// (`dav`) only when its delta says it is (`listed`): only a first round
 /// lists the whole book, and a DAV server may cut it short or refuse a
@@ -596,6 +590,12 @@ fn round_complete(dav: bool, cursor: Option<&str>, listed: bool) -> bool {
     cursor.is_none() && (!dav || listed)
 }
 
+/// A sync-collection delta as a [`CardDelta`], hrefs as resource names,
+/// complete as far as the listing goes unless the server cut it short or
+/// refused a member row, whose change the token is past: none is given then.
+///
+/// The collection's own href, when a server lists it, yields an empty
+/// name and is skipped.
 fn into_card_delta(delta: WebdavSyncDelta) -> CardDelta {
     let changed = delta
         .changed
@@ -621,7 +621,7 @@ fn into_card_delta(delta: WebdavSyncDelta) -> CardDelta {
     CardDelta {
         changed,
         vanished,
-        token: delta.sync_token,
+        token: delta.sync_token.filter(|_| delta.unreadable.is_empty()),
         complete: !delta.truncated && delta.unreadable.is_empty(),
     }
 }
@@ -717,6 +717,19 @@ mod tests {
             !round_complete(true, None, delta.complete),
             "the refused card is not retired"
         );
+        assert_eq!(delta.changed.len(), 1);
+    }
+
+    /// The token of a delta holding a refused card is past its change: kept,
+    /// no later delta lists it.
+    #[test]
+    fn a_delta_with_a_refused_card_moves_no_token() {
+        let mut refused = delta(false);
+        refused.unreadable.push(WebdavUnreadableEntry::default());
+
+        let delta = into_card_delta(refused);
+
+        assert_eq!(delta.token, None);
         assert_eq!(delta.changed.len(), 1);
     }
 }
