@@ -391,7 +391,6 @@
             android:layout_width="0dp"
             android:layout_height="@dimen/nav_height"
             android:layout_weight="1"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
@@ -399,7 +398,9 @@
 
             <FrameLayout
                 android:layout_width="@dimen/nav_indicator_width"
-                android:layout_height="@dimen/nav_indicator_height">
+                android:layout_height="@dimen/nav_indicator_height"
+                android:duplicateParentState="true"
+                android:foreground="@drawable/nav_ripple">
 
                 <ImageView
                     android:layout_width="@dimen/item_icon"
@@ -441,7 +442,6 @@
             android:layout_width="0dp"
             android:layout_height="@dimen/nav_height"
             android:layout_weight="1"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
@@ -449,7 +449,9 @@
 
             <FrameLayout
                 android:layout_width="@dimen/nav_indicator_width"
-                android:layout_height="@dimen/nav_indicator_height">
+                android:layout_height="@dimen/nav_indicator_height"
+                android:duplicateParentState="true"
+                android:foreground="@drawable/nav_ripple">
 
                 <ImageView
                     android:layout_width="@dimen/item_icon"
@@ -474,7 +476,6 @@
             android:layout_width="0dp"
             android:layout_height="@dimen/nav_height"
             android:layout_weight="1"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
@@ -482,7 +483,9 @@
 
             <FrameLayout
                 android:layout_width="@dimen/nav_indicator_width"
-                android:layout_height="@dimen/nav_indicator_height">
+                android:layout_height="@dimen/nav_indicator_height"
+                android:duplicateParentState="true"
+                android:foreground="@drawable/nav_ripple">
 
                 <ImageView
                     android:layout_width="@dimen/item_icon"
@@ -507,7 +510,6 @@
             android:layout_width="0dp"
             android:layout_height="@dimen/nav_height"
             android:layout_weight="1"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
@@ -515,7 +517,9 @@
 
             <FrameLayout
                 android:layout_width="@dimen/nav_indicator_width"
-                android:layout_height="@dimen/nav_indicator_height">
+                android:layout_height="@dimen/nav_indicator_height"
+                android:duplicateParentState="true"
+                android:foreground="@drawable/nav_ripple">
 
                 <ImageView
                     android:layout_width="@dimen/item_icon"
@@ -540,7 +544,6 @@
             android:layout_width="0dp"
             android:layout_height="@dimen/nav_height"
             android:layout_weight="1"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
@@ -548,7 +551,9 @@
 
             <FrameLayout
                 android:layout_width="@dimen/nav_indicator_width"
-                android:layout_height="@dimen/nav_indicator_height">
+                android:layout_height="@dimen/nav_indicator_height"
+                android:duplicateParentState="true"
+                android:foreground="@drawable/nav_ripple">
 
                 <ImageView
                     android:layout_width="@dimen/item_icon"
