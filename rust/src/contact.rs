@@ -263,7 +263,7 @@ impl<H: Host> Contacts<'_, H> {
 
         if let Some(mut delta) = delta {
             if !paged {
-                delta.complete = cursor.is_none() && (!dav || delta.complete);
+                delta.complete = round_complete(dav, cursor, delta.complete);
             }
             return Ok(delta);
         }
@@ -274,7 +274,7 @@ impl<H: Host> Contacts<'_, H> {
         match self.sync_cards_round(addressbook_url, None)? {
             Some(mut delta) => {
                 if !paged {
-                    delta.complete = !dav || delta.complete;
+                    delta.complete = round_complete(dav, None, delta.complete);
                 }
                 Ok(delta)
             }
@@ -582,9 +582,17 @@ impl<H: Host> Contacts<'_, H> {
     }
 }
 
+/// Whether a round asked from `cursor` is a complete listing, a DAV one
+/// (`dav`) only when its delta says it is (`listed`): only a first round
+/// lists the whole book, and a DAV server may cut it short or refuse a
+/// member (RFC 6578 section 3.6), which no card is retired by.
+fn round_complete(dav: bool, cursor: Option<&str>, listed: bool) -> bool {
+    cursor.is_none() && (!dav || listed)
+}
+
 /// A sync-collection delta as a [`CardDelta`], hrefs as resource names,
 /// complete as far as the listing goes unless the server cut it short or
-/// refused a member row.
+/// refused a member row, whose change the token is past: none is given then.
 ///
 /// The collection's own href, when a server lists it, yields an empty
 /// name and is skipped.
@@ -613,66 +621,115 @@ fn into_card_delta(delta: WebdavSyncDelta) -> CardDelta {
     CardDelta {
         changed,
         vanished,
-        token: delta.sync_token,
+        token: delta.sync_token.filter(|_| delta.unreadable.is_empty()),
         complete: !delta.truncated && delta.unreadable.is_empty(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        account::{Account, Backend},
-        client::{
-            Auth, Client,
-            webdav::tests::{cutting, refusing},
-        },
-        contact::Contacts,
+    use io_webdav::{
+        rfc4918::typed::WebdavUnreadableEntry,
+        rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncDelta},
     };
 
+    use crate::contact::{into_card_delta, round_complete};
+
+    /// A delta naming `c1.vcf` changed, cut short when `truncated`.
+    fn delta(truncated: bool) -> WebdavSyncDelta {
+        WebdavSyncDelta {
+            changed: vec![WebdavSyncChange {
+                href: "/book/c1.vcf".into(),
+                etag: Some("e1".into()),
+            }],
+            sync_token: Some("t1".into()),
+            truncated,
+            ..Default::default()
+        }
+    }
+
     /// A first round the server cut short is no complete listing, so the
-    /// engine retires no card it did not list (RFC 6578 section 3.6).
+    /// engine retires no card it did not list (RFC 6578 section 3.6); a
+    /// round asked from a cursor never is, and one off DAV always is.
     #[test]
     fn a_first_round_cut_short_is_not_complete() {
-        let mut reports = 0;
-        let mut client = Client::new(cutting(&mut reports));
-        let account = Account {
-            base_url: "https://dav.example.com/",
-            backend: Backend::Carddav,
-            auth: Auth::Bearer("token"),
-            zone: "",
-        };
+        let cut = into_card_delta(delta(true));
 
-        let delta = Contacts {
-            client: &mut client,
-            account: &account,
-        }
-        .sync_cards("https://dav.example.com/book/", None)
-        .unwrap();
+        assert!(
+            !round_complete(true, None, cut.complete),
+            "nothing is retired by absence"
+        );
+        assert_eq!(cut.changed.len(), 1);
+        let whole = into_card_delta(delta(false));
+        assert!(round_complete(true, None, whole.complete));
+        assert!(!round_complete(true, Some("t0"), whole.complete));
+        assert!(round_complete(false, None, false));
+    }
 
-        assert!(!delta.complete, "nothing is retired by absence");
-        assert_eq!(delta.changed.len(), 1);
+    /// Members a server names by absolute hrefs, on another server or over
+    /// plain `http`, become bare resource names, which `read_card` sends to
+    /// the configured collection: the credential never leaves its origin.
+    #[test]
+    fn a_member_named_on_another_origin_is_read_on_the_configured_one() {
+        let mut named = delta(false);
+        named.changed = [
+            "https://evil.example.org/book/c8.vcf",
+            "http://dav.example.com/book/c9.vcf",
+        ]
+        .into_iter()
+        .map(|href| WebdavSyncChange {
+            href: href.into(),
+            etag: None,
+        })
+        .collect();
+        named.vanished = vec![
+            "https://evil.example.org/book/c7.vcf".into(),
+            "/book/".into(),
+        ];
+
+        let delta = into_card_delta(named);
+
+        let uris: Vec<&str> = delta.changed.iter().map(|card| card.uri.as_str()).collect();
+        assert_eq!(uris, ["c8.vcf", "c9.vcf"]);
+        assert_eq!(delta.changed[0].id, "c8");
+        assert_eq!(
+            delta.vanished,
+            ["c7.vcf"],
+            "the collection itself is no member"
+        );
     }
 
     /// A first round holding a card the server refused (a `403` row) is
     /// no complete listing, so the engine does not retire that card.
     #[test]
     fn a_first_round_with_a_refused_card_is_not_complete() {
-        let mut client = Client::new(refusing());
-        let account = Account {
-            base_url: "https://dav.example.com/",
-            backend: Backend::Carddav,
-            auth: Auth::Bearer("token"),
-            zone: "",
-        };
+        let mut refused = delta(false);
+        refused.unreadable.push(WebdavUnreadableEntry {
+            id: "c2.vcf".into(),
+            href: "/book/c2.vcf".into(),
+            status: Some(403),
+            ..Default::default()
+        });
 
-        let delta = Contacts {
-            client: &mut client,
-            account: &account,
-        }
-        .sync_cards("https://dav.example.com/book/", None)
-        .unwrap();
+        let delta = into_card_delta(refused);
 
-        assert!(!delta.complete, "the refused card is not retired");
+        assert!(
+            !round_complete(true, None, delta.complete),
+            "the refused card is not retired"
+        );
+        assert_eq!(delta.changed.len(), 1);
+    }
+
+    /// The token of a delta holding a refused card is past its change: kept,
+    /// no later delta lists it.
+    #[test]
+    fn a_delta_with_a_refused_card_moves_no_token() {
+        let mut refused = delta(false);
+        refused.unreadable.push(WebdavUnreadableEntry::default());
+
+        let delta = into_card_delta(refused);
+
+        assert_eq!(delta.token, None);
         assert_eq!(delta.changed.len(), 1);
     }
 }

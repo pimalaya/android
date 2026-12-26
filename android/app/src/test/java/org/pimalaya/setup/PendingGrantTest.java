@@ -5,11 +5,13 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import java.util.List;
 import java.util.Set;
 import org.json.JSONObject;
 import org.junit.Before;
@@ -245,7 +247,7 @@ public class PendingGrantTest {
         flow.onBusy = () -> busy[0] = true;
 
         flow.launchSchemeGrant(
-                new OauthFlow.Target("user@example.org", null),
+                new OauthFlow.Target("user@example.org", List.of()),
                 new OauthFlow.AuthServer(
                         "https://auth.example.org/authorize",
                         "https://auth.example.org/token"),
@@ -254,6 +256,25 @@ public class PendingGrantTest {
 
         assertTrue(busy[0]);
         assertNotNull(new PendingGrantStore(context).load());
+    }
+
+    @Test
+    public void aGrantAsksForEveryServerItSignsInTo() {
+        MainActivity host = Robolectric.buildActivity(MainActivity.class).get();
+        List<String> servers = List.of("imap.example.org", "smtp.example.org");
+
+        flow(host)
+                .launchSchemeGrant(
+                        new OauthFlow.Target("user@example.org", servers),
+                        new OauthFlow.AuthServer(
+                                "https://auth.example.org/authorize",
+                                "https://auth.example.org/token"),
+                        new OauthRequest("client", null, Oauth.REDIRECT_URI, "mail offline_access"),
+                        "https://auth.example.org");
+
+        Uri opened = shadowOf(host).getNextStartedActivity().getData();
+        assertEquals(servers, opened.getQueryParameters("resource"));
+        host.io.shutdownNow();
     }
 
     /**
@@ -281,7 +302,8 @@ public class PendingGrantTest {
                 persisted());
 
         flow.launchSchemeGrant(
-                new OauthFlow.Target("user@example.org", "https://api.example.org/jmap/session"),
+                new OauthFlow.Target(
+                        "user@example.org", List.of("https://api.example.org/jmap/session")),
                 new OauthFlow.AuthServer(
                         "https://auth.example.org/authorize",
                         "https://auth.example.org/token"),
@@ -292,7 +314,7 @@ public class PendingGrantTest {
                 persisted());
 
         flow.launchSchemeGrant(
-                new OauthFlow.Target("example.org", null),
+                new OauthFlow.Target("example.org", List.of()),
                 new OauthFlow.AuthServer(
                         "https://auth.example.org/authorize",
                         "https://auth.example.org/token"),

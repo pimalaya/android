@@ -7,9 +7,9 @@
      subject follows, ended by its marks, read from the edge inwards: the
      paperclip of a message carrying an attachment, the star of an
      important one; then the mailbox and account a merged list has to say.
-     An unread message's badge sits on the disc's top-right edge
-     (avatar_slot.xml), so it shifts nothing: read and unread rows keep
-     their discs and times in one column. A long press selects the row, the
+     An unread message's dot sits in the gutter before the disc, so it
+     shifts nothing: read and unread rows keep their discs and times in
+     one column. A long press selects the row, the
      disc turning into a check. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
@@ -24,7 +24,21 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
-        android:paddingStart="14dp">
+        android:clipToPadding="false"
+        android:paddingStart="@dimen/row_gutter">
+
+        <!-- An unread message's dot, in the gutter: 6dp from the card's edge,
+             its margins adding up to nothing, so it shifts no row. -->
+        <View
+            android:id="@+id/message_unread"
+            android:layout_width="8dp"
+            android:layout_height="8dp"
+            android:layout_marginStart="-12dp"
+            android:layout_marginTop="29dp"
+            android:layout_marginEnd="4dp"
+            android:background="@drawable/unread_badge"
+            android:contentDescription="@string/unread"
+            android:visibility="gone" />
 
         <include layout="@layout/avatar_slot" />
 
@@ -109,8 +123,7 @@
                         android:layout_height="16dp"
                         android:layout_marginStart="8dp"
                         android:contentDescription="@string/message_flagged"
-                        android:src="@drawable/ic_star_filled"
-                        android:tint="@color/star" />
+                        android:src="@drawable/ic_star_marked" />
 
                     <ImageView
                         android:id="@+id/message_attachment"

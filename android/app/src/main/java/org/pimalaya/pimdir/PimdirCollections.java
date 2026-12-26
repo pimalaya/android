@@ -97,7 +97,9 @@ public final class PimdirCollections {
                 // says (the queue's ON DELETE RESTRICT would refuse the
                 // whole replace): a sent mailbox the server renamed while a
                 // message waits to go, say. The next replace takes it.
-                if (!listed.contains(stale) && !anchorsQueued(db, stale)) {
+                if (!listed.contains(stale)
+                        && !anchorsQueued(db, stale)
+                        && (listed.isEmpty() || !holdsUnsent(db, stale))) {
                     PimdirDb.exec(
                             db, "DELETE_COLLECTION", PimdirSql.values("collection", stale));
                 }
@@ -444,6 +446,23 @@ public final class PimdirCollections {
                         db,
                         "COLLECTION_HOLDS_ACTIONS",
                         PimdirSql.values("collection", collection))) {
+            return cursor.moveToFirst() && cursor.getInt(0) == 1;
+        }
+    }
+
+    /**
+     * Whether a collection holds a body its server has not got: a create
+     * never pushed, the destination of a staged move included, or an edit.
+     *
+     * <p>Dropped with it, the move's source would push a plain delete.
+     */
+    private static boolean holdsUnsent(SQLiteDatabase db, String collection) {
+        try (Cursor cursor =
+                PimdirDb.query(
+                        db,
+                        "COLLECTION_HOLDS_UNSENT",
+                        PimdirSql.values(
+                                "collection", collection, "source", PimdirStorage.SERVER))) {
             return cursor.moveToFirst() && cursor.getInt(0) == 1;
         }
     }

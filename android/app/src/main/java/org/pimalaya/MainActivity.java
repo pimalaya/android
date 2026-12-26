@@ -84,6 +84,7 @@ import org.pimalaya.sync.SyncPasses;
 import org.pimalaya.sync.SyncStamps;
 import org.pimalaya.trash.DeletedItemsPage;
 import org.pimalaya.ui.Avatar;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.ListHeader;
 import org.pimalaya.ui.Panels;
@@ -409,15 +410,8 @@ public class MainActivity extends Host
                             }
                         });
 
-        setUpFab(R.id.fab);
         findViewById(R.id.fab).setOnClickListener(view -> onFabClick());
         findViewById(R.id.fab_extended).setOnClickListener(view -> onFabClick());
-        ((android.widget.ImageView) findViewById(R.id.fab_extended_icon))
-                .setImageTintList(ColorStateList.valueOf(accentContrast()));
-        ((TextView) findViewById(R.id.fab_extended_label)).setTextColor(accentContrast());
-        ((TextView) findViewById(R.id.bar_send)).setTextColor(accentContrast());
-        ((TextView) findViewById(R.id.bar_send))
-                .setCompoundDrawableTintList(ColorStateList.valueOf(accentContrast()));
         findViewById(R.id.bar_send).setOnClickListener(view -> compose.send());
         findViewById(R.id.bar_send).setOnLongClickListener(view -> sendMenu(view));
         for (int page : PAGES) {
@@ -427,7 +421,6 @@ public class MainActivity extends Host
         for (int panel : Domains.PANELS) {
             findViewById(Domains.buttonOf(panel)).setOnClickListener(view -> switchDomain(panel));
         }
-        ((TextView) findViewById(R.id.nav_mail_badge)).setTextColor(accentContrast());
         findViewById(R.id.bar_filter).setOnClickListener(view -> openFilter());
         findViewById(R.id.tasks_clarify).setOnClickListener(view -> tasksList.clarifyInbox());
         findViewById(R.id.tasks_review).setOnClickListener(view -> tasksList.openReview());
@@ -865,25 +858,19 @@ public class MainActivity extends Host
     /** Gates a conflict form's save FAB: the save once ready, else an error. */
     @Override
     public void gateSave(boolean ready, int icon, int description) {
-        android.widget.ImageButton fab = findViewById(R.id.fab);
+        TextView fab = findViewById(R.id.fab);
         if (ready) {
             fab.setBackgroundTintList(null);
-            fab.setImageResource(icon);
-            fab.setImageTintList(android.content.res.ColorStateList.valueOf(accentContrast()));
-            fab.setContentDescription(getString(description));
+            drawFab(icon, description);
             setFabEnabled(R.id.fab, true);
             return;
         }
 
         // NOTE: the error tone at full strength, so rows awaiting review
         // read as a signal, not as a dimmed save.
-        fab.setBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(
-                        resolveColor(android.R.attr.colorError)));
-        fab.setImageResource(R.drawable.ic_diverged);
-        fab.setImageTintList(
-                android.content.res.ColorStateList.valueOf(
-                        resolveColor(android.R.attr.textColorPrimary)));
+        fab.setBackgroundTintList(ColorStateList.valueOf(getColor(R.color.error)));
+        drawFab(R.drawable.ic_diverged, 0);
+        inkFab(getColor(R.color.surface));
         fab.setContentDescription(getString(R.string.contact_diverged_pending));
         fab.setEnabled(false);
         fab.setAlpha(1f);
@@ -1036,12 +1023,12 @@ public class MainActivity extends Host
     @Override
     public void setAuthLoading(int buttonId, int progressId, boolean loading) {
         View button = findViewById(buttonId);
-        if (button instanceof android.widget.ImageButton) {
+        if (buttonId == R.id.fab) {
             setFabEnabled(buttonId, !loading);
-            ((android.widget.ImageButton) button).setImageAlpha(loading ? 0 : 255);
+            inkFab(loading ? android.graphics.Color.TRANSPARENT : accentContrast());
         } else {
-            // NOTE: a pill dims as when disabled and keeps its label, the
-            // loader turning at its end in the label's colour.
+            // NOTE: a wide button dims as when disabled and keeps its label,
+            // the loader turning at its end in the label's colour.
             button.setEnabled(!loading);
             button.setAlpha(loading ? 0.4f : 1f);
             // NOTE: and nothing else on the step answers until it is done,
@@ -1094,10 +1081,25 @@ public class MainActivity extends Host
         fab.setAlpha(enabled ? 1f : 0.4f);
     }
 
-    /** Tints a floating action button's icon to contrast the accent disc. */
-    private void setUpFab(int id) {
-        android.widget.ImageButton fab = findViewById(id);
-        fab.setImageTintList(android.content.res.ColorStateList.valueOf(accentContrast()));
+    /**
+     * Draws the page's save button: its glyph, then its word, or its glyph
+     * alone for {@code word} 0.
+     */
+    private void drawFab(int icon, int word) {
+        TextView fab = findViewById(R.id.fab);
+        fab.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0);
+        fab.setText(word == 0 ? "" : getString(word));
+        fab.setCompoundDrawablePadding(word == 0 ? 0 : dp(10));
+        fab.setPaddingRelative(dp(16), 0, dp(word == 0 ? 16 : 20), 0);
+        fab.setContentDescription(word == 0 ? null : getString(word));
+        inkFab(accentContrast());
+    }
+
+    /** Colours the save button's glyph and word, which its loader hides. */
+    private void inkFab(int color) {
+        TextView fab = findViewById(R.id.fab);
+        fab.setTextColor(color);
+        fab.setCompoundDrawableTintList(ColorStateList.valueOf(color));
     }
 
     @Override
@@ -1225,7 +1227,7 @@ public class MainActivity extends Host
 
     /** The About dialog: version and pitch, a Website link and a bug report. */
     private void showAbout() {
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(this, R.style.AppNotice)
                 .setTitle(R.string.app_name)
                 .setMessage(getString(R.string.about_body, appVersion()))
                 .setPositiveButton(android.R.string.ok, null)
@@ -1280,7 +1282,7 @@ public class MainActivity extends Host
         address.setText(email);
         address.setTextColor(resolveColor(android.R.attr.textColorPrimary));
         address.setTextSize(16);
-        address.setTypeface(null, android.graphics.Typeface.BOLD);
+        address.setTypeface(Faces.MEDIUM);
         address.setSingleLine(true);
         address.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
@@ -1525,7 +1527,7 @@ public class MainActivity extends Host
      * The agenda's and the Tasks list's pull ({@link
      * SyncCoordinator#syncCalendars}).
      */
-    void syncCalendars() {
+    private void syncCalendars() {
         sync.syncCalendars();
     }
 
@@ -1558,12 +1560,12 @@ public class MainActivity extends Host
     }
 
     /** The contacts list's pull ({@link SyncCoordinator#syncContacts}). */
-    void syncContacts() {
+    private void syncContacts() {
         sync.syncContacts();
     }
 
     /** The drawer's sync of every domain ({@link SyncCoordinator#syncAll}). */
-    void syncAll() {
+    private void syncAll() {
         sync.syncAll();
     }
 
@@ -1656,19 +1658,17 @@ public class MainActivity extends Host
             ((android.widget.ImageView) indicator.getChildAt(0))
                     .setImageTintList(
                             ColorStateList.valueOf(
-                                    ui.resolveColor(
+                                    getColor(
                                             selected
-                                                    ? android.R.attr.textColorPrimary
-                                                    : android.R.attr.textColorSecondary)));
+                                                    ? R.color.accent_mark
+                                                    : R.color.ink_secondary)));
             TextView label = (TextView) item.getChildAt(1);
             label.setTextColor(
                     ui.resolveColor(
                             selected
                                     ? android.R.attr.textColorPrimary
                                     : android.R.attr.textColorSecondary));
-            label.setTypeface(
-                    null,
-                    selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            label.setTypeface(selected ? Faces.MEDIUM : android.graphics.Typeface.DEFAULT);
         }
         findViewById(R.id.bottom_nav).setVisibility(View.VISIBLE);
 
@@ -2189,12 +2189,10 @@ public class MainActivity extends Host
     /** The screens by panel id, as activity_main.xml includes them. */
     private final Map<Integer, Screen> screens = new HashMap<>();
 
-    /** Raises the shared FAB as a list screen's add button. */
+    /** Raises the shared FAB, naming what it does. */
     private void addFab(int icon, int description) {
-        android.widget.ImageButton fab = findViewById(R.id.fab);
-        fab.setImageResource(icon);
-        fab.setContentDescription(getString(description));
-        fab.setVisibility(View.VISIBLE);
+        drawFab(icon, description);
+        findViewById(R.id.fab).setVisibility(View.VISIBLE);
     }
 
     /** Fills the screen table; every entry reads like one screen's card. */
@@ -2352,10 +2350,7 @@ public class MainActivity extends Host
                     // NOTE: the books are placed from the form's Address book
                     // section, as an entry's calendar is picked on its page.
                     findViewById(R.id.contact_add_field).setVisibility(View.VISIBLE);
-                    android.widget.ImageButton fab = findViewById(R.id.fab);
-                    fab.setImageResource(R.drawable.ic_check);
-                    fab.setContentDescription(getString(R.string.contact_save));
-                    fab.setVisibility(View.VISIBLE);
+                    addFab(R.drawable.ic_check, R.string.contact_save);
                     updateSaveEnabled();
                 };
         contact.fab = editor::save;
@@ -2404,13 +2399,11 @@ public class MainActivity extends Host
         // goes up over it.
         main.post(() -> sync.firstSyncIfOwed(domainOf(panel)));
 
-        android.widget.ImageButton fab = findViewById(R.id.fab);
-
-        fab.setImageAlpha(255);
+        View fab = findViewById(R.id.fab);
         fab.setBackgroundTintList(null);
         fab.setVisibility(View.GONE);
         findViewById(R.id.fab_extended).setVisibility(View.GONE);
-        fab.setImageTintList(android.content.res.ColorStateList.valueOf(accentContrast()));
+        inkFab(accentContrast());
         findViewById(R.id.fab_progress).setVisibility(View.GONE);
         setFabEnabled(R.id.fab, true);
 
@@ -2518,7 +2511,7 @@ public class MainActivity extends Host
             return new ArrayList<>();
         }
         if (store.takeLost()) {
-            new AlertDialog.Builder(this)
+            new AlertDialog.Builder(this, R.style.AppNotice)
                     .setTitle(R.string.accounts_lost_title)
                     .setMessage(R.string.accounts_lost)
                     .setPositiveButton(android.R.string.ok, null)

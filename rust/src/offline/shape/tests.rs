@@ -8,10 +8,35 @@
 use std::collections::BTreeMap;
 
 use io_pimdir::sql;
-use rusqlite::{Connection, types::Value};
+use rusqlite::{Connection, Error, types::Value};
 use sha2::{Digest, Sha256};
 
-use crate::offline::shape::{APP, SHAPE, statements, uncommented};
+use crate::offline::shape::{SHAPE, migrations, statements};
+
+/// The directory of the app's own statements under pimdir/queries/.
+const APP: &str = "app";
+
+/// A text with its `--` comments taken out, string literals kept whole.
+fn uncommented(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            quoted = !quoted;
+        } else if !quoted && c == '-' && chars.peek() == Some(&'-') {
+            for skipped in chars.by_ref() {
+                if skipped == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// A body name of STORAGE §5's shape: 52 letters of one kind.
 fn hash(letter: char) -> String {
@@ -165,7 +190,7 @@ fn split(text: &str) -> Vec<String> {
 /// or the error that rolled it back.
 fn run(db: &Connection, text: Text, call: &Call) -> Result<Vec<String>, String> {
     db.execute_batch("BEGIN IMMEDIATE;").unwrap();
-    let ran = (|| -> Result<Vec<String>, rusqlite::Error> {
+    let ran = (|| -> Result<Vec<String>, Error> {
         db.execute("DELETE FROM temp.param", [])?;
         for (slot, values) in &call.lists {
             for (position, value) in values.iter().enumerate() {
@@ -887,7 +912,7 @@ fn the_schema_is_the_canonical_one() {
     // NOTE: one on-disk format (STORAGE §4.1, §6): the shape forks
     // statements, never the schema, so a store the canonical text wrote
     // opens as the same store.
-    assert_eq!(crate::offline::shape::migrations(), sql::MIGRATIONS);
+    assert_eq!(migrations(), sql::MIGRATIONS);
 }
 
 /// One read of the shape as the Java owner binds it: each row's cells by

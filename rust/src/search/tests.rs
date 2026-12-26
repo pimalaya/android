@@ -25,11 +25,14 @@ use io_pimdir::{
         coverage::{PimdirSearchTemporal, PimdirSearchUnread},
         query::PimdirQuery,
     },
+    sql,
     summary::{
         self, PimdirAddress, PimdirSummary, file::PimdirFileSummary, mail::PimdirMailSummary,
     },
 };
-use serde_json::Value as Json;
+use jiff::{Timestamp, tz::TimeZone};
+use serde_json::{Value as Json, from_str};
+use tempfile::tempdir;
 
 use crate::{
     offline::shape as store_shape,
@@ -40,22 +43,74 @@ use crate::{
         floor::{FLOOR, Floor},
         held::{self, Held},
         lists, refresh,
-        shape::{self, APP, SHAPE},
-        sql::{IndexSql, int, query, text},
+        shape::{self, SHAPE},
+        sql::{IndexSql, Step, int, query, text},
     },
 };
 
-/// io-pimdir's vendored spec ([`crate::offline::tests::io_pimdir_spec_dir`]).
+/// The directory of the app's own index statements under pimdir/queries/.
+const APP: &str = "index";
+
+/// The pimdir spec io-pimdir vendors (spec/), so its vectors run against
+/// the bridge: `PIMALAYA_IO_PIMDIR_SPEC`, else the source cargo fetched
+/// of the io-pimdir rust/Cargo.lock locks, a git checkout or a registry
+/// package.
+fn io_pimdir_spec_dir() -> PathBuf {
+    if let Ok(dir) = env::var("PIMALAYA_IO_PIMDIR_SPEC") {
+        return PathBuf::from(dir);
+    }
+
+    let lock = include_str!("../../Cargo.lock");
+    let package = lock
+        .split("[[package]]")
+        .find(|package| package.contains("\nname = \"io-pimdir\"\n"))
+        .expect("io-pimdir in Cargo.lock");
+    let field = |name: &str| {
+        package
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(|value| value.trim_matches('"'))
+            .unwrap_or_default()
+    };
+    let version = field("version = ");
+    let source = field("source = ");
+
+    let home = env::var("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env::var("HOME").unwrap()).join(".cargo"));
+    let (root, name) = match source.split_once('#') {
+        Some((_, commit)) => (home.join("git/checkouts"), commit[..7].to_string()),
+        None => (home.join("registry/src"), format!("io-pimdir-{version}")),
+    };
+    let found = fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join(&name).join("spec"))
+        .find(|spec| spec.join("vectors").is_dir());
+
+    found.unwrap_or_else(|| {
+        panic!(
+            "no io-pimdir {version} spec with its vectors under {}: the \
+             published crate leaves them out, point \
+             PIMALAYA_IO_PIMDIR_SPEC at a checkout's spec/ (the devshell \
+             sets it from flake.nix's ioPimdirVersion)",
+            root.display()
+        )
+    })
+}
+
+/// io-pimdir's vendored spec ([`io_pimdir_spec_dir`]).
 fn spec() -> PathBuf {
-    crate::offline::tests::io_pimdir_spec_dir()
+    io_pimdir_spec_dir()
 }
 
 fn json(path: &Path) -> Json {
-    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
 
 /// An index.db beside a store at `dir`, the store attached, on the floor.
-pub(crate) fn index(dir: &Path) -> Floor {
+fn index(dir: &Path) -> Floor {
     let mut floor = Floor::open(&dir.join("index.db"));
     let store = dir.join("pimdir.db");
     floor.exec(&format!(
@@ -76,7 +131,7 @@ fn served(name: &str) -> String {
 
 /// Builds the index if empty and folds the whole feed, a run a
 /// transaction, at `now`; answers the runs.
-pub(crate) fn refreshed(floor: &mut Floor, dir: &Path, now: i64, batch: usize) -> usize {
+fn refreshed(floor: &mut Floor, dir: &Path, now: i64, batch: usize) -> usize {
     refreshed_in(floor, dir, now, batch, "UTC")
 }
 
@@ -120,7 +175,7 @@ fn checked<'a>(kind: &'a str, name: String, text: &str) -> Vec<(&'a str, String,
 fn served_index_sql_holds_to_the_sqlite_floor() {
     let floor = env::var("PIMALAYA_SQLITE_FLOOR")
         .expect("PIMALAYA_SQLITE_FLOOR is unset: run the tests through `nix develop`");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let store = dir.path().join("pimdir.db");
     let mut shell = Command::new(format!("{floor}/bin/sqlite3"))
         .arg(&store)
@@ -166,14 +221,7 @@ fn served_index_sql_holds_to_the_sqlite_floor() {
             continue;
         };
         let ends = Vec::new();
-        let mut compiled = Compiled::new(
-            &parsed,
-            ends,
-            Vec::new(),
-            Vec::new(),
-            0,
-            jiff::tz::TimeZone::UTC,
-        );
+        let mut compiled = Compiled::new(&parsed, ends, Vec::new(), Vec::new(), 0, TimeZone::UTC);
         for sort in [Sort::NewestFirst, Sort::Title] {
             let select = compiled.select(sort, Some((10, 0)), None);
             texts.extend(checked("statement", case["query"].to_string(), &select));
@@ -228,7 +276,7 @@ fn every_name_the_bridge_binds_is_served() {
         include_str!("../ffi/search.rs"),
         include_str!("tests.rs"),
     ];
-    let canonical: BTreeMap<&str, &str> = io_pimdir::sql::search::all().collect();
+    let canonical: BTreeMap<&str, &str> = sql::search::all().collect();
     let served = shape::statements();
     let mut bound = BTreeSet::new();
     for name in canonical.keys() {
@@ -263,9 +311,9 @@ fn forked_digest(text: &str) -> Option<&str> {
 fn every_index_fork_names_the_canonical_text_it_rewrites() {
     use sha2::{Digest, Sha256};
 
-    let mut canonical: BTreeMap<&str, &str> = io_pimdir::sql::search::all().collect();
-    canonical.insert("MIGRATION_0001", io_pimdir::sql::search::MIGRATIONS[0]);
-    let mut forks: Vec<(&str, &str)> = crate::offline::shape::INDEX
+    let mut canonical: BTreeMap<&str, &str> = sql::search::all().collect();
+    canonical.insert("MIGRATION_0001", sql::search::MIGRATIONS[0]);
+    let mut forks: Vec<(&str, &str)> = store_shape::INDEX
         .iter()
         .filter(|(_, profile, _)| *profile != APP)
         .map(|(name, _, text)| (*name, *text))
@@ -286,7 +334,7 @@ fn every_index_fork_names_the_canonical_text_it_rewrites() {
              canonical one again, then restate its digest",
         );
     }
-    for (name, profile, _) in crate::offline::shape::INDEX {
+    for (name, profile, _) in store_shape::INDEX {
         if *profile == APP {
             assert!(
                 !canonical.contains_key(name),
@@ -297,7 +345,7 @@ fn every_index_fork_names_the_canonical_text_it_rewrites() {
 }
 
 /// One placement, the owner's write of what a source listed.
-pub(crate) fn placement(
+fn placement(
     collection: &str,
     handle: &str,
     link_id: &str,
@@ -528,9 +576,9 @@ fn build(spec: &Path, dir: &Path) {
 }
 
 /// An RFC 3339 instant in UTC as Unix seconds.
-pub(crate) fn unix(instant: &str) -> i64 {
-    jiff::Timestamp::strptime("%Y-%m-%dT%H:%M:%SZ", instant)
-        .or_else(|_| instant.parse::<jiff::Timestamp>())
+fn unix(instant: &str) -> i64 {
+    Timestamp::strptime("%Y-%m-%dT%H:%M:%SZ", instant)
+        .or_else(|_| instant.parse::<Timestamp>())
         .unwrap()
         .as_second()
 }
@@ -685,7 +733,7 @@ fn covers(floor: &mut Floor, now: i64, query: &str, case: &Json) -> Option<Strin
 #[test]
 fn the_search_vectors_answer_on_the_floor() {
     let spec = spec();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     // Held throughout: a child another test forks keeps a released owner
     // lock until its exec, so a reopen could find the store owned.
     let _held = PimdirStore::open(dir.path()).unwrap();
@@ -836,7 +884,7 @@ fn seqs(floor: &mut Floor, query: &str) -> Vec<i64> {
 /// its text included.
 #[test]
 fn a_refresh_follows_the_store_in_chunks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let _held = PimdirStore::open(dir.path()).unwrap();
     file_message(
         dir.path(),
@@ -873,7 +921,7 @@ fn a_refresh_follows_the_store_in_chunks() {
 /// One count off the index.
 fn floor_count(floor: &mut Floor, sql: &str) -> i64 {
     let rows = floor
-        .run(vec![crate::search::sql::Step {
+        .run(vec![Step {
             sql: sql.into(),
             args: Vec::new(),
             read: true,
@@ -886,7 +934,7 @@ fn floor_count(floor: &mut Floor, sql: &str) -> i64 {
 /// of this shape, or one built from another store, is rebuilt.
 #[test]
 fn an_index_of_another_shape_is_refused_and_an_older_one_rebuilt() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     file_message(dir.path(), message("a@x", "Alpha", "text"));
     let mut floor = index(dir.path());
     refreshed(&mut floor, dir.path(), 0, 10);
@@ -1020,7 +1068,7 @@ fn index_versions_order_drafts_by_number_below_every_release() {
 /// A query the language refuses answers its refusal, never hits.
 #[test]
 fn a_refused_query_answers_its_refusal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     file_message(dir.path(), message("a@x", "Alpha", "text"));
     let mut floor = index(dir.path());
     refreshed(&mut floor, dir.path(), 0, 10);
@@ -1041,7 +1089,7 @@ fn a_refused_query_answers_its_refusal() {
 /// word of the query.
 #[test]
 fn a_hit_carries_a_snippet_of_its_body() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let filler = "word ".repeat(80);
     file_message(
         dir.path(),
@@ -1082,7 +1130,7 @@ fn a_hit_carries_a_snippet_of_its_body() {
 /// one, the platform's own below API 35, takes its write lock.
 #[test]
 fn a_run_holds_the_store_writer_off_never() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     file_message(dir.path(), message("a@x", "Alpha", "text"));
     let mut floor = index(dir.path());
     refreshed(&mut floor, dir.path(), 0, 10);
@@ -1096,7 +1144,7 @@ fn a_run_holds_the_store_writer_off_never() {
         floor.exec(&begin);
         query(&mut floor, "LOAD_CHANGE_CURSOR", &[]).unwrap();
         floor.exec("INSERT INTO missing(collection, seq) SELECT collection, seq FROM placement");
-        let wrote = writer.run(vec![crate::search::sql::Step {
+        let wrote = writer.run(vec![Step {
             sql: write.into(),
             args: Vec::new(),
             read: false,
@@ -1113,7 +1161,7 @@ fn a_run_holds_the_store_writer_off_never() {
 #[test]
 #[ignore]
 fn index_weight_per_message() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let _held = PimdirStore::open(dir.path()).unwrap();
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut word = || {
@@ -1192,7 +1240,7 @@ fn file_entry(dir: &Path, handle: &str, body: &str) {
 /// an item deleted since the refresh left out.
 #[test]
 fn the_agenda_reads_occurrences_with_their_rows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let _held = PimdirStore::open(dir.path()).unwrap();
     file_entry(
         dir.path(),
@@ -1286,7 +1334,7 @@ fn seqs_at(floor: &mut Floor, query: &str, now: i64) -> Vec<i64> {
 /// refused as `reserved-form`, its span said.
 #[test]
 fn the_draft_17_query_forms_answer_on_the_floor() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let _held = PimdirStore::open(dir.path()).unwrap();
     file_message(dir.path(), message("a@x", "Alpha", "the roadmap"));
     file_message(dir.path(), message("b@x", "Beta", "the budget"));
@@ -1353,7 +1401,7 @@ fn page_after(
 #[test]
 fn a_hit_arriving_between_two_pages_repeats_and_hides_nothing() {
     for sort in [Sort::NewestFirst, Sort::Title] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let _held = PimdirStore::open(dir.path()).unwrap();
         file_message(dir.path(), message("b@x", "Beta", "the roadmap"));
         file_message(dir.path(), message("c@x", "Gamma", "the roadmap"));

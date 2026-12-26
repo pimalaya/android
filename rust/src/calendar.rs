@@ -44,6 +44,7 @@ use ical::{
     version::IcalVersion,
 };
 use io_webdav::rfc6578::sync_collection::WebdavSyncDelta;
+use log::warn;
 use serde::Serialize;
 
 use crate::{
@@ -300,14 +301,14 @@ impl<H: Host> Calendars<'_, H> {
             // NOTE: a JMAP round has no cursor and lists in full, and only
             // it knows whether the listing reached its end.
             if self.account.backend != Backend::Jmap {
-                delta.complete = cursor.is_none() && (!dav || delta.complete);
+                delta.complete = round_complete(dav, cursor, delta.complete);
             }
             return Ok(delta);
         }
 
         match self.sync_events_round(calendar_url, None)? {
             Some(mut delta) => {
-                delta.complete = !dav || delta.complete;
+                delta.complete = round_complete(dav, None, delta.complete);
                 Ok(delta)
             }
             None => Err(format!("Initial sync round rejected for {calendar_url}").into()),
@@ -720,7 +721,7 @@ fn task_lists(
             Ok(lists)
         }
         Err(err) if matches!(err.status, Some(401 | 403)) => {
-            log::warn!(
+            warn!(
                 "task lists not granted, listed without them: {}",
                 err.message
             );
@@ -732,7 +733,7 @@ fn task_lists(
 
 /// One WebDAV sync round as the calendar delta it stands for, complete as
 /// far as the listing goes unless the server cut it short or refused a
-/// member row.
+/// member row, whose change the token is past: none is given then.
 fn into_event_delta(delta: WebdavSyncDelta) -> EventDelta {
     let changed = delta
         .changed
@@ -754,9 +755,17 @@ fn into_event_delta(delta: WebdavSyncDelta) -> EventDelta {
         changed,
         bodies: Vec::new(),
         vanished,
-        token: delta.sync_token,
+        token: delta.sync_token.filter(|_| delta.unreadable.is_empty()),
         complete: !delta.truncated && delta.unreadable.is_empty(),
     }
+}
+
+/// Whether a round asked from `cursor` is a complete listing, a DAV one
+/// (`dav`) only when its delta says it is (`listed`): only a first round
+/// lists the whole collection, and a DAV server may cut it short or refuse
+/// a member (RFC 6578 section 3.6), which no entry is retired by.
+fn round_complete(dav: bool, cursor: Option<&str>, listed: bool) -> bool {
+    cursor.is_none() && (!dav || listed)
 }
 
 /// A round that listed events whole: their names and revisions, the
@@ -989,30 +998,19 @@ pub fn raw_value(prop: &IcalProp) -> Option<String> {
 mod tests {
     use std::thread;
 
-    use serde_json::{Value, json};
-
-    use crate::{
-        account::{Account, Backend},
-        calendar::{Calendars, EventCreate, expand::expand},
-        client::{
-            Auth, Client,
-            fake::{FakeRequest, FakeResponse, FakeServer},
-        },
-        error::BridgeError,
+    use io_gcal::v3::rest::events::GcalEvent;
+    use io_msgraph::v1::rest::users::events::MsgraphEvent;
+    use io_webdav::{
+        rfc4918::typed::WebdavUnreadableEntry,
+        rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncDelta},
     };
+    use serde_json::{json, to_value};
 
-    pub fn object(body: &str) -> String {
+    use crate::calendar::{anchor::anchored, expand::expand, into_event_delta, round_complete};
+
+    fn object(body: &str) -> String {
         format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
     }
-
-    /// A zone defined by the object alone, under a name no database
-    /// knows: the rules of Paris since 1996.
-    pub const ROMANCE: &str = "BEGIN:VTIMEZONE\r\nTZID:/example.org/Romance\r\n\
-         BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nTZOFFSETFROM:+0100\r\n\
-         TZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n\
-         BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nTZOFFSETFROM:+0200\r\n\
-         TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
-         END:VTIMEZONE\r\n";
 
     #[test]
     fn a_hostile_nesting_is_refused_on_a_java_stack() {
@@ -1064,61 +1062,16 @@ mod tests {
         )
     }
 
-    /// Creates the floating series on an account of `backend` over a server
-    /// answering a create with what it was sent, and answers the body it
-    /// was sent.
-    fn created_floating(backend: Backend, base_url: &str) -> Result<Value, BridgeError> {
-        let mut posted = Value::Null;
-        let mut client = Client::new(FakeServer::new(|request: &FakeRequest| {
-            match request.method.as_str() {
-                "POST" => {
-                    posted = request.json();
-                    let mut created = posted.clone();
-                    created["id"] = json!("m");
-                    created["etag"] = json!("\"1\"");
-                    created["changeKey"] = json!("k1");
-                    FakeResponse::json(201, &created)
-                }
-                "GET" => {
-                    let mut stored = posted.clone();
-                    stored["id"] = json!("m");
-                    stored["changeKey"] = json!("k1");
-                    FakeResponse::json(200, &stored)
-                }
-                other => panic!("unexpected {other} {}", request.path),
-            }
-        }));
-        let account = Account {
-            base_url,
-            backend,
-            auth: Auth::Bearer("token"),
-            zone: "Europe/Paris",
-        };
-        let ical = floating_series();
-        let event = EventCreate {
-            id: "floating.ics",
-            ical: &ical,
-            address: "jane@example.com",
-            anchor: PARIS,
-        };
-        let calendar = format!("{base_url}/cal");
-        let created = Calendars {
-            client: &mut client,
-            account: &account,
-        }
-        .create_event(&calendar, &event);
-        drop(client);
-        created.map(|_| posted)
-    }
-
     /// A floating series is anchored in the phone's zone for Google and
     /// Graph, which store no floating time: its start in that zone, its
     /// `UNTIL` the UTC instant 10:00 in Paris names (RFC 5545 3.3.10).
     #[test]
     fn a_floating_series_is_created_anchored_in_the_phones_zone() {
-        let google = created_floating(Backend::Google, "google://jane@example.com")
-            .map_err(|err| err.message)
-            .unwrap();
+        let anchored = anchored(&floating_series(), PARIS).unwrap();
+        let anchored = anchored.expect("a floating series is anchored");
+
+        let google = GcalEvent::from_ical(anchored.as_bytes()).unwrap();
+        let google = to_value(google).unwrap();
         assert_eq!(
             google["start"]["dateTime"], "2026-11-23T10:00:00",
             "{google}"
@@ -1130,9 +1083,8 @@ mod tests {
             "{google}"
         );
 
-        let graph = created_floating(Backend::Graph, "msgraph://outlook")
-            .map_err(|err| err.message)
-            .unwrap();
+        let graph = MsgraphEvent::create_from_ical(anchored.as_bytes()).unwrap();
+        let graph = to_value(graph).unwrap();
         assert_eq!(graph["start"]["dateTime"], "2026-11-23T10:00:00", "{graph}");
         assert_ne!(graph["start"]["timeZone"], "UTC", "{graph}");
         assert_eq!(
@@ -1141,50 +1093,68 @@ mod tests {
         );
     }
 
+    /// A delta naming `c1.ics` changed, cut short when `truncated`.
+    fn delta(truncated: bool) -> WebdavSyncDelta {
+        WebdavSyncDelta {
+            changed: vec![WebdavSyncChange {
+                href: "/cal/c1.ics".into(),
+                etag: Some("e1".into()),
+            }],
+            sync_token: Some("t1".into()),
+            truncated,
+            ..Default::default()
+        }
+    }
+
     /// A first round the server cut short is no complete listing, so the
-    /// engine retires no entry it did not list (RFC 6578 section 3.6).
+    /// engine retires no entry it did not list (RFC 6578 section 3.6); a
+    /// round asked from a cursor never is, and one off DAV always is.
     #[test]
     fn a_first_round_cut_short_is_not_complete() {
-        let mut reports = 0;
-        let mut client = Client::new(crate::client::webdav::tests::cutting(&mut reports));
-        let account = Account {
-            base_url: "https://dav.example.com/",
-            backend: Backend::Carddav,
-            auth: Auth::Bearer("token"),
-            zone: "",
-        };
+        let cut = into_event_delta(delta(true));
 
-        let delta = Calendars {
-            client: &mut client,
-            account: &account,
-        }
-        .sync_events("https://dav.example.com/book/", None)
-        .unwrap();
-
-        assert!(!delta.complete, "nothing is retired by absence");
-        assert_eq!(delta.changed.len(), 1);
+        assert!(
+            !round_complete(true, None, cut.complete),
+            "nothing is retired by absence"
+        );
+        assert_eq!(cut.changed.len(), 1);
+        let whole = into_event_delta(delta(false));
+        assert!(round_complete(true, None, whole.complete));
+        assert!(!round_complete(true, Some("t0"), whole.complete));
+        assert!(round_complete(false, None, false));
     }
 
     /// A first round holding an entry the server refused (a `403` row) is
     /// no complete listing, so the engine does not retire that entry.
     #[test]
     fn a_first_round_with_a_refused_entry_is_not_complete() {
-        let mut client = Client::new(crate::client::webdav::tests::refusing());
-        let account = Account {
-            base_url: "https://dav.example.com/",
-            backend: Backend::Carddav,
-            auth: Auth::Bearer("token"),
-            zone: "",
-        };
+        let mut refused = delta(false);
+        refused.unreadable.push(WebdavUnreadableEntry {
+            id: "c2.ics".into(),
+            href: "/cal/c2.ics".into(),
+            status: Some(403),
+            ..Default::default()
+        });
 
-        let delta = Calendars {
-            client: &mut client,
-            account: &account,
-        }
-        .sync_events("https://dav.example.com/book/", None)
-        .unwrap();
+        let delta = into_event_delta(refused);
 
-        assert!(!delta.complete, "the refused entry is not retired");
+        assert!(
+            !round_complete(true, None, delta.complete),
+            "the refused entry is not retired"
+        );
+        assert_eq!(delta.changed.len(), 1);
+    }
+
+    /// The token of a delta holding a refused entry is past its change: kept,
+    /// no later delta lists it.
+    #[test]
+    fn a_delta_with_a_refused_entry_moves_no_token() {
+        let mut refused = delta(false);
+        refused.unreadable.push(WebdavUnreadableEntry::default());
+
+        let delta = into_event_delta(refused);
+
+        assert_eq!(delta.token, None);
         assert_eq!(delta.changed.len(), 1);
     }
 }

@@ -16,28 +16,29 @@
 //! over each read ([`overlay`]). Writes go `If-Match` on the task's ETag,
 //! which Google honours (412, as on CalDAV).
 
+use core::future::Future;
+use std::pin::pin;
+
 use ical::tree::cst::{IcalCst, IcalItem};
-use io_gtasks::{
-    coroutine::*,
-    v1::{
-        rest::{
-            tasklists::{
-                GtasksTaskList,
-                list::{GtasksTaskListsList, GtasksTaskListsListParams},
-            },
-            tasks::{
-                GtasksTask, GtasksTaskStatus,
-                delete::GtasksTaskDelete,
-                get::GtasksTaskGet,
-                insert::GtasksTaskInsert,
-                list::{GtasksTasksList, GtasksTasksListParams},
-                patch::GtasksTaskPatch,
-            },
+use io_free::io::Io;
+use io_gtasks::v1::{
+    rest::{
+        tasklists::{
+            GtasksTaskList,
+            list::{GtasksTasklistListParams, gtasks_tasklist_list},
         },
-        send::{GTASKS_API_BASE, GtasksSendError, GtasksSendOutput},
+        tasks::{
+            GtasksTask, GtasksTaskStatus,
+            delete::gtasks_task_delete,
+            get::gtasks_task_get,
+            insert::gtasks_task_insert,
+            list::{GtasksTaskListParams, gtasks_task_list},
+            patch::gtasks_task_patch,
+        },
     },
+    send::{GTASKS_API_BASE, GtasksSendError},
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_http::coroutine::Http;
 use jiff::Timestamp;
 
 use crate::{
@@ -45,10 +46,13 @@ use crate::{
         Calendar, Event, EventDelta, EventRef, child, child_mut, cst_of, edit::remove_named, line,
         scheduled, text,
     },
-    client::{Client, Host},
+    client::{Auth, Client, Host, http::HttpWay},
     error::{BridgeError, coroutine_error},
     offline::default_role,
 };
+
+/// The vocabulary token of every Tasks coroutine.
+const IO: Io<Http> = Io::new();
 
 /// The page size asked for when listing, the API's ceiling.
 const PAGE_SIZE: u32 = 100;
@@ -83,17 +87,16 @@ impl<H: Host> Gtasks<'_, H> {
     /// Lists the user's task lists, as collections taking tasks alone.
     /// Collection URLs are left empty: the caller composes them.
     pub fn list_task_lists(&mut self) -> Result<Vec<Calendar>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::bearer(self.token);
         let mut lists = Vec::new();
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GtasksTaskListsListParams {
+            let params = GtasksTasklistListParams {
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
             };
-            let coroutine =
-                GtasksTaskListsList::new(&auth, &params).map_err(|err| err.to_string())?;
+            let coroutine = gtasks_tasklist_list(IO, &auth, &params);
             let page = self.run(coroutine)?;
             lists.extend(page.items.into_iter().filter_map(task_list));
             match page.next_page_token {
@@ -116,23 +119,11 @@ impl<H: Host> Gtasks<'_, H> {
         list: &str,
         cursor: Option<&str>,
     ) -> Result<Option<EventDelta>, BridgeError> {
-        let now = self.client.host.now();
-        let (since, listed) = match cursor {
-            None => (None, now),
-            Some(cursor) => {
-                let mut parts = cursor.split(' ');
-                let since = parts.next().filter(|part| !part.is_empty());
-                let listed = parts.next().and_then(|part| part.parse::<Timestamp>().ok());
-                match listed {
-                    Some(listed) if since.is_some() && !stale(listed, now) => {
-                        (since.map(str::to_string), listed)
-                    }
-                    _ => return Ok(None),
-                }
-            }
+        let Some((since, listed)) = read_cursor(cursor, Timestamp::now()) else {
+            return Ok(None);
         };
 
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::bearer(self.token);
         let mut changed = Vec::new();
         let mut bodies = Vec::new();
         let mut vanished = Vec::new();
@@ -140,7 +131,7 @@ impl<H: Host> Gtasks<'_, H> {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GtasksTasksListParams {
+            let params = GtasksTaskListParams {
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
                 show_completed: Some(true),
@@ -149,8 +140,7 @@ impl<H: Host> Gtasks<'_, H> {
                 updated_min: since.as_deref(),
                 ..Default::default()
             };
-            let coroutine =
-                GtasksTasksList::new(&auth, list, &params).map_err(|err| err.to_string())?;
+            let coroutine = gtasks_task_list(IO, &auth, list, &params);
             let page = self.run(coroutine)?;
 
             for task in page.items {
@@ -194,10 +184,10 @@ impl<H: Host> Gtasks<'_, H> {
 
     /// The iCalendar objects of the named tasks; a task gone is left out.
     pub fn read_tasks(&mut self, list: &str, ids: &[&str]) -> Result<Vec<Event>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::bearer(self.token);
         let mut events = Vec::with_capacity(ids.len());
         for id in ids {
-            let coroutine = GtasksTaskGet::new(&auth, list, id).map_err(|err| err.to_string())?;
+            let coroutine = gtasks_task_get(IO, &auth, list, id);
             match self.try_run(coroutine)? {
                 Ok(task) if task.deleted.as_option() != Some(&true) => events.push(Event {
                     id: id.to_string(),
@@ -220,17 +210,15 @@ impl<H: Host> Gtasks<'_, H> {
     /// parent it does not know (a task the phone has not synced yet) files
     /// it at the top.
     pub fn create_task(&mut self, list: &str, ical: &str) -> Result<EventRef, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::bearer(self.token);
         let task = GtasksTask::from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
         let parent = task.parent.clone();
 
-        let coroutine = GtasksTaskInsert::new(&auth, list, &task, parent.as_deref(), None)
-            .map_err(|err| err.to_string())?;
+        let coroutine = gtasks_task_insert(IO, &auth, list, &task, parent.as_deref(), None);
         let created = match self.try_run(coroutine)? {
             Ok(created) => created,
             Err(err) if parent.is_some() && matches!(err.status(), Some(400 | 404)) => {
-                let coroutine = GtasksTaskInsert::new(&auth, list, &task, None, None)
-                    .map_err(|err| err.to_string())?;
+                let coroutine = gtasks_task_insert(IO, &auth, list, &task, None, None);
                 self.run(coroutine)?
             }
             Err(err) => return Err(coroutine_error(&err)),
@@ -252,10 +240,9 @@ impl<H: Host> Gtasks<'_, H> {
         ical: &str,
         if_match: Option<&str>,
     ) -> Result<Option<String>, BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
+        let auth = Auth::bearer(self.token);
         let task = GtasksTask::from_ical(ical.as_bytes()).map_err(|err| err.to_string())?;
-        let coroutine = GtasksTaskPatch::new(&auth, list, id, &task, if_match)
-            .map_err(|err| err.to_string())?;
+        let coroutine = gtasks_task_patch(IO, &auth, list, id, &task, if_match);
         let updated = self.run(coroutine)?;
 
         Ok(updated.etag)
@@ -269,49 +256,29 @@ impl<H: Host> Gtasks<'_, H> {
         id: &str,
         if_match: Option<&str>,
     ) -> Result<(), BridgeError> {
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            GtasksTaskDelete::new(&auth, list, id, if_match).map_err(|err| err.to_string())?;
+        let auth = Auth::bearer(self.token);
+        let coroutine = gtasks_task_delete(IO, &auth, list, id, if_match);
         self.run(coroutine)?;
         Ok(())
     }
 
     /// Runs a Tasks coroutine to completion.
-    fn run<C, T>(&mut self, coroutine: C) -> Result<T, BridgeError>
-    where
-        C: GtasksCoroutine<
-                Yield = GtasksYield,
-                Return = Result<GtasksSendOutput<T>, GtasksSendError>,
-            >,
-    {
+    fn run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, GtasksSendError>>,
+    ) -> Result<T, BridgeError> {
         self.try_run(coroutine)?
             .map_err(|err| coroutine_error(&err))
     }
 
     /// [`Self::run`] keeping the API's own error, so a caller can tell its
     /// status apart; the outer error is the transport's.
-    fn try_run<C, T>(&mut self, mut coroutine: C) -> Result<Result<T, GtasksSendError>, BridgeError>
-    where
-        C: GtasksCoroutine<
-                Yield = GtasksYield,
-                Return = Result<GtasksSendOutput<T>, GtasksSendError>,
-            >,
-    {
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                GtasksCoroutineState::Complete(Ok(output)) => return Ok(Ok(output.response)),
-                GtasksCoroutineState::Complete(Err(err)) => return Ok(Err(err)),
-                GtasksCoroutineState::Yielded(GtasksYield::WantsRead) => {
-                    arg = Some(self.client.http_read(GTASKS_API_BASE)?);
-                }
-                GtasksCoroutineState::Yielded(GtasksYield::WantsWrite(bytes)) => {
-                    self.client.http_write(GTASKS_API_BASE, &bytes)?;
-                    arg = None;
-                }
-            }
-        }
+    fn try_run<T>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, GtasksSendError>>,
+    ) -> Result<Result<T, GtasksSendError>, BridgeError> {
+        let coroutine = pin!(coroutine);
+        self.client.http(HttpWay::fixed(GTASKS_API_BASE), coroutine)
     }
 }
 
@@ -418,6 +385,24 @@ pub fn same_task(left: &str, right: &str) -> bool {
     }
 }
 
+/// What a round lists from `cursor` at `now`: the `updated` it lists
+/// since, none for every task, and when the list was last listed in
+/// full. [`None`] when the cursor is unreadable or stale ([`stale`]).
+fn read_cursor(cursor: Option<&str>, now: Timestamp) -> Option<(Option<String>, Timestamp)> {
+    let Some(cursor) = cursor else {
+        return Some((None, now));
+    };
+    let mut parts = cursor.split(' ');
+    let since = parts.next().filter(|part| !part.is_empty());
+    let listed = parts.next().and_then(|part| part.parse::<Timestamp>().ok());
+    match listed {
+        Some(listed) if since.is_some() && !stale(listed, now) => {
+            Some((since.map(str::to_string), listed))
+        }
+        _ => None,
+    }
+}
+
 /// Whether the last full listing is a day old or more.
 fn stale(listed: Timestamp, now: Timestamp) -> bool {
     now.duration_since(listed).as_secs() >= FULL_EVERY_HOURS * 3600
@@ -427,7 +412,7 @@ fn stale(listed: Timestamp, now: Timestamp) -> bool {
 mod tests {
     use jiff::{Timestamp, ToSpan};
 
-    use super::{later, overlay, same_task, stale};
+    use crate::calendar::gtasks::{later, overlay, read_cursor, same_task, stale};
 
     fn todo(lines: &str) -> String {
         format!(
@@ -554,6 +539,24 @@ mod tests {
             "2026-11-06T09:59:59.999Z"
         ));
         assert!(!later("2026-11-06T09:00:00Z", "2026-11-06T09:00:00Z"));
+    }
+
+    /// A first round lists every task from now; a later one lists what
+    /// changed since its watermark, until its full listing is a day old.
+    #[test]
+    fn a_round_lists_from_its_cursor_until_it_ages_out() {
+        let now: Timestamp = "2026-11-06T09:00:00Z".parse().unwrap();
+        let cursor = "2026-11-06T08:30:00.000Z 2026-11-05T10:00:00Z";
+        let listed: Timestamp = "2026-11-05T10:00:00Z".parse().unwrap();
+
+        assert_eq!(read_cursor(None, now), Some((None, now)));
+        assert_eq!(
+            read_cursor(Some(cursor), now),
+            Some((Some("2026-11-06T08:30:00.000Z".into()), listed))
+        );
+        assert_eq!(read_cursor(Some(cursor), listed + 24.hours()), None);
+        assert_eq!(read_cursor(Some(" 2026-11-05T10:00:00Z"), now), None);
+        assert_eq!(read_cursor(Some("2026-11-06T08:30:00Z"), now), None);
     }
 
     #[test]

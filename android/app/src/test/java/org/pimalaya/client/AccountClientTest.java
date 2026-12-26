@@ -2,6 +2,7 @@ package org.pimalaya.client;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.pimalaya.client.ReplyShape.assertMirrors;
 import static org.pimalaya.client.ReplyShape.keys;
 
@@ -173,14 +174,15 @@ public class AccountClientTest {
         ServerMetadata full =
                 ServerMetadata.from(
                         new JSONObject(
-                                "{\"issuer\":\"https://api.example.org\",\"authorization_endpoint\":\"https://api.example.org/authorize\",\"token_endpoint\":\"https://api.example.org/token\",\"registration_endpoint\":\"https://api.example.org/register\",\"scopes_supported\":[\"openid\",\"urn:ietf:params:jmap:mail\",\"offline_access\"]}"));
+                                "{\"issuer\":\"https://api.example.org\",\"authorization_endpoint\":\"https://api.example.org/authorize\",\"token_endpoint\":\"https://api.example.org/token\",\"registration_endpoint\":\"https://api.example.org/register\",\"scopes_supported\":[\"openid\",\"urn:ietf:params:jmap:mail\",\"offline_access\"],\"resources\":[\"imap.example.org\",\"smtp.example.org\"]}"));
         assertEquals(
                 new ServerMetadata(
                         "https://api.example.org",
                         "https://api.example.org/authorize",
                         "https://api.example.org/token",
                         "https://api.example.org/register",
-                        "openid urn:ietf:params:jmap:mail offline_access"),
+                        "openid urn:ietf:params:jmap:mail offline_access",
+                        List.of("imap.example.org", "smtp.example.org")),
                 full);
         assertEquals(true, full.supportsDynamicRegistration());
         assertEquals("offline_access", full.domainScope("mail contacts"));
@@ -195,7 +197,8 @@ public class AccountClientTest {
                         "https://api.example.org/authorize",
                         "https://api.example.org/token",
                         null,
-                        ""),
+                        "",
+                        List.of()),
                 closed);
         assertEquals(false, closed.supportsDynamicRegistration());
         assertEquals(
@@ -203,9 +206,11 @@ public class AccountClientTest {
                 closed.domainScope("mail contacts"));
 
         ServerMetadata blank = ServerMetadata.from(new JSONObject("{\"registration_endpoint\":\"\"}"));
-        assertEquals(new ServerMetadata(null, null, null, "", ""), blank);
+        assertEquals(new ServerMetadata(null, null, null, "", "", List.of()), blank);
         assertEquals(false, blank.supportsDynamicRegistration());
-        assertEquals(new ServerMetadata(null, null, null, null, ""), ServerMetadata.from(new JSONObject("{}")));
+        assertEquals(
+                new ServerMetadata(null, null, null, null, "", List.of()),
+                ServerMetadata.from(new JSONObject("{}")));
     }
 
     @Test
@@ -235,14 +240,22 @@ public class AccountClientTest {
                         + tail,
                 session.authorizeUrl("https://auth.example.org/authorize", google));
 
-        Map<String, String> scheme = new LinkedHashMap<>();
-        scheme.put("resource", "https://api.example.org/jmap/session");
-        scheme.put("login_hint", "jane@example.org");
+        Map<String, String> scheme = Map.of("login_hint", "jane@example.org");
+        String url =
+                session.authorizeUrl(
+                        "https://auth.example.org/authorize",
+                        List.of("https://api.example.org/jmap/session", "imap.example.org"),
+                        scheme);
+        assertTrue(url, url.contains("&login_hint=jane%40example.org&"));
+        assertTrue(
+                url,
+                url.contains(
+                        "&resource=https%3A%2F%2Fapi.example.org%2Fjmap%2Fsession&resource=imap.example.org"));
         assertEquals(
                 base
                         + pkce
-                        + "login_hint=jane%40example.org&redirect_uri=org.pimalaya%3A%2Foauth2redirect&resource=https%3A%2F%2Fapi.example.org%2Fjmap%2Fsession&response_type=code&scope=mail+offline_access&state="
-                        + STATE,
+                        + "login_hint=jane%40example.org&"
+                        + tail,
                 session.authorizeUrl("https://auth.example.org/authorize", scheme));
 
         assertEquals(base + pkce + tail, session.authorizeUrl("https://auth.example.org/authorize", Map.of()));

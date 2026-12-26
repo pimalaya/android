@@ -422,6 +422,8 @@ pub fn flags(seen: bool, answered: bool, flagged: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{from_str, to_string};
+
     use crate::mail::listing::*;
 
     fn scope(since: Option<&str>, until: Option<&str>) -> Scope {
@@ -564,14 +566,14 @@ mod tests {
         assert_eq!(reply.floor, None, "the mailbox is whole below the ceiling");
         assert_eq!(reply.dated, 3);
         assert_eq!(
-            serde_json::to_string(&reply).unwrap(),
+            to_string(&reply).unwrap(),
             r#"{"floor":null,"dated":3,"dates":["2026-09-03T00:00:00Z","2026-09-02T00:00:00Z","2026-09-01T00:00:00Z"]}"#
         );
     }
 
     #[test]
     fn a_request_reads_both_listings() {
-        let delta: MailRequest = serde_json::from_str(
+        let delta: MailRequest = from_str(
             r#"{"listing":{"kind":"delta","checkpoint":"1:42"},"scope":{"since":"2026-04-01T00:00:00Z"}}"#,
         )
         .unwrap();
@@ -579,8 +581,7 @@ mod tests {
         assert_eq!(delta.scope.since.as_deref(), Some("2026-04-01T00:00:00Z"));
 
         let round: MailRequest =
-            serde_json::from_str(r#"{"listing":{"kind":"round","cursor":null,"band":false}}"#)
-                .unwrap();
+            from_str(r#"{"listing":{"kind":"round","cursor":null,"band":false}}"#).unwrap();
         assert!(matches!(
             round.listing,
             Listing::Round {
@@ -605,7 +606,7 @@ mod tests {
         ];
         let round = MailPage::round(items, Some("7:8".into()), None);
         assert_eq!(
-            serde_json::to_string(&round).unwrap(),
+            to_string(&round).unwrap(),
             concat!(
                 r#"{"complete":true,"cursor":"7:8","items":[{"flags":["\\Seen"],"handle":"7","#,
                 r#""linkId":"m1@example.org","sortKey":"2026-10-01T08:00:00Z","summary":{"#,
@@ -617,11 +618,11 @@ mod tests {
 
         let delta = MailPage::delta(Vec::new(), vec!["6".into()], "1:42".into());
         assert_eq!(
-            serde_json::to_string(&delta).unwrap(),
+            to_string(&delta).unwrap(),
             r#"{"checkpoint":"1:42","complete":false,"items":[],"last":true,"vanished":["6"]}"#
         );
         assert_eq!(
-            serde_json::to_string(&MailPage::rejected()).unwrap(),
+            to_string(&MailPage::rejected()).unwrap(),
             r#"{"complete":false,"cursorRejected":true,"items":[],"last":false,"vanished":[]}"#
         );
     }

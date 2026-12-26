@@ -127,7 +127,7 @@ public final class LinkedSection implements Linked<ItemLinks.Endpoint> {
         scroll.addView(content);
         Sections sections = new Sections(host, content);
         AlertDialog dialog =
-                new AlertDialog.Builder(host)
+                new AlertDialog.Builder(host, R.style.AppNotice)
                         .setTitle(title)
                         .setView(scroll)
                         .setPositiveButton(android.R.string.ok, null)
@@ -234,7 +234,7 @@ public final class LinkedSection implements Linked<ItemLinks.Endpoint> {
         ImageView icon = new ImageView(host);
         icon.setImageResource(R.drawable.ic_link_add);
         icon.setImageTintList(
-                ColorStateList.valueOf(host.ui.resolveColor(android.R.attr.colorAccent)));
+                ColorStateList.valueOf(host.ui.resolveColor(android.R.attr.textColorSecondary)));
         icon.setContentDescription(host.getString(R.string.linked_link_to));
         icon.setBackgroundResource(
                 host.ui.resolveAttr(android.R.attr.selectableItemBackgroundBorderless));

@@ -122,7 +122,7 @@ final class Birthdays {
                     }
                     host.postAlive(
                             () ->
-                                    new AlertDialog.Builder(host)
+                                    new AlertDialog.Builder(host, R.style.AppNotice)
                                             .setTitle(R.string.birthdays_title)
                                             .setMessage(message)
                                             .setPositiveButton(android.R.string.ok, null)

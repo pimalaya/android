@@ -18,9 +18,7 @@
         android:layout_marginEnd="20dp"
         android:ellipsize="end"
         android:maxLines="1"
-        android:textColor="?android:attr/textColorPrimary"
-        android:textSize="@dimen/large_title"
-        android:textStyle="bold" />
+        android:textAppearance="@style/Title.Large" />
 
     <!-- The meta line: what the list counts. -->
     <TextView
@@ -33,9 +31,8 @@
         android:textColor="?android:attr/textColorSecondary"
         android:textSize="14sp" />
 
-    <!-- The search field and the filter panel it opens, one surface: a
-         pill while folded (the corner is half the field's height), a
-         card once the panel hangs under the field. -->
+    <!-- The search field and the filter panel it opens, one box: the panel
+         hangs under the field. -->
     <LinearLayout
         android:id="@+id/header_search_box"
         android:layout_width="match_parent"
@@ -43,7 +40,7 @@
         android:layout_marginStart="16dp"
         android:layout_marginTop="16dp"
         android:layout_marginEnd="16dp"
-        android:background="@drawable/card_group"
+        android:background="@drawable/control_box"
         android:orientation="vertical"
         android:visibility="gone">
 
@@ -82,7 +79,7 @@
                 android:id="@+id/header_search_clear"
                 android:layout_width="36dp"
                 android:layout_height="36dp"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/clear"
                 android:src="@drawable/ic_cancel"
                 android:tint="?android:attr/textColorSecondary"
@@ -93,7 +90,7 @@
                 android:id="@+id/header_search_filter"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/filter_title"
                 android:src="@drawable/ic_filter_list"
                 android:visibility="gone" />
@@ -156,14 +153,13 @@
                 android:layout_weight="1"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:textColor="?android:attr/textColorPrimary"
-                android:textSize="22sp" />
+                android:textAppearance="@style/Title.Sheet" />
 
             <ImageButton
                 android:id="@+id/header_week_previous"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/week_previous"
                 android:src="@drawable/ic_chevron_left"
                 android:tint="?android:attr/textColorPrimary" />
@@ -174,19 +170,19 @@
                 android:layout_height="32dp"
                 android:layout_marginStart="2dp"
                 android:layout_marginEnd="2dp"
-                android:background="@drawable/button_tonal"
+                android:background="@drawable/chip"
                 android:gravity="center"
                 android:paddingStart="12dp"
                 android:paddingEnd="12dp"
                 android:textColor="?android:attr/textColorPrimary"
                 android:textSize="13sp"
-                android:textStyle="bold" />
+                android:fontFamily="sans-serif-medium" />
 
             <ImageButton
                 android:id="@+id/header_week_next"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/week_next"
                 android:src="@drawable/ic_chevron_right"
                 android:tint="?android:attr/textColorPrimary" />

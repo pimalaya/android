@@ -16,6 +16,7 @@ import org.pimalaya.client.EventTimeKind;
 import org.pimalaya.client.PimalayaException;
 import org.pimalaya.client.Task;
 import org.pimalaya.client.TaskEdit;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.Panels;
 import org.pimalaya.ui.Sections;
@@ -234,7 +235,7 @@ public final class Clarify {
         TextView title = new TextView(host);
         title.setText(text);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        title.setTypeface(title.getTypeface(), android.graphics.Typeface.BOLD);
+        Faces.title(title);
         title.setTextColor(host.ui.resolveColor(android.R.attr.textColorPrimary));
         title.setPadding(host.dp(20), host.dp(24), host.dp(20), 0);
         page.addView(title);
@@ -255,7 +256,7 @@ public final class Clarify {
                         null,
                         pick);
         if (chosen) {
-            row.setBackgroundResource(R.drawable.button_tonal);
+            row.setBackgroundResource(R.color.selection);
         }
         return row;
     }

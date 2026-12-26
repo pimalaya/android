@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A box of controls (a list's search field and the filters under it, the
+     calendar's modes, the reader's actions): white with its hairline, at the
+     controls' corner. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/surface" />
+    <stroke
+        android:width="@dimen/hairline"
+        android:color="@color/divider_light" />
+    <corners android:radius="@dimen/control_radius" />
+</shape>

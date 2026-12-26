@@ -3,7 +3,7 @@
 //! The JNI [`Host`]: every upcall the bridge makes to the app, its Java
 //! `Transport` for socket I/O and its `OfflineDriver` for the store.
 
-use std::{thread, time::Duration};
+use std::{slice, thread, time::Duration};
 
 use jni::{
     Env, JValue, JValueOwned,
@@ -12,9 +12,14 @@ use jni::{
     objects::{JByteArray, JObject, JString},
     signature::MethodSignature,
     strings::JNIStr,
+    sys::jbyte,
 };
+use log::warn;
 
-use crate::{client::Host, error::BridgeError};
+use crate::{
+    client::{Host, READ_CHUNK},
+    error::BridgeError,
+};
 
 /// The app as one native call reaches it.
 ///
@@ -30,6 +35,9 @@ pub struct JniHost<'a, 'local> {
     /// What a failed serve upcall is told as: the store's answer to a
     /// mail step, or the offline engine's yield.
     serving: &'static str,
+    /// The Java array every read of the call reads into, made at the
+    /// first.
+    chunk: Option<JByteArray<'local>>,
 }
 
 impl<'a, 'local> JniHost<'a, 'local> {
@@ -45,6 +53,7 @@ impl<'a, 'local> JniHost<'a, 'local> {
             transport: Some(transport),
             driver,
             serving: "store held",
+            chunk: None,
         }
     }
 
@@ -56,6 +65,7 @@ impl<'a, 'local> JniHost<'a, 'local> {
             transport: None,
             driver: Some(driver),
             serving: "offline driver serve",
+            chunk: None,
         }
     }
 
@@ -80,7 +90,7 @@ impl<'a, 'local> JniHost<'a, 'local> {
         let transport = match self.transport() {
             Ok(transport) => transport,
             Err(err) => {
-                log::warn!("{}", err.message);
+                warn!("{}", err.message);
                 return None;
             }
         };
@@ -92,7 +102,7 @@ impl<'a, 'local> JniHost<'a, 'local> {
             Ok(value) => Some(value),
             Err(err) => {
                 let failed = clear_and_fail(self.env, "transport upcall", err);
-                log::warn!("{failed}");
+                warn!("{failed}");
                 None
             }
         }
@@ -100,25 +110,45 @@ impl<'a, 'local> JniHost<'a, 'local> {
 }
 
 impl Host for JniHost<'_, '_> {
-    fn read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError> {
+    /// Reads into the call's one Java array, at most [`READ_CHUNK`] octets
+    /// and `into`'s length, then copies them once into `into`.
+    fn read(&mut self, url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
         let transport = self.transport()?;
-        // NOTE: an empty slice signals EOF to the coroutine.
-        let url = self.env.new_string(url).map_err(|err| err.to_string())?;
-        let value = self
+        let max = into.len().min(READ_CHUNK);
+        let chunk = match self.chunk.take() {
+            Some(chunk) => chunk,
+            None => JByteArray::new(self.env, READ_CHUNK).map_err(|err| err.to_string())?,
+        };
+        let chunk = &*self.chunk.insert(chunk);
+
+        let jurl = self.env.new_string(url).map_err(|err| err.to_string())?;
+        let read = self
             .env
             .call_method(
                 transport,
                 jni_str!("read"),
-                jni_sig!("(Ljava/lang/String;)[B"),
-                &[JValue::Object(&url)],
+                jni_sig!("(Ljava/lang/String;[BI)I"),
+                &[
+                    JValue::Object(&jurl),
+                    JValue::Object(chunk),
+                    JValue::Int(max as i32),
+                ],
             )
-            .map_err(|err| clear_and_fail(self.env, "transport read", err))?;
-        let object = value.l().map_err(|err| err.to_string())?;
-        let array = unsafe { JByteArray::from_raw(self.env, object.into_raw()) };
+            .map_err(|err| clear_and_fail(self.env, "transport read", err))?
+            .i()
+            .map_err(|err| err.to_string())?;
+        let n = usize::try_from(read)
+            .ok()
+            .filter(|n| *n <= max)
+            .ok_or_else(|| format!("Transport read {read} octets where {max} were asked"))?;
 
-        self.env
-            .convert_byte_array(&array)
-            .map_err(|err| err.to_string().into())
+        // SAFETY: `jbyte` is `i8`, laid out as `u8`; `n` is within `into`.
+        let bytes = unsafe { slice::from_raw_parts_mut(into.as_mut_ptr().cast::<jbyte>(), n) };
+        chunk
+            .get_region(self.env, 0, bytes)
+            .map_err(|err| err.to_string())?;
+
+        Ok(n)
     }
 
     fn write(&mut self, url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -216,7 +246,7 @@ impl Host for JniHost<'_, '_> {
             Ok(false) => Err("Stopped while waiting on the server".into()),
             Err(err) => {
                 let failed = clear_and_fail(self.env, "transport pause", err);
-                log::warn!("{failed}");
+                warn!("{failed}");
                 thread::sleep(delay);
                 Ok(())
             }

@@ -18,7 +18,7 @@ The bridge SHALL run io-pimdir's sync, upgrade and mutate coroutines, and the ap
 #### Scenario: A sync pass
 - GIVEN an address book with a staged edit
 - WHEN the app syncs it
-- THEN `PimdirSync` derives the push and the driver services its yields
+- THEN `pimdir_sync` derives the push and the driver answers its requests
 
 ### Requirement: The store's shape follows the canonical schema
 The store SHALL be created by the canonical storage-v1 schema alone (0001_init.sql and `init_store_meta`), served over JNI, and SHALL NOT reconcile, widen, narrow nor rebuild a store of another shape: a store a draft wrote is refused and none is migrated (STORAGE §4.2), and a store whose schema differs from the canonical text is refused as damaged. The statements it runs SHALL be the app's own shape, `pimalaya-android` (STORAGE §4.4: each canonical statement's name, parameters, columns and effect kept, its text free). A statement of the app's own SHALL name a body by its hash and join `objects` by id, never read or write an object pointer column (`items.object`, `conflict_object`, `bindings.base_object`, `conflict_object`, `shared_object`, `queue.object`) as a hash. The store SHALL record no shape: a store the canonical statement text wrote is the same store and opens.
@@ -309,8 +309,42 @@ The filter page SHALL list the accounts that are on and cover the domain on scre
 - WHEN the filter is opened over the mail list
 - THEN the account is not listed
 
+### Requirement: The app draws in its own palette
+The app SHALL draw in its own palette, a pink accent over plum-tinted neutrals, in a light and a dark theme following the system setting, whatever the phone maker's theme: the page, the cards, the text, the dividers, the controls, the dialogs, the pickers and the home-screen widgets. Each tone SHALL keep to one role: the accent fills the main action, a switch that is on, today and a count, always under its own deep plum text and never under white; its mark tone draws small signs and lines (the unread dot, a focus ring, a progress, the open tab's icon); its ink tone the words one can press; a neutral grey whatever is picked, under an ink disc and a check; brick the failures and the removals; green what is synced or done. Cards SHALL be white with a hairline on a paper page, and a page where a message is read or written SHALL be white whole.
+
+#### Scenario: Two phones
+- GIVEN the app on two phones of different makers
+- WHEN the mail list shows
+- THEN both draw the same accent, page and card tones
+
+#### Scenario: A primary button
+- GIVEN either theme
+- WHEN a Continue button shows
+- THEN its label is in the deep plum on the accent, not white
+
+#### Scenario: A refused sign-in
+- GIVEN an account whose server refused its password
+- WHEN the drawer opens
+- THEN its card says to sign in again in brick on a brick wash, where a synced account says Synced in green
+
+### Requirement: Titles are set in the brand's face
+The page titles, the names heading a page, the dialog and sheet titles, the months and the drawer's wordmark SHALL be set in Bricolage Grotesque at weight 450, bundled with the app and its SIL Open Font License; every other text SHALL stay in the system's sans serif. Section headings SHALL keep their own case, never capitals.
+
+#### Scenario: The oldest Android the app runs on
+- GIVEN Android 8.0
+- WHEN the mail list shows
+- THEN its title is drawn at weight 450, the bundled file holding that weight alone
+
+### Requirement: A save names itself
+The editors' floating button SHALL carry a check and the word Save. While a conflict is left to settle it SHALL turn brick and carry its warning glyph alone.
+
+#### Scenario: Editing an entry
+- GIVEN an entry the user can write
+- WHEN its page opens
+- THEN the floating button reads Save beside its check
+
 ### Requirement: The bottom bar switches domains
-A bottom navigation bar SHALL switch between mail, contacts and calendars, in that order, the one on screen on a neutral indicator, mail carrying the count of unread messages among those listed. It SHALL show on the three lists only. The drawer SHALL open on the app's name beside a closing cross, then one card per account naming its address and the domains it covers, with a pill saying Deactivated when the account is off and otherwise when it last synced, then, fixed at the bottom, a line and the actions. Pressing a card SHALL open that account's settings. The drawer SHALL NOT list mailboxes. A list screen's bar SHALL carry the burger and SHALL NOT carry the domain buttons.
+A bottom navigation bar SHALL switch between mail, contacts and calendars, in that order, the one on screen on a neutral indicator, its icon in the accent's mark tone, mail carrying the count of unread messages among those listed. It SHALL show on the three lists only. The drawer SHALL open on the app's name beside a closing cross, then one card per account naming its address and the domains it covers, with a pill saying Deactivated when the account is off and otherwise when it last synced, then, fixed at the bottom, a line and the actions. Pressing a card SHALL open that account's settings. The drawer SHALL NOT list mailboxes. A list screen's bar SHALL carry the burger and SHALL NOT carry the domain buttons.
 
 #### Scenario: Switching to the calendars
 - GIVEN the mail list
@@ -339,7 +373,7 @@ Every list screen SHALL group its rows into rounded cards under a section header
 - THEN today's sit in one card under Today and yesterday's in another under Yesterday
 
 ### Requirement: A list bar carries its actions inline
-Every list screen SHALL carry its actions as bar buttons with no overflow: on contacts the birthdays, the duplicate remover and one import/export button opening a menu of the two, then on every list the filter last, accented while it hides anything. A list's search SHALL sit in its header, under the large title, not in the bar.
+Every list screen SHALL carry its actions as bar buttons with no overflow: on contacts the birthdays, the duplicate remover and one import/export button opening a menu of the two, then on every list the filter last, in the accent's mark tone while it hides anything. A list's search SHALL sit in its header, under the large title, not in the bar.
 
 #### Scenario: The contacts bar
 - WHEN the contacts list is shown
@@ -413,12 +447,12 @@ The contact editor and the entry page SHALL draw each section as one rounded car
 - THEN the phones label and both numbers sit in one card
 
 ### Requirement: The contacts list selects like mail
-A long press on a contact SHALL start a selection, its disc turning into a check, with no checkbox on the row.
+A long press on a contact SHALL start a selection, its disc turning into an ink one under a check and its row into the grey of what is picked, with no checkbox on the row.
 
 #### Scenario: Selecting a contact
 - GIVEN the contacts list
 - WHEN a contact is long pressed
-- THEN its disc shows a check and the bar shows the count
+- THEN its disc shows a check, its row turns grey and the bar shows the count
 
 ### Requirement: The three lists share one row
 A contact row and an agenda row SHALL take the mail row's shape: a disc, then three lines, a hairline parting the rows of a card. A contact row SHALL lead with the name, then the first email or else the organization, as the store's summary holds them, and never a phone, which no summary holds (STORAGE Annex A.2, A.6), then its addressbook and account, naming a card an account holds before one on the device. An agenda row SHALL lead with the entry ended by when it starts, then the kind of entry by name and how long it runs, then its calendar and account.

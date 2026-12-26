@@ -4,14 +4,32 @@
 //! and protocol search over io-pim-discovery, and the CardDAV walk to the
 //! principal and its addressbook home set.
 
-use core::error::Error as StdError;
+use core::{error::Error as StdError, future::Future};
+use std::pin::pin;
 
+use io_free::{
+    buffer::ReadBuffers,
+    forward::Forward,
+    io::Io,
+    pump::{Pump, PumpState},
+    run::Run,
+};
+use io_net::{
+    NetClose, NetRead, NetWrite, NetYield,
+    connect::{NetConnect, NetOpen},
+    datagram::{NetBind, NetSendTo},
+    tls::{NetTlsAccept, NetTlsUpgrade},
+    wait::NetWait,
+};
 use io_pim_discovery::{
     autoconfig::{
-        cname::DiscoveryDnsCname,
-        isp::DiscoveryIsp,
-        mailconf::DiscoveryMailconf,
-        mx::{DiscoveryDnsMx, mx_base_domain},
+        cname::discovery_dns_cname_lookup,
+        isp::{
+            discovery_isp_db_url, discovery_isp_fallback_url, discovery_isp_get,
+            discovery_isp_host_url,
+        },
+        mailconf::discovery_mailconf_lookup,
+        mx::{discovery_dns_mx_lookup, mx_base_domain},
     },
     compose::{
         config::{
@@ -19,21 +37,48 @@ use io_pim_discovery::{
         },
         providers::DiscoveryKnownProvider,
     },
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-    pacc::discover::DiscoveryPacc,
-    rfc6764::{resolve::DiscoveryDavResolve, service::DiscoveryDavService},
-    rfc8620::resolve::DiscoveryJmapResolve,
-    rfc9110::DiscoveryProbeAuth,
+    coroutine::{Discovery, DiscoveryOutput, DiscoveryYield},
+    pacc::discover::discovery_pacc_resolve,
+    rfc6764::{
+        resolve::discovery_dav_resolve, service::DiscoveryDavService,
+        well_known::discovery_dav_well_known_probe,
+    },
+    rfc8620::resolve::discovery_jmap_resolve,
+    rfc9110::discovery_auth_probe,
 };
 use io_webdav::{
-    rfc4918::WebdavAuth, rfc5397::current_user_principal::WebdavCurrentUserPrincipal,
-    rfc6352::addressbook::home_set::CarddavAddressbookHomeSet,
+    rfc5397::current_user_principal::webdav_current_user_principal,
+    rfc6352::addressbook::home_set::carddav_addressbook_home_set,
 };
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    client::{Client, Host, USER_AGENT, trust::trusted_href},
+    app::AppVocab,
+    client::{
+        Client, Host, USER_AGENT,
+        http::{HttpKey, HttpRedirectRule, HttpRedirectState, HttpWay, http_send, settle},
+        trust::trusted_href,
+        webdav::IO,
+    },
     error::{BridgeError, coroutine_error},
+};
+
+/// The size the read buffer of a discovery run starts at, in octets.
+const READ_BUFFER_SIZE: usize = 16 * 1024;
+
+/// The size the read buffer of a discovery run may grow to, in octets.
+const READ_BUFFER_LIMIT: usize = 1024 * 1024;
+
+/// The vocabulary token of every discovery coroutine.
+const DISCOVERY_IO: Io<Discovery> = Io::new();
+
+/// How a discovery run sends: each request on its own URL, unthrottled,
+/// its redirects as the coroutine proposes.
+const DISCOVERY_WAY: HttpWay<'static> = HttpWay {
+    key: HttpKey::Request,
+    throttled: false,
+    redirect: HttpRedirectRule::Proposed,
 };
 
 /// RFC 8484 DoH resolver for discovery lookups when the caller passed none.
@@ -56,7 +101,8 @@ impl<H: Host> Client<H> {
     ) -> Result<Vec<DiscoveryServiceConfig>, BridgeError> {
         let (email, domain) = search_domain(email)?;
 
-        let mx = DiscoveryDnsMx::new(&domain, self.search_resolver(resolver)?);
+        let resolver = self.search_resolver(resolver)?;
+        let mx = discovery_dns_mx_lookup(DISCOVERY_IO, &resolver, &domain);
         let records = self.run_mechanism(mx)?;
 
         for record in records {
@@ -86,6 +132,11 @@ impl<H: Host> Client<H> {
     }
 
     /// Discovers the domain's PACC document, flattened into service configs.
+    ///
+    /// A CalDAV or CardDAV host it names bare is resolved to its context
+    /// root (RFC 6764 §5), so that merging keeps it over the backend an SRV
+    /// record names: Fastmail's authorization server lists the first and
+    /// refuses the other (`invalid_target`).
     pub fn search_pacc(
         &mut self,
         email: &str,
@@ -93,11 +144,34 @@ impl<H: Host> Client<H> {
     ) -> Result<Vec<DiscoveryServiceConfig>, BridgeError> {
         let (_, domain) = search_domain(email)?;
 
-        let pacc = DiscoveryPacc::new(&domain, self.search_resolver(resolver)?)
-            .map_err(|err| err.to_string())?;
-        let config = self.run_mechanism(pacc)?;
+        let resolver = self.search_resolver(resolver)?;
+        let pacc = discovery_pacc_resolve(DISCOVERY_IO, &resolver, &domain);
+        let output = self.run_mechanism(pacc)?;
 
-        Ok(DiscoveryServiceConfig::from_pacc(&config))
+        let mut configs = DiscoveryServiceConfig::from_pacc(&output.config);
+        for config in &mut configs {
+            self.resolve_dav_root(config);
+        }
+
+        Ok(configs)
+    }
+
+    /// Asks the well-known URI of an advertised https DAV host for its
+    /// context root; no answer, or a root in clear, leaves `config` as it is.
+    fn resolve_dav_root(&mut self, config: &mut DiscoveryServiceConfig) {
+        let Some((service, origin)) = config.dav_origin() else {
+            return;
+        };
+        if origin.scheme() != "https" {
+            return;
+        }
+
+        let probe = discovery_dav_well_known_probe(DISCOVERY_IO, &origin, service);
+        if let Ok(Some(root)) = self.run_mechanism(probe)
+            && root.scheme() == "https"
+        {
+            config.set_dav_root(&root);
+        }
     }
 
     /// Resolves the domain's CardDAV context root (RFC 6764) into a config.
@@ -108,12 +182,14 @@ impl<H: Host> Client<H> {
     ) -> Result<Vec<DiscoveryServiceConfig>, BridgeError> {
         let (_, domain) = search_domain(email)?;
 
-        let resolve = DiscoveryDavResolve::new(
+        let resolver = self.search_resolver(resolver)?;
+        let resolve = discovery_dav_resolve(
+            DISCOVERY_IO,
+            &resolver,
             &domain,
             DiscoveryDavService::Carddav,
-            self.search_resolver(resolver)?,
-        )
-        .with_secure_only(true);
+            true,
+        );
         let output = self.run_mechanism(resolve)?;
 
         Ok(vec![DiscoveryServiceConfig::from_dav(
@@ -131,12 +207,14 @@ impl<H: Host> Client<H> {
     ) -> Result<Vec<DiscoveryServiceConfig>, BridgeError> {
         let (_, domain) = search_domain(email)?;
 
-        let resolve = DiscoveryDavResolve::new(
+        let resolver = self.search_resolver(resolver)?;
+        let resolve = discovery_dav_resolve(
+            DISCOVERY_IO,
+            &resolver,
             &domain,
             DiscoveryDavService::Caldav,
-            self.search_resolver(resolver)?,
-        )
-        .with_secure_only(true);
+            true,
+        );
         let output = self.run_mechanism(resolve)?;
 
         Ok(vec![DiscoveryServiceConfig::from_dav(
@@ -163,7 +241,7 @@ impl<H: Host> Client<H> {
         let host = format!("autoconfig.{domain}");
 
         let mut located = Vec::new();
-        if let Ok(url) = DiscoveryIsp::host_url(&address, &host, true) {
+        if let Ok(url) = discovery_isp_host_url(&address, &host, true) {
             let trust = DiscoveryConfigTrust::Domain;
             located.push((url, DiscoveryConfigSource::IspMain, trust));
         }
@@ -171,18 +249,18 @@ impl<H: Host> Client<H> {
             let trust = DiscoveryConfigTrust::Unauthenticated;
             located.push((url, DiscoveryConfigSource::IspMain, trust));
         }
-        if let Ok(url) = DiscoveryIsp::fallback_url(&domain, true) {
+        if let Ok(url) = discovery_isp_fallback_url(&domain, true) {
             let trust = DiscoveryConfigTrust::Domain;
             located.push((url, DiscoveryConfigSource::IspFallback, trust));
         }
-        if let Ok(url) = DiscoveryIsp::db_url(&domain, true) {
+        if let Ok(url) = discovery_isp_db_url(&domain, true) {
             let trust = DiscoveryConfigTrust::ThirdParty;
             located.push((url, DiscoveryConfigSource::Ispdb, trust));
         }
 
         // NOTE: the mailconf TXT record names the document's URL; https
         // only, since an http one would be answered by an on-path attacker.
-        let mailconf = DiscoveryMailconf::new(&domain, resolver.clone());
+        let mailconf = discovery_mailconf_lookup(DISCOVERY_IO, &resolver, &domain);
         if let Ok(url) = self.run_mechanism(mailconf)
             && url.scheme() == "https"
         {
@@ -195,7 +273,7 @@ impl<H: Host> Client<H> {
             return Ok(configs);
         }
 
-        let mx = DiscoveryDnsMx::new(&domain, resolver.clone());
+        let mx = discovery_dns_mx_lookup(DISCOVERY_IO, &resolver, &domain);
         let mut bases: Vec<String> = Vec::new();
         for record in self.run_mechanism(mx).unwrap_or_default() {
             let exchange = record.rdata.exchange.to_string();
@@ -213,13 +291,13 @@ impl<H: Host> Client<H> {
             let trust = DiscoveryConfigTrust::Unauthenticated;
 
             let mut located = Vec::new();
-            if let Ok(url) = DiscoveryIsp::host_url(&address, &host, true) {
+            if let Ok(url) = discovery_isp_host_url(&address, &host, true) {
                 located.push((url, source, trust));
             }
             if let Some(url) = self.alias_url(&host, &address, &resolver) {
                 located.push((url, source, trust));
             }
-            if let Ok(url) = DiscoveryIsp::db_url(&base, true) {
+            if let Ok(url) = discovery_isp_db_url(&base, true) {
                 located.push((url, source, trust));
             }
 
@@ -237,9 +315,9 @@ impl<H: Host> Client<H> {
     /// A provider aliasing its customers' autoconfig to its own host rarely
     /// holds a certificate for the alias, so the alias itself fails.
     fn alias_url(&mut self, host: &str, address: &str, resolver: &Url) -> Option<Url> {
-        let cname = DiscoveryDnsCname::new(host, resolver.clone());
+        let cname = discovery_dns_cname_lookup(DISCOVERY_IO, resolver, host);
         let target = self.run_mechanism(cname).ok().flatten()?;
-        DiscoveryIsp::host_url(address, target, true).ok()
+        discovery_isp_host_url(address, target, true).ok()
     }
 
     /// The configs of the first located autoconfig document that has any.
@@ -249,10 +327,11 @@ impl<H: Host> Client<H> {
         email: &str,
     ) -> Vec<DiscoveryServiceConfig> {
         for (url, source, trust) in located {
-            let Ok(config) = self.run_mechanism(DiscoveryIsp::new(url)) else {
+            let Ok(output) = self.run_mechanism(discovery_isp_get(DISCOVERY_IO, &url)) else {
                 continue;
             };
-            let configs = DiscoveryServiceConfig::from_autoconfig(&config, email, source, trust);
+            let configs =
+                DiscoveryServiceConfig::from_autoconfig(&output.config, email, source, trust);
             if !configs.is_empty() {
                 return configs;
             }
@@ -269,7 +348,8 @@ impl<H: Host> Client<H> {
     ) -> Result<Vec<DiscoveryServiceConfig>, BridgeError> {
         let (_, domain) = search_domain(email)?;
 
-        let resolve = DiscoveryJmapResolve::new(&domain, self.search_resolver(resolver)?);
+        let resolver = self.search_resolver(resolver)?;
+        let resolve = discovery_jmap_resolve(DISCOVERY_IO, &resolver, &domain);
         let output = self.run_mechanism(resolve)?;
 
         Ok(vec![DiscoveryServiceConfig::from_jmap(
@@ -289,7 +369,7 @@ impl<H: Host> Client<H> {
         mut config: DiscoveryServiceConfig,
     ) -> Result<DiscoveryServiceConfig, BridgeError> {
         for url in config.probe_urls() {
-            match self.run_mechanism(DiscoveryProbeAuth::new(url)) {
+            match self.run_mechanism(discovery_auth_probe(DISCOVERY_IO, &url)) {
                 Ok(schemes) if !schemes.is_empty() => {
                     config.refine_auth(&schemes);
                     break;
@@ -316,11 +396,18 @@ impl<H: Host> Client<H> {
     pub fn principal(
         &mut self,
         base_url: &Url,
-        auth: &WebdavAuth,
+        auth: &SecretString,
     ) -> Result<Option<Url>, BridgeError> {
-        let principal = self.run_redirect(base_url, |url| {
-            WebdavCurrentUserPrincipal::new(url, auth, USER_AGENT)
-        })?;
+        let coroutine = pin!(webdav_current_user_principal(
+            IO,
+            base_url,
+            Some(auth),
+            USER_AGENT
+        ));
+        let principal = self
+            .http(HttpWay::request(), coroutine)?
+            .map_err(|err| coroutine_error(&err))?
+            .body;
         principal
             .map(|principal| trusted_href(base_url, principal))
             .transpose()
@@ -331,65 +418,120 @@ impl<H: Host> Client<H> {
     pub fn addressbook_home_set(
         &mut self,
         principal: &Url,
-        auth: &WebdavAuth,
+        auth: &SecretString,
     ) -> Result<Option<Url>, BridgeError> {
-        let home = self.run_redirect(principal, |url| {
-            CarddavAddressbookHomeSet::new(url, auth, USER_AGENT, url.path())
-        })?;
+        let coroutine = pin!(carddav_addressbook_home_set(
+            IO,
+            principal,
+            Some(auth),
+            USER_AGENT,
+            principal.path()
+        ));
+        let home = self
+            .http(HttpWay::request(), coroutine)?
+            .map_err(|err| coroutine_error(&err))?
+            .body;
         home.map(|home| trusted_href(principal, home)).transpose()
     }
 }
 
-/// Discovery coroutine runners, routing each yield to the host.
+/// Discovery coroutine runners, routing each request to the host.
 impl<H: Host> Client<H> {
-    /// Runs a discovery coroutine to completion on the yielded URLs.
-    pub fn run_discovery<C, T, E>(&mut self, mut coroutine: C) -> Result<T, BridgeError>
+    /// Runs a discovery coroutine to completion.
+    pub fn run_discovery<T, E>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, BridgeError>
     where
-        C: DiscoveryCoroutine<Yield = DiscoveryYield, Return = Result<T, E>>,
         E: StdError + 'static,
     {
-        let mut arg: Option<Vec<u8>> = None;
+        self.discover(coroutine)?
+            .map_err(|err| coroutine_error(&err))
+    }
 
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                DiscoveryCoroutineState::Complete(Ok(url)) => return Ok(url),
-                DiscoveryCoroutineState::Complete(Err(err)) => return Err(coroutine_error(&err)),
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { url }) => {
-                    arg = Some(self.read(url.as_str())?);
-                }
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { url, bytes }) => {
-                    self.write(url.as_str(), &bytes)?;
-                    arg = None;
-                }
-            }
+    /// Runs one mechanism coroutine, a transport failure failing it as
+    /// its own.
+    fn run_mechanism<T, E>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, BridgeError>
+    where
+        E: StdError + 'static,
+    {
+        match self.discover(coroutine) {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(err)) => Err(coroutine_error(&err)),
+            Err(err) => Err(err),
         }
     }
 
-    /// Runs one mechanism coroutine, transport failures resumed as EOF.
-    ///
-    /// The empty resume slice lets the coroutine run its own fallbacks (the
-    /// JMAP resolve falls back to the domain) and fail on its own terms.
-    fn run_mechanism<C, T, E>(&mut self, mut coroutine: C) -> Result<T, BridgeError>
+    /// Runs a discovery coroutine over [`Discovery`] in
+    /// [`discovery_layer`], on the catalogue.
+    fn discover<T, E>(
+        &mut self,
+        coroutine: impl Future<Output = Result<T, E>>,
+    ) -> Result<Result<T, E>, BridgeError>
     where
-        C: DiscoveryCoroutine<Yield = DiscoveryYield, Return = Result<T, E>>,
         E: StdError + 'static,
     {
-        let mut arg: Option<Vec<u8>> = None;
+        let mut redirects = HttpRedirectState::default();
 
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                DiscoveryCoroutineState::Complete(Ok(output)) => return Ok(output),
-                DiscoveryCoroutineState::Complete(Err(err)) => return Err(coroutine_error(&err)),
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { url }) => {
-                    arg = Some(self.read(url.as_str()).unwrap_or_default());
-                }
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { url, bytes }) => {
-                    arg = match self.write(url.as_str(), &bytes) {
-                        Ok(()) => None,
-                        Err(_) => Some(Vec::new()),
-                    };
-                }
+        let output = self.app(|app| {
+            app.buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+            app.run(|io| discovery_layer(io, coroutine, &mut redirects))
+        });
+
+        settle(output, redirects)
+    }
+}
+
+/// Runs `coroutine`, over [`Discovery`], on the catalogue: its exchanges
+/// on each request's URL unthrottled ([`http_send`]), its redirects as it
+/// proposes, and its network requests, a DNS resolver's `tcp://` stream,
+/// forwarded to the net module.
+///
+/// io-http gives the exchange no slot of the catalogue, hence the layer.
+/// The DNS bytes move up into a read buffer of the layer's own.
+async fn discovery_layer<T>(
+    io: Io<AppVocab>,
+    coroutine: impl Future<Output = T>,
+    redirects: &mut HttpRedirectState,
+) -> T {
+    let coroutine = pin!(coroutine);
+    let mut buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+    let mut pump = Pump::<Discovery, _, _>::new(coroutine, &mut buffers);
+
+    loop {
+        let (request, answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(output) => break output,
+        };
+
+        match request {
+            DiscoveryYield::Send(params) => {
+                let sent = http_send(io, DISCOVERY_WAY, params).await;
+                answer.reply(DiscoveryOutput::Send(sent));
             }
+            DiscoveryYield::RedirectDecide(params) => {
+                let decision = redirects.decide(DISCOVERY_WAY.redirect, &params);
+                answer.reply(DiscoveryOutput::RedirectDecide(decision));
+            }
+            DiscoveryYield::Net(NetYield::Connect(to)) => NetConnect::forward(io, to, answer).await,
+            DiscoveryYield::Net(NetYield::Open(to)) => NetOpen::forward(io, to, answer).await,
+            DiscoveryYield::Net(NetYield::Read(ask)) => NetRead::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::Write(ask)) => NetWrite::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::TlsUpgrade(ask)) => {
+                NetTlsUpgrade::forward(io, ask, answer).await
+            }
+            DiscoveryYield::Net(NetYield::TlsAccept(ask)) => {
+                NetTlsAccept::forward(io, ask, answer).await
+            }
+            DiscoveryYield::Net(NetYield::Close(handle)) => {
+                NetClose::forward(io, handle, answer).await
+            }
+            DiscoveryYield::Net(NetYield::Bind(ask)) => NetBind::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::SendTo(ask)) => NetSendTo::forward(io, ask, answer).await,
+            DiscoveryYield::Net(NetYield::Wait(ask)) => NetWait::forward(io, ask, answer).await,
         }
     }
 }
@@ -425,7 +567,77 @@ fn search_domain(input: &str) -> Result<(String, String), BridgeError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::account::discovery::*;
+    use std::collections::BTreeSet;
+
+    use io_pim_discovery::compose::{collect::DiscoveryConfigCollector, config::DiscoveryEndpoint};
+    use serde_json::from_str;
+
+    use crate::{
+        account::discovery::*,
+        client::script::{Script, answer},
+    };
+
+    /// Discovers calendars as Fastmail publishes them: a host named bare,
+    /// answering its well-known URI with `led`, then the backend its SRV
+    /// record names.
+    fn calendars(led: Vec<&str>) -> (Vec<DiscoveryServiceConfig>, Vec<String>) {
+        let mut advertised: DiscoveryServiceConfig = from_str(
+            r#"{"service":"caldav","endpoint":{"http":"https://caldav.example.org"},
+                "username":null,"auth":[{"oauthIssuer":"https://api.example.org"}],
+                "source":"pacc","resolved":false,"trust":"domain"}"#,
+        )
+        .unwrap();
+        let script = Script::new("");
+        script.then(led.into_iter().map(answer));
+        Client::new(script.clone()).resolve_dav_root(&mut advertised);
+
+        let backend = DiscoveryServiceConfig::from_dav(
+            DiscoveryService::Caldav,
+            "https://d1.caldav.example.org/dav/calendars",
+            DiscoveryConfigTrust::Domain,
+        );
+        let mut collector = DiscoveryConfigCollector::new(BTreeSet::new());
+        collector.collect(vec![advertised]);
+        collector.collect(vec![backend]);
+        (collector.finish(), script.seen())
+    }
+
+    /// A DAV host the provider names bare is kept over the backend of its
+    /// SRV record, to which its authorization server gives no token; one
+    /// leading nowhere, or to a root in clear, gives way to it.
+    #[test]
+    fn a_dav_host_the_provider_names_is_kept_over_its_backend() {
+        let moved = "HTTP/1.1 301 Moved Permanently\r\n\
+            Location: https://caldav.example.org/dav/calendars\r\nContent-Length: 0\r\n\r\n";
+        let guarded = "HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Basic realm=\"dav\"\r\nContent-Length: 0\r\n\r\n";
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+
+        let (kept, seen) = calendars(vec![moved, guarded]);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            kept[0].endpoint,
+            DiscoveryEndpoint::Http("https://caldav.example.org/dav/calendars".into())
+        );
+        let asked: Vec<_> = seen
+            .iter()
+            .filter(|line| line.starts_with("PROPFIND"))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "PROPFIND /.well-known/caldav HTTP/1.1",
+                "PROPFIND /dav/calendars HTTP/1.1"
+            ]
+        );
+
+        let (backend, _) = calendars(vec![missing]);
+        assert_eq!(backend.len(), 1, "{backend:?}");
+        assert_eq!(
+            backend[0].endpoint,
+            DiscoveryEndpoint::Http("https://d1.caldav.example.org/dav/calendars".into())
+        );
+    }
 
     /// An address searches by its domain, a bare domain as itself with no
     /// email, and an input without a domain is rejected.

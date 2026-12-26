@@ -8,7 +8,7 @@
     android:layout_height="match_parent"
     android:orientation="vertical">
 
-    <!-- No bar on this step: a round back button alone, the page
+    <!-- No bar on this step: a bare back button alone, the page
          carrying its own headline. -->
     <FrameLayout
         android:id="@+id/domain_bar"
@@ -24,7 +24,7 @@
             android:layout_height="40dp"
             android:layout_gravity="center_vertical"
             android:layout_margin="4dp"
-            android:background="@drawable/button_tonal"
+            android:background="@drawable/ripple_control"
             android:contentDescription="@string/back"
             android:src="@drawable/ic_arrow_back"
             android:tint="?android:attr/textColorPrimary" />
@@ -99,7 +99,7 @@
                     android:background="@drawable/field_background"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingStart="24dp"
+                    android:paddingStart="16dp"
                     android:paddingEnd="4dp">
 
                     <EditText
@@ -119,7 +119,7 @@
                         android:id="@+id/domain_password_toggle"
                         android:layout_width="48dp"
                         android:layout_height="48dp"
-                        android:background="@drawable/ripple_circle"
+                        android:background="@drawable/ripple_control"
                         android:contentDescription="@string/password_show"
                         android:src="@drawable/ic_visibility" />
 
@@ -130,7 +130,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:paddingStart="24dp"
+                    android:paddingStart="16dp"
                     android:text="@string/password_shared"
                     android:textColor="?android:attr/textColorSecondary"
                     android:textSize="13sp" />

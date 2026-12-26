@@ -95,7 +95,8 @@ final class Native {
     /**
      * Builds the OAuth 2.0 authorization URL with PKCE (S256) and CSRF state.
      *
-     * <p>{@code extras} is a JSON object of provider query parameters, empty
+     * <p>{@code resources} is a JSON array of the RFC 8707 resources asked for,
+     * {@code extras} a JSON object of provider query parameters, either empty
      * for none. Returns {@code {"url": ".."}}.
      */
     static native String oauthAuthorizeUrl(
@@ -105,6 +106,7 @@ final class Native {
             String scope,
             String state,
             String pkceVerifier,
+            String resources,
             String extras);
 
     /**
@@ -134,9 +136,10 @@ final class Native {
      * Fetches an issuer's RFC 8414 metadata, else its OpenID Connect one.
      *
      * <p>Returns issuer, endpoints, {@code registration_endpoint} where RFC
-     * 7591 is supported, grants and scopes.
+     * 7591 is supported, grants and scopes, with in {@code resources} what a
+     * grant over {@code servers}, a JSON array of URLs, asks for.
      */
-    static native String oauthServerMetadata(Transport transport, String issuer);
+    static native String oauthServerMetadata(Transport transport, String issuer, String servers);
 
     /**
      * Registers a public client (RFC 7591), no auth method, code and refresh.

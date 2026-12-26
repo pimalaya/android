@@ -6,9 +6,9 @@ import android.view.View;
 import android.widget.LinearLayout;
 
 /**
- * A bar's toolbox: its buttons in one tonal pill, the reader's shape.
+ * A bar's toolbox: its buttons in one group, the reader's shape.
  *
- * <p>The screens show and hide each button on their own, so the pill follows
+ * <p>The screens show and hide each button on their own, so the group follows
  * them: measured to nothing while none of its buttons shows, it then leaves
  * no gap in the bar, its background inset carrying the margin.
  */

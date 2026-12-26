@@ -33,9 +33,7 @@
             android:accessibilityHeading="true"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textColor="?android:attr/textColorPrimary"
-            android:textSize="22sp"
-            android:textStyle="bold" />
+            android:textAppearance="@style/Title.Sheet" />
 
         <TextView
             android:id="@+id/sync_sheet_percent"

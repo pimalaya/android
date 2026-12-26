@@ -47,21 +47,24 @@ public final class Transport implements AutoCloseable {
     private static boolean waitsStopped;
 
     private final Map<String, Connection> connections = new HashMap<>();
-    private final byte[] buffer = new byte[16 * 1024];
     private int losses;
 
     /**
-     * Reads the next chunk from the URL's stream; empty signals EOF.
+     * Reads at most {@code max} bytes, at least one, from the URL's stream
+     * into the start of {@code into}: how many came, 0 at its end.
      *
      * <p>A connection that failed, timed out or ended is dropped: a read
      * that timed out leaves its answer on the way, and the next request
      * must never read it as its own.
      */
-    public byte[] read(String url) throws IOException {
+    public int read(String url, byte[] into, int max) throws IOException {
+        if (max <= 0) {
+            throw new IllegalArgumentException("A read asks for at least one byte");
+        }
         Connection connection = connect(url);
         int read;
         try {
-            read = connection.input.read(buffer);
+            read = connection.input.read(into, 0, max);
         } catch (IOException failure) {
             lose(url);
             throw failure;
@@ -69,12 +72,9 @@ public final class Transport implements AutoCloseable {
 
         if (read <= 0) {
             lose(url);
-            return new byte[0];
+            return 0;
         }
-
-        byte[] chunk = new byte[read];
-        System.arraycopy(buffer, 0, chunk, 0, read);
-        return chunk;
+        return read;
     }
 
     /**
@@ -315,8 +315,14 @@ public final class Transport implements AutoCloseable {
      *
      * <p>An HTTP {@code Authorization} header, an IMAP {@code AUTHENTICATE} or
      * {@code LOGIN}, an SMTP {@code AUTH}: only encrypted sockets carry those.
+     * {@code tcp} names no protocol, so it is held to the three of them.
      */
     static boolean cleartextCredential(String scheme, byte[] bytes) {
+        if (scheme.equals("tcp")) {
+            return cleartextCredential("http", bytes)
+                    || cleartextCredential("imap", bytes)
+                    || cleartextCredential("smtp", bytes);
+        }
         String text = new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1);
         String[] lines = text.split("\\r?\\n", -1);
         switch (scheme) {

@@ -20,6 +20,7 @@ import org.pimalaya.ui.Avatar;
 import org.pimalaya.ui.AvatarSlot;
 import org.pimalaya.ui.CardSections;
 import org.pimalaya.ui.Dates;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.FilterPanel;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.ListHeader;
@@ -95,9 +96,6 @@ public final class TasksList implements SelectionBar.Owner {
         R.string.task_list_done,
         R.string.task_list_cancelled,
     };
-
-    /** What a closed task's row is drawn at, as a mail row with no body. */
-    private static final float CLOSED_ALPHA = 0.5f;
 
     private static final String[] DUES = {
         TaskOrder.DUE_ANY, TaskOrder.DUE_BEFORE, TaskOrder.DUE_ON, TaskOrder.DUE_AFTER,
@@ -621,10 +619,8 @@ public final class TasksList implements SelectionBar.Owner {
             ((ImageButton) host.findViewById(R.id.tasks_review))
                     .setImageTintList(
                             android.content.res.ColorStateList.valueOf(
-                                    host.resolveColor(
-                                            reviewDue()
-                                                    ? android.R.attr.colorAccent
-                                                    : android.R.attr.textColorPrimary)));
+                                    host.getColor(
+                                            reviewDue() ? R.color.accent_mark : R.color.ink)));
         }
 
         List<Row> rows = rowsOf();
@@ -1209,15 +1205,11 @@ public final class TasksList implements SelectionBar.Owner {
                 badge.setVisibility(View.GONE);
             }
 
-            // NOTE: done and cancelled rows step back as a mail row with no
-            // body does, the card behind them left whole; a cancelled one is
+            // NOTE: done and cancelled rows step back; a cancelled one is
             // struck through.
             boolean closed = task.closed();
-            ViewGroup card = view.findViewById(R.id.row_card);
-            for (int index = 0; index < card.getChildCount(); index++) {
-                card.getChildAt(index).setAlpha(closed ? CLOSED_ALPHA : 1f);
-            }
             TextView summary = view.findViewById(R.id.task_summary);
+            summary.setTextColor(Faces.ink(host, closed));
             boolean struck = TaskOrder.CANCELLED.equals(TaskOrder.stateOf(task));
             int strike = android.graphics.Paint.STRIKE_THRU_TEXT_FLAG;
             summary.setPaintFlags(
@@ -1247,14 +1239,8 @@ public final class TasksList implements SelectionBar.Owner {
                     glyph,
                     task.summary(),
                     null,
-                    picked,
-                    false);
+                    picked);
             View avatar = view.findViewById(R.id.avatar_slot);
-            // NOTE: a picked row's check reads at full strength, closed or
-            // not.
-            if (picked) {
-                avatar.setAlpha(1f);
-            }
             if (isSelectionMode()) {
                 // NOTE: while selecting, the avatar's tap toggles the
                 // selection, as the row's does.

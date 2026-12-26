@@ -6,6 +6,8 @@
 //! SQLite rusqlite links into the test binary, its own symbols bound first,
 //! so the steps the bridge sends run as the platform runs them.
 
+use core::{mem::transmute_copy, slice::from_raw_parts};
+
 use std::{
     env,
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -13,6 +15,8 @@ use std::{
     ptr,
     sync::OnceLock,
 };
+
+use libc::{RTLD_DEEPBIND, RTLD_LOCAL, RTLD_NOW, dlopen, dlsym};
 
 use crate::{
     error::BridgeError,
@@ -69,17 +73,12 @@ fn api() -> &'static Api {
         let path = CString::new(format!("{floor}/lib/libsqlite3.so")).unwrap();
         // SAFETY: a library path; RTLD_DEEPBIND binds the library's own
         // symbols first, never the bundled SQLite's of the test binary.
-        let lib = unsafe {
-            libc::dlopen(
-                path.as_ptr(),
-                libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_DEEPBIND,
-            )
-        };
+        let lib = unsafe { dlopen(path.as_ptr(), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND) };
         assert!(!lib.is_null(), "the floor's libsqlite3.so should load");
         let symbol = |name: &str| {
             let name = CString::new(name).unwrap();
             // SAFETY: a symbol of the library just loaded.
-            let found = unsafe { libc::dlsym(lib, name.as_ptr()) };
+            let found = unsafe { dlsym(lib, name.as_ptr()) };
             assert!(!found.is_null(), "{name:?} is in the floor's library");
             found
         };
@@ -116,7 +115,7 @@ fn api() -> &'static Api {
 unsafe fn cast<T: Copy>(symbol: *mut c_void) -> T {
     // SAFETY: the caller's symbol is such a function, a pointer the size
     // of `T`.
-    unsafe { std::mem::transmute_copy(&symbol) }
+    unsafe { transmute_copy(&symbol) }
 }
 
 /// SQLITE_TRANSIENT: SQLite copies the bound text.
@@ -224,7 +223,7 @@ impl Floor {
                     kind => {
                         let text = (api.column_text)(stmt, column);
                         let len = (api.column_bytes)(stmt, column) as usize;
-                        let bytes = std::slice::from_raw_parts(text, len);
+                        let bytes = from_raw_parts(text, len);
                         let text = String::from_utf8_lossy(bytes).into_owned();
                         debug_assert!(kind == SQLITE_TEXT, "blob read as text");
                         Value::Text(text)

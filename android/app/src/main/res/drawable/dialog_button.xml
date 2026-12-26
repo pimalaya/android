@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A dialog's button in words: a ripple 40dp tall in the button's 48. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetTop="4dp"
+    android:insetBottom="4dp">
+    <ripple android:color="?android:attr/colorControlHighlight">
+        <item android:id="@android:id/mask">
+            <shape>
+                <solid android:color="@android:color/white" />
+                <corners android:radius="@dimen/control_radius" />
+            </shape>
+        </item>
+    </ripple>
+</inset>

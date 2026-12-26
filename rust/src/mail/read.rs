@@ -10,7 +10,7 @@
 use std::{borrow::Cow, io::Write};
 
 use io_pimdir::{
-    hash,
+    hash::hash,
     summary::{
         derive,
         file::PimdirFileSummary,
@@ -212,12 +212,12 @@ fn sections<'t, 'a>(root: &'t MimeEntity<'a>) -> Vec<(&'t MimeEntity<'a>, String
 
 /// What the store files of one message, read once.
 pub fn describe(raw: &[u8]) -> Description {
-    let hash = hash::hash(raw);
+    let hashed = hash(raw);
     let summary = derive("message/rfc822", derivable(raw)).and_then(|derived| derived.summary);
     let attachments = parse(raw).ok().map(|message| message.attachments);
     Description {
         attachments,
-        hash: hash.0,
+        hash: hashed.0,
         size: raw.len(),
         summary: summary.as_ref().map(SummaryJson::from),
     }
@@ -260,16 +260,93 @@ fn header_addresses(header: Option<MimeAddressList>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{env, fs, path::PathBuf, thread};
 
-    use io_pimdir::summary::derive;
-    use serde_json::to_value;
+    use io_pimdir::{hash::hash, summary::derive};
+    use serde::Serialize;
+    use serde_json::{Value, from_str, json, to_string, to_value};
 
     use crate::{
         error::BridgeError,
-        ffi::tests::assert_key_order,
-        mail::{derivable, read::*, tests::nested},
+        mail::{derivable, read::*},
     };
+
+    /// Asserts the value serializes its keys in alphabetical order.
+    ///
+    /// The order a `json!` reply had: serde_json is built without
+    /// `preserve_order`.
+    fn assert_key_order(value: &impl Serialize) {
+        let typed = to_string(value).unwrap();
+        let sorted = to_string(&to_value(value).unwrap()).unwrap();
+        assert_eq!(typed, sorted);
+    }
+
+    /// A message nesting `levels` multipart/mixed parts over an attachment.
+    fn nested(levels: usize) -> Vec<u8> {
+        let mut raw = String::from("From: alice@example.org\r\nSubject: deep\r\n");
+        for level in 0..levels {
+            raw.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=\"b{level}\"\r\n\r\n--b{level}\r\n"
+            ));
+        }
+        raw.push_str(
+            "Content-Type: text/plain\r\n\
+             Content-Disposition: attachment; filename=\"deep.txt\"\r\n\r\nbottom\r\n",
+        );
+        for level in (0..levels).rev() {
+            raw.push_str(&format!("--b{level}--\r\n"));
+        }
+        raw.into_bytes()
+    }
+
+    /// The pimdir spec io-pimdir vendors (spec/), so its vectors run
+    /// against the bridge: `PIMALAYA_IO_PIMDIR_SPEC`, else the source cargo
+    /// fetched of the io-pimdir rust/Cargo.lock locks, a git checkout or a
+    /// registry package.
+    fn io_pimdir_spec_dir() -> PathBuf {
+        if let Ok(dir) = env::var("PIMALAYA_IO_PIMDIR_SPEC") {
+            return PathBuf::from(dir);
+        }
+
+        let lock = include_str!("../../Cargo.lock");
+        let package = lock
+            .split("[[package]]")
+            .find(|package| package.contains("\nname = \"io-pimdir\"\n"))
+            .expect("io-pimdir in Cargo.lock");
+        let field = |name: &str| {
+            package
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(|value| value.trim_matches('"'))
+                .unwrap_or_default()
+        };
+        let version = field("version = ");
+        let source = field("source = ");
+
+        let home = env::var("CARGO_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env::var("HOME").unwrap()).join(".cargo"));
+        let (root, name) = match source.split_once('#') {
+            Some((_, commit)) => (home.join("git/checkouts"), commit[..7].to_string()),
+            None => (home.join("registry/src"), format!("io-pimdir-{version}")),
+        };
+        let found = fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join(&name).join("spec"))
+            .find(|spec| spec.join("vectors").is_dir());
+
+        found.unwrap_or_else(|| {
+            panic!(
+                "no io-pimdir {version} spec with its vectors under {}: the \
+                 published crate leaves them out, point \
+                 PIMALAYA_IO_PIMDIR_SPEC at a checkout's spec/ (the devshell \
+                 sets it from flake.nix's ioPimdirVersion)",
+                root.display()
+            )
+        })
+    }
 
     /// [`write_part`] into memory.
     fn part(raw: &[u8], section: &str) -> Result<Vec<u8>, BridgeError> {
@@ -515,7 +592,7 @@ mod tests {
 
         assert_eq!(
             described["hash"],
-            io_pimdir::hash::hash(&raw).0.as_str(),
+            hash(&raw).0.as_str(),
             "the store's algorithm"
         );
         assert_eq!(described["size"], raw.len());
@@ -529,9 +606,9 @@ mod tests {
     /// measuring what its stand-in states (STORAGE §14.3, Annex A.1).
     #[test]
     fn the_reader_lists_and_opens_the_attachments_the_summary_vectors_state() {
-        let spec = crate::offline::tests::io_pimdir_spec_dir();
-        let text = std::fs::read_to_string(spec.join("vectors/summaries.json")).unwrap();
-        let vectors: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let spec = io_pimdir_spec_dir();
+        let text = fs::read_to_string(spec.join("vectors/summaries.json")).unwrap();
+        let vectors: Value = from_str(&text).unwrap();
         assert_eq!(vectors["v"], 3, "summaries.json at another version");
 
         let mut failures = Vec::new();
@@ -541,16 +618,16 @@ mod tests {
                 continue;
             };
             let fixture = case["fixture"].as_str().unwrap();
-            let raw = std::fs::read(spec.join("vectors").join(fixture)).unwrap();
+            let raw = fs::read(spec.join("vectors").join(fixture)).unwrap();
             run += 1;
 
-            let listed: Vec<serde_json::Value> = on_java_stack({
+            let listed: Vec<Value> = on_java_stack({
                 let raw = raw.clone();
                 move || parse(&raw).unwrap().attachments
             })
             .into_iter()
             .map(|found| {
-                serde_json::json!({
+                json!({
                     "part": found.part,
                     "name": found.name,
                     "media_type": Some(found.mime).filter(|mime| !mime.is_empty()),

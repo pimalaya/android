@@ -9,8 +9,7 @@
 //!
 //! [`Client::write`]: crate::client::Client::write
 
-use std::borrow::Cow;
-
+use log::debug;
 use url::{Host, Origin, Url};
 
 use crate::error::BridgeError;
@@ -87,7 +86,7 @@ impl Redirects {
                     .into());
                 }
                 CrossOrigin::Anonymous => {
-                    log::debug!(
+                    debug!(
                         "redirected to {}, following without credentials",
                         to.origin().ascii_serialization()
                     );
@@ -99,13 +98,9 @@ impl Redirects {
         Ok(())
     }
 
-    /// The request bytes to write, without `Authorization` once uncredentialed.
-    pub fn request<'b>(&self, bytes: &'b [u8]) -> Cow<'b, [u8]> {
-        if self.credentialed {
-            Cow::Borrowed(bytes)
-        } else {
-            strip_authorization(bytes)
-        }
+    /// Whether the next request of the chain carries the credential.
+    pub fn credentialed(&self) -> bool {
+        self.credentialed
     }
 }
 
@@ -113,7 +108,8 @@ impl Redirects {
 ///
 /// A credential is an `Authorization` header, an IMAP `AUTHENTICATE` or
 /// `LOGIN`, an SMTP `AUTH`. Unencrypted is plain `http`, or `imap` and
-/// `smtp` not `upgraded` by STARTTLS; `tcp` (the DNS resolver's) passes.
+/// `smtp` not `upgraded` by STARTTLS; `tcp`, which names no protocol, is
+/// held to the three of them, a DNS resolver's bytes carrying none.
 pub fn refuse_cleartext_credential(
     url: &str,
     bytes: &[u8],
@@ -124,9 +120,10 @@ pub fn refuse_cleartext_credential(
         .map_or("", |(scheme, _)| scheme)
         .to_ascii_lowercase();
     let carries = match scheme.as_str() {
-        "http" => http_head(bytes).is_some_and(|head| head.iter().any(|line| authorization(line))),
+        "http" => http_credential(bytes),
         "imap" if !upgraded => lines(bytes).any(imap_credential),
-        "smtp" if !upgraded => lines(bytes).any(|line| starts_with_ignore_case(line, b"AUTH ")),
+        "smtp" if !upgraded => lines(bytes).any(smtp_credential),
+        "tcp" if !upgraded => http_credential(bytes) || signs_in(bytes),
         _ => false,
     };
 
@@ -137,8 +134,13 @@ pub fn refuse_cleartext_credential(
     Ok(())
 }
 
+/// Whether `bytes` open an IMAP or an SMTP sign-in.
+pub fn signs_in(bytes: &[u8]) -> bool {
+    lines(bytes).any(|line| imap_credential(line) || smtp_credential(line))
+}
+
 /// The scheme, host and port of `url`, for an error to name.
-fn server(url: &str) -> String {
+pub fn server(url: &str) -> String {
     match Url::parse(url) {
         Ok(url) => {
             let host = url.host_str().unwrap_or_default();
@@ -252,38 +254,14 @@ fn http_head(bytes: &[u8]) -> Option<Vec<&[u8]>> {
     Some(lines.take_while(|line| !line.is_empty()).collect())
 }
 
+/// Whether `bytes` start with an HTTP request carrying `Authorization`.
+fn http_credential(bytes: &[u8]) -> bool {
+    http_head(bytes).is_some_and(|head| head.iter().any(|line| authorization(line)))
+}
+
 /// Whether one header line is `Authorization`.
 fn authorization(line: &[u8]) -> bool {
     starts_with_ignore_case(line, b"authorization:")
-}
-
-/// `bytes` without their request head's `Authorization` header.
-fn strip_authorization(bytes: &[u8]) -> Cow<'_, [u8]> {
-    let Some(head) = http_head(bytes) else {
-        return Cow::Borrowed(bytes);
-    };
-    if !head.iter().any(|line| authorization(line)) {
-        return Cow::Borrowed(bytes);
-    }
-
-    let mut stripped = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    let mut in_head = true;
-    while !rest.is_empty() {
-        let end = rest
-            .windows(2)
-            .position(|pair| pair == b"\r\n")
-            .map_or(rest.len(), |at| at + 2);
-        let (line, next) = rest.split_at(end);
-        if in_head && line == b"\r\n" {
-            in_head = false;
-        }
-        if !(in_head && authorization(line)) {
-            stripped.extend_from_slice(line);
-        }
-        rest = next;
-    }
-    Cow::Owned(stripped)
 }
 
 /// Whether an IMAP line is `AUTHENTICATE` or `LOGIN` (RFC 9051 sec. 6.2).
@@ -295,6 +273,11 @@ fn imap_credential(line: &[u8]) -> bool {
     words.next().is_some_and(|command| {
         command.eq_ignore_ascii_case(b"AUTHENTICATE") || command.eq_ignore_ascii_case(b"LOGIN")
     })
+}
+
+/// Whether an SMTP line is `AUTH` (RFC 4954 section 4).
+fn smtp_credential(line: &[u8]) -> bool {
+    starts_with_ignore_case(line, b"AUTH ")
 }
 
 /// The CRLF- or LF-separated lines of `bytes`, without their ends.

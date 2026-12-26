@@ -23,10 +23,11 @@
 //! [`mail::session::Mail`]) dispatching an operation on the account's
 //! backend, and one file per backend named after the io- crate it drives.
 //!
-//! Four modules cut across them. [`account`] tells backends apart and
+//! Five modules cut across them. [`account`] tells backends apart and
 //! holds onboarding (discovery, OAuth); [`client`] the transport policy
 //! (throttling, trust) and the protocol plumbing several domains share;
-//! [`offline`] the io-pimdir engine; [`ffi`] the JNI surface.
+//! [`app`] the catalogue every coroutine runs on; [`offline`] the
+//! io-pimdir engine; [`ffi`] the JNI surface.
 //!
 //! ## Backends
 //!
@@ -46,6 +47,20 @@
 //! across calls instead ([`mail::session`]), handed to Java as a handle,
 //! holding the protocol state an IMAP conversation needs.
 //!
+//! ## Coroutines
+//!
+//! Every protocol crate is an io-free one, run on the bridge's catalogue
+//! ([`app`]): a net module over the [`client::Host`] answering io-net's
+//! requests, whose network is Java's (`client::net`), a time module whose
+//! waits are Java's too, a process module refusing every command, an IMAP
+//! body sink and io-random-std's random module. IMAP and SMTP run through
+//! their crates' extension traits; a coroutine over io-http's exchange runs
+//! inside a layer of the bridge's own (`client::http`, the discovery's in
+//! `account`), io-http giving that exchange no slot: every byte through
+//! the throttling of `client::throttle`, a redirect decided by
+//! `client::trust`. A failure crosses as its chain of causes
+//! ([`error::chain`]).
+//!
 //! ## Offline engine
 //!
 //! The `offline*` exports run io-pimdir's sync engine through
@@ -64,16 +79,21 @@
 //!
 //! ## Tests
 //!
-//! Tests drive the real backend structs through the real client over
-//! `client::fake::FakeServer`, a host answering HTTP from the test's
-//! model of the provider; IMAP tests script the bytes of a server. The app
-//! side's JVM tests load this library too.
+//! Two levels (GUIDELINES tests-002). Unit tests live in src/, in the tests
+//! module closing a file or its sibling tests.rs, and touch no network:
+//! they test the file's pure decisions, and drive a coroutine by hand, the
+//! server's bytes in and the bytes it writes out, which is how a failure
+//! path is covered. No test stands a host or a server in for the Java
+//! transport. The integration level is the app's e2e suite, which runs
+//! this library over JNI against the test accounts; the JVM unit tests
+//! load it too.
 
 // NOTE: a cdylib whose every module is private; its docs are read with
 // `cargo doc --document-private-items`, where these links resolve.
 #![allow(rustdoc::private_intra_doc_links)]
 
 mod account;
+mod app;
 mod calendar;
 mod client;
 mod contact;

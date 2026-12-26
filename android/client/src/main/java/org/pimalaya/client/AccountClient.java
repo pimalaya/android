@@ -3,6 +3,7 @@ package org.pimalaya.client;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -175,9 +176,18 @@ public class AccountClient {
         return reply.optBoolean("refused") ? reply.optString("signedAs", null) : null;
     }
 
-    /** Fetches an authorization server's RFC 8414 metadata from its issuer. */
-    public ServerMetadata serverMetadata(Transport transport, String issuer) {
-        return ServerMetadata.from(Replies.object(Native.oauthServerMetadata(transport, issuer)));
+    /**
+     * Fetches an authorization server's RFC 8414 metadata from its issuer.
+     *
+     * <p>With the resources a grant signing in to {@code servers} asks for:
+     * one the server gives no access to fails the call.
+     */
+    public ServerMetadata serverMetadata(
+            Transport transport, String issuer, Collection<String> servers) {
+        return ServerMetadata.from(
+                Replies.object(
+                        Native.oauthServerMetadata(
+                                transport, issuer, new JSONArray(servers).toString())));
     }
 
     /**

@@ -27,6 +27,7 @@ use ical::{
     version::IcalVersion,
 };
 use serde::Deserialize;
+use serde_json::from_str;
 
 use crate::{
     calendar::{
@@ -219,7 +220,7 @@ pub fn create(draft: &EventDraft) -> Result<String, BridgeError> {
 /// caller stages nothing; a categories edit naming a reserved value is
 /// refused, the state being the `gtd` field's.
 pub fn write(ical: &str, edit: &str) -> Result<String, BridgeError> {
-    let edit: EventEdit = serde_json::from_str(edit).map_err(|err| err.to_string())?;
+    let edit: EventEdit = from_str(edit).map_err(|err| err.to_string())?;
 
     if !is_todo_object(ical)? {
         return apply(ical, &edit);
@@ -925,12 +926,22 @@ pub fn remove_named(component: &mut IcalCst<'static>, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use crate::calendar::{
-        edit::*,
-        expand::expand,
-        read::read,
-        tests::{ROMANCE, object},
-    };
+    use serde_json::json;
+
+    use crate::calendar::{edit::*, expand::expand, read::read};
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
+
+    /// A zone defined by the object alone, under a name no database
+    /// knows: the rules of Paris since 1996.
+    const ROMANCE: &str = "BEGIN:VTIMEZONE\r\nTZID:/example.org/Romance\r\n\
+         BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nTZOFFSETFROM:+0100\r\n\
+         TZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n\
+         BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nTZOFFSETFROM:+0200\r\n\
+         TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
+         END:VTIMEZONE\r\n";
 
     #[test]
     fn an_edit_patches_and_leaves_everything_else_alone() {
@@ -976,7 +987,7 @@ mod tests {
         let ical = object(&format!(
             "BEGIN:VEVENT\r\nUID:42\r\nDTSTART:20260105T090000\r\nX-VENDOR:{long}\r\nEND:VEVENT\r\n"
         ));
-        let edit = serde_json::json!({"summary": long});
+        let edit = json!({"summary": long});
 
         let written = write(&ical, &edit.to_string()).unwrap();
 
@@ -1028,7 +1039,7 @@ mod tests {
         assert!(written.contains("DTSTART;VALUE=DATE:20260105"));
         assert!(read(&written, "").unwrap().all_day);
 
-        let edit = serde_json::json!({
+        let edit = json!({
             "start": {"time": "20260105T090000", "kind": "zoned", "tzid": "/example.org/Romance"},
             "vtimezone": ROMANCE,
         });

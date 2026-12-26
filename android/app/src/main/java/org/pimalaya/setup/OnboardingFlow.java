@@ -257,17 +257,6 @@ public final class OnboardingFlow {
     public void bind() {
         EditText email = host.findViewById(R.id.email_input);
 
-        for (int id :
-                new int[] {
-                    R.id.email_continue,
-                    R.id.result_continue,
-                    R.id.signin_continue,
-                    R.id.oauth_continue,
-                    R.id.books_continue
-                }) {
-            ((TextView) host.findViewById(id)).setTextColor(host.accentContrast());
-        }
-
         host.findViewById(R.id.email_continue).setOnClickListener(view -> submitEmail());
         email.setOnEditorActionListener(
                 (view, action, event) -> {
@@ -1442,7 +1431,7 @@ public final class OnboardingFlow {
         if (hasChoices(card)) {
             android.widget.ImageButton button = new android.widget.ImageButton(host);
             button.setImageResource(R.drawable.ic_tune);
-            button.setBackgroundResource(R.drawable.ripple_circle);
+            button.setBackgroundResource(R.drawable.ripple_control);
             button.setContentDescription(host.getString(R.string.signin_tune));
             int size = host.getResources().getDimensionPixelSize(R.dimen.app_bar_button);
             button.setLayoutParams(new LinearLayout.LayoutParams(size, size));
@@ -2159,7 +2148,7 @@ public final class OnboardingFlow {
 
     /**
      * A form row picking its value in a menu, laid out as a field: its name
-     * inside it, the value, a chevron; the ripple kept to the pill's ends.
+     * inside it, the value, a chevron.
      *
      * @param open shows the menu, anchored on the value given
      */
@@ -2169,7 +2158,7 @@ public final class OnboardingFlow {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
         row.setBackgroundResource(R.drawable.field_on_card);
-        row.setPadding(host.ui.dp(24), 0, host.ui.dp(14), 0);
+        row.setPadding(host.ui.dp(16), 0, host.ui.dp(14), 0);
         LinearLayout.LayoutParams params =
                 new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, host.ui.dp(56));
@@ -2178,7 +2167,7 @@ public final class OnboardingFlow {
         TypedValue ripple = new TypedValue();
         host.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
         row.setForeground(host.getDrawable(ripple.resourceId));
-        // NOTE: the ripple keeps to the pill's round ends.
+        // NOTE: the ripple keeps to the field's corners.
         row.setClipToOutline(true);
 
         TextView name = new TextView(host);
@@ -3509,6 +3498,7 @@ public final class OnboardingFlow {
 
         Set<String> scopes = new java.util.LinkedHashSet<>();
         List<String> endpoints = new ArrayList<>();
+        Set<String> servers = new java.util.LinkedHashSet<>();
         List<Page> group = new ArrayList<>();
         for (Page other : pages) {
             if (sameGrant(other, page)) {
@@ -3519,6 +3509,9 @@ public final class OnboardingFlow {
             DomainSetup setup = setups.get(member.domain);
             oauthGroup.put(member.domain, member.url);
             endpoints.add(member.url);
+            // NOTE: a JMAP account's base is the internal jmap:// marker, its
+            // resource the session URL behind it.
+            servers.add(member.option.resource == null ? member.url : member.option.resource);
             SetupPlan.addScopes(scopes, member.option.method.scope());
             // NOTE: submission signs in with mail's credential, so the grant
             // that reads mail has to cover sending it too.
@@ -3528,6 +3521,7 @@ public final class OnboardingFlow {
                     && setup.submitSelected.url != null) {
                 SetupPlan.addScopes(scopes, setup.submitSelected.scope);
                 endpoints.add(setup.submitSelected.url);
+                servers.add(setup.submitSelected.url);
             }
         }
 
@@ -3539,15 +3533,24 @@ public final class OnboardingFlow {
         // NOTE: the resource, never the base URL. A JMAP account's base is the
         // internal jmap:// marker and a mailbox's is imaps://, and an
         // authorization server asked to issue a token for either answers
-        // invalid_target: neither is a URI it protects.
-        OauthFlow.Target target = new OauthFlow.Target(pendingEmail, option.resource);
+        // invalid_target: neither is a URI it protects. An issuer's metadata
+        // names them itself (startIssuerOauth).
+        OauthFlow.Target target =
+                new OauthFlow.Target(
+                        pendingEmail,
+                        option.resource == null ? List.of() : List.of(option.resource));
         if (page.client != null) {
             OauthRequest request =
                     new OauthRequest(
                             page.client.id(), page.client.secret(), page.client.redirect(), scope);
             if (option.method.type() == AuthMethod.Type.OAUTH_ISSUER) {
                 oauth.startIssuerOauth(
-                        target, option.method.issuer(), grantedDomains(), heading, request);
+                        pendingEmail,
+                        option.method.issuer(),
+                        servers,
+                        grantedDomains(),
+                        heading,
+                        request);
             } else {
                 oauth.startClientOauth(
                         target,
@@ -3608,7 +3611,8 @@ public final class OnboardingFlow {
             return;
         }
         if (option.method.type() == AuthMethod.Type.OAUTH_ISSUER) {
-            oauth.startIssuerOauth(target, option.method.issuer(), grantedDomains(), heading, null);
+            oauth.startIssuerOauth(
+                    pendingEmail, option.method.issuer(), servers, grantedDomains(), heading, null);
             return;
         }
         oauth.promptOauthClient(
@@ -4074,8 +4078,7 @@ public final class OnboardingFlow {
         mark.setImageResource(failed ? R.drawable.ic_error : R.drawable.ic_check);
         mark.setImageTintList(
                 android.content.res.ColorStateList.valueOf(
-                        host.ui.resolveColor(
-                                failed ? android.R.attr.colorError : android.R.attr.colorAccent)));
+                        host.getColor(failed ? R.color.error : R.color.ok)));
         mark.setPadding(host.ui.dp(12), 0, host.ui.dp(12), 0);
         if (card.getChildCount() > 0) {
             card.addView(CardRows.rowDivider(host));

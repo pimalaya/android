@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A switch's track, 52 by 32dp (Switches): filled when on, ringed when
+     off. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <size
+        android:width="52dp"
+        android:height="32dp" />
+    <solid android:color="@color/switch_track" />
+    <stroke
+        android:width="2dp"
+        android:color="@color/switch_ring" />
+    <corners android:radius="16dp" />
+</shape>

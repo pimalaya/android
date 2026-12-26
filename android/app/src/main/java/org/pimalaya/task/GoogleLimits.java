@@ -42,7 +42,7 @@ public final class GoogleLimits {
         }
         ScrollView scroll = new ScrollView(host);
         scroll.addView(list);
-        new AlertDialog.Builder(host)
+        new AlertDialog.Builder(host, R.style.AppNotice)
                 .setTitle(R.string.google_tasks_limits_title)
                 .setView(scroll)
                 .setPositiveButton(android.R.string.ok, null)

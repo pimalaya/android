@@ -331,7 +331,6 @@
         <item quantity="one">in %1$d day</item>
         <item quantity="other">in %1$d days</item>
     </plurals>
-    <string name="contacts_add">Add</string>
     <string name="add_title">Add</string>
     <string name="add_contact">Add contact</string>
     <string name="import_contacts">Import contacts</string>

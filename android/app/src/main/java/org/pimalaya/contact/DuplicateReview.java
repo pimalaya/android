@@ -153,7 +153,7 @@ final class DuplicateReview {
             TextView link = new TextView(host);
             link.setText(R.string.dup_link);
             link.setTextSize(14);
-            link.setTextColor(host.ui.resolveColor(android.R.attr.colorAccent));
+            link.setTextColor(host.getColor(R.color.accent_ink));
             link.setPadding(host.ui.dp(24), host.ui.dp(12), host.ui.dp(24), host.ui.dp(12));
             link.setBackgroundResource(
                     host.ui.resolveAttr(android.R.attr.selectableItemBackground));

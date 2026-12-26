@@ -87,11 +87,11 @@
                         android:id="@+id/compose_copies"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:background="@drawable/ripple_circle"
+                        android:background="@drawable/ripple_control"
                         android:contentDescription="@string/compose_add_copies"
                         android:padding="8dp"
                         android:text="@string/compose_copies_short"
-                        android:textColor="?android:attr/colorAccent"
+                        android:textColor="@color/accent_ink"
                         android:textSize="14sp" />
 
                 </LinearLayout>
@@ -193,7 +193,7 @@
         android:id="@+id/compose_format_bar"
         android:layout_width="match_parent"
         android:layout_height="52dp"
-        android:background="?android:attr/colorBackground"
+        android:background="@drawable/bottom_bar"
         android:scrollbars="none"
         android:visibility="gone">
 

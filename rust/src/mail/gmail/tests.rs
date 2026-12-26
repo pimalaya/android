@@ -1,21 +1,26 @@
 //! # Gmail tests
 //!
-//! The [`Gmail`] backend over canned answers and `FakeBatcher`, a Gmail
-//! answering batches from a script of refusals. The batch helpers
-//! ([`batch_calls`], [`batch_response`]) serve the step tests too.
+//! The [`Gmail`] backend's own decisions over hand-built answers: how an
+//! inner answer of a batch is taken, how a read walks its queue, how a
+//! write converges and which label changes Gmail takes.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    mem,
-    sync::atomic::{AtomicUsize, Ordering},
+use std::{collections::HashMap, fs, time::Duration};
+
+use io_gmail::v1::{
+    batch::GmailBatchResponseError,
+    rest::{
+        messages::{GmailMessage, GmailMessageHeader, GmailMessagePayload},
+        settings::send_as::GmailSendAs,
+    },
+    send::{GmailApiError, GmailSendError},
 };
-
-use io_gmail::v1::rest::messages::{GmailMessageHeader, GmailMessagePayload};
-use percent_encoding::percent_decode_str;
-use url::Url;
+use io_http::coroutine::HttpSendError;
+use serde_json::{Value, from_str, from_value, json};
+use tempfile::tempdir;
+use url::ParseError;
 
 use crate::{
-    client::fake::{BoxedServer, FakeRequest, FakeResponse, FakeServer},
+    error::{BridgeError, converged, coroutine_error},
     mail::gmail::*,
 };
 
@@ -108,9 +113,9 @@ fn trash_and_spam_take_a_message_out_of_its_other_labels() {
 
 #[test]
 fn a_history_names_each_move_once_and_reads_no_deleted_message() {
-    let message = |id: &str| serde_json::json!({ "message": { "id": id } });
-    let labelled = |id: &str| serde_json::json!({ "message": { "id": id }, "labelIds": ["INBOX"] });
-    let records: Vec<GmailHistory> = serde_json::from_value(serde_json::json!([
+    let message = |id: &str| json!({ "message": { "id": id } });
+    let labelled = |id: &str| json!({ "message": { "id": id }, "labelIds": ["INBOX"] });
+    let records: Vec<GmailHistory> = from_value(json!([
         { "id": "1", "messagesAdded": [message("a"), message("b")] },
         { "id": "2", "labelsRemoved": [labelled("a")], "labelsAdded": [labelled("c")] },
         { "id": "3", "messagesDeleted": [message("b"), message("d")] },
@@ -123,8 +128,8 @@ fn a_history_names_each_move_once_and_reads_no_deleted_message() {
 }
 
 /// A metadata answer as Gmail writes it, for one message.
-fn metadata_json(id: &str) -> String {
-    serde_json::json!({
+fn metadata(id: &str) -> GmailMessage {
+    from_value(json!({
         "id": id,
         "threadId": "t1",
         "labelIds": ["INBOX", "Label_7", "UNREAD"],
@@ -134,18 +139,15 @@ fn metadata_json(id: &str) -> String {
             "mimeType": "multipart/alternative",
             "headers": [
                 {"name": "Date", "value": "Tue, 14 Nov 2023 22:13:20 +0100"},
-                {"name": "From", "value": "Ren\u{e9} <rene@example.org>"},
-                {"name": "To", "value": "jane@example.com"},
                 {"name": "Subject", "value": "=?UTF-8?Q?R=C3=A9union?="},
-                {"name": "Message-ID", "value": "<m1@example.org>"},
-                {"name": "Content-Type", "value": "multipart/alternative; boundary=b"}
+                {"name": "Message-ID", "value": "<m1@example.org>"}
             ]
         }
-    })
-    .to_string()
+    }))
+    .unwrap()
 }
 
-/// The source the fake account serves for one message.
+/// The source of one message.
 fn source_of(id: &str) -> String {
     format!(
         "Date: Tue, 14 Nov 2023 22:13:20 +0100\r\nFrom: rene@example.org\r\nSubject: Mail {id}\r\nMessage-ID: <{id}@example.org>\r\n\r\nBody of {id}\r\n"
@@ -155,8 +157,8 @@ fn source_of(id: &str) -> String {
 /// A raw answer as Gmail writes it, for one message.
 ///
 /// Its bytes in base64url, with its labels, size and reception beside.
-fn raw_json(id: &str) -> String {
-    serde_json::json!({
+fn raw(id: &str) -> GmailMessage {
+    from_value(json!({
         "id": id,
         "threadId": "t1",
         "labelIds": ["INBOX", "Label_7", "STARRED"],
@@ -164,95 +166,8 @@ fn raw_json(id: &str) -> String {
         "historyId": "991",
         "internalDate": "1700086400000",
         "raw": encode_raw(source_of(id).as_bytes()),
-    })
-    .to_string()
-}
-
-/// A minimal answer, the pre-pass: labels, size and reception alone.
-fn minimal_json(id: &str, size: u64) -> String {
-    serde_json::json!({
-        "id": id,
-        "threadId": "t1",
-        "labelIds": ["INBOX"],
-        "sizeEstimate": size,
-        "historyId": "991",
-        "internalDate": "1700086400000",
-    })
-    .to_string()
-}
-
-/// Runs a Gmail coroutine against one canned answer.
-fn drive<C, T>(mut coroutine: C, answer: &[u8]) -> Result<GmailSendOutput<T>, GmailSendError>
-where
-    C: GmailCoroutine<Yield = GmailYield, Return = Result<GmailSendOutput<T>, GmailSendError>>,
-{
-    let mut answered = false;
-    let mut arg: Option<&[u8]> = None;
-    loop {
-        match coroutine.resume(arg.take()) {
-            GmailCoroutineState::Complete(result) => return result,
-            GmailCoroutineState::Yielded(GmailYield::WantsWrite(_)) => {}
-            GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                arg = Some(match answered {
-                    false => answer,
-                    true => &[],
-                });
-                answered = true;
-            }
-        }
-    }
-}
-
-fn http(status: &str, content_type: &str, body: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
-}
-
-/// A batch answer as Gmail writes it ([`batch_body`]).
-fn batch_answer(parts: &[(&str, &str, String)]) -> Vec<u8> {
-    http(
-        "200 OK",
-        "multipart/mixed; boundary=batch_x",
-        &batch_body(parts),
-    )
-}
-
-fn batch_of(ids: &[&str], read: Read) -> GmailBatch<GmailMessage> {
-    let requests: Vec<GmailBatchRequest> = ids
-        .iter()
-        .map(|id| GmailBatchRequest::message_get(id, "me", id, read.format(), read.headers()))
-        .collect::<Result<_, _>>()
-        .unwrap();
-    GmailBatch::new(&HttpAuthBearer::new("token"), &requests).unwrap()
-}
-
-#[test]
-fn a_batched_read_equals_a_single_read() {
-    let json = metadata_json("18b0a1");
-
-    let auth = HttpAuthBearer::new("token");
-    let get = GmailMessageGet::new(
-        &auth,
-        "me",
-        "18b0a1",
-        GmailMessageFormat::Metadata,
-        &ENVELOPE_HEADERS,
-    )
-    .unwrap();
-    let single = drive(get, &http("200 OK", "application/json", &json)).unwrap();
-    let single = envelope(single.response);
-
-    let answer = batch_answer(&[("18b0a1", "200 OK", json.clone())]);
-    let batched = drive(batch_of(&["18b0a1"], Read::Metadata), &answer).unwrap();
-    let message = batched.response.into_iter().next().unwrap().result.unwrap();
-
-    assert_eq!(envelope(message), single);
-    assert_eq!(single.summary.subject, "Réunion");
-    assert_eq!(single.summary.date.as_deref(), Some("2023-11-14T21:13:20Z"));
-    assert!(single.belongs("Label_7"));
+    }))
+    .unwrap()
 }
 
 /// The minute quota refusal Gmail answered on 2026-10-07.
@@ -264,50 +179,39 @@ const CONCURRENCY: &str = r#"{"error":{"code":429,"message":"Too many concurrent
 /// Gmail's daily quota refusal.
 const DAILY_QUOTA: &str = r#"{"error":{"code":403,"message":"Quota exceeded for quota metric 'Queries' and limit 'Queries per day'","errors":[{"message":"Daily Limit Exceeded","domain":"usageLimits","reason":"dailyLimitExceeded"}],"status":"PERMISSION_DENIED"}}"#;
 
+/// An inner answer refusing a message read with `status` and `body`.
+fn refused(status: u16, body: &str) -> GmailBatchResponseError {
+    let mut api = GmailApiError::parse(status, body.as_bytes());
+    api.method = "GET".into();
+    GmailBatchResponseError::Api(api)
+}
+
+/// What one inner answer is taken as, by name.
+fn kind(answer: Result<GmailMessage, GmailBatchResponseError>) -> String {
+    match inner(answer) {
+        Inner::Read(_) => "read".to_string(),
+        Inner::Gone => "gone".into(),
+        Inner::Busy => "busy".into(),
+        Inner::Minute => "minute".into(),
+        Inner::Daily => "daily".into(),
+        Inner::Failed(err) => format!("failed {:?}", err.status),
+    }
+}
+
 #[test]
 fn an_inner_answer_is_read_gone_busy_minute_daily_or_failed() {
-    let answer = batch_answer(&[
-        ("a1", "200 OK", metadata_json("a1")),
-        ("b2", "404 Not Found", r#"{"error":{"code":404}}"#.into()),
-        ("c3", "429 Too Many Requests", CONCURRENCY.into()),
-        ("d4", "403 Forbidden", MINUTE_QUOTA.into()),
-        ("f6", "403 Forbidden", DAILY_QUOTA.into()),
-        ("g7", "401 Unauthorized", "{}".into()),
-        ("h8", "503 Service Unavailable", "{}".into()),
-    ]);
-    // NOTE: e5 has no part in the answer at all.
-    let ids = ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"];
-    let batched = drive(batch_of(&ids, Read::Metadata), &answer).unwrap();
-
-    let taken: BTreeMap<String, String> = batched
-        .response
-        .into_iter()
-        .map(|answer| {
-            let kind = match inner(answer.result) {
-                Inner::Read(_) => "read".to_string(),
-                Inner::Gone => "gone".into(),
-                Inner::Busy => "busy".into(),
-                Inner::Minute => "minute".into(),
-                Inner::Daily => "daily".into(),
-                Inner::Failed(err) => format!("failed {:?}", err.status),
-            };
-            (answer.id, kind)
-        })
-        .collect();
-    let expected: BTreeMap<String, String> = [
-        ("a1", "read"),
-        ("b2", "gone"),
-        ("c3", "busy"),
-        ("d4", "minute"),
-        ("e5", "busy"),
-        ("f6", "daily"),
-        ("g7", "failed Some(401)"),
-        ("h8", "busy"),
-    ]
-    .into_iter()
-    .map(|(id, kind)| (id.to_string(), kind.to_string()))
-    .collect();
-    assert_eq!(taken, expected);
+    assert_eq!(kind(Ok(metadata("a1"))), "read");
+    assert_eq!(kind(Err(refused(404, r#"{"error":{"code":404}}"#))), "gone");
+    assert_eq!(kind(Err(refused(429, CONCURRENCY))), "busy");
+    assert_eq!(kind(Err(refused(403, MINUTE_QUOTA))), "minute");
+    assert_eq!(
+        kind(Err(GmailBatchResponseError::Missing)),
+        "busy",
+        "no part for the call at all"
+    );
+    assert_eq!(kind(Err(refused(403, DAILY_QUOTA))), "daily");
+    assert_eq!(kind(Err(refused(401, "{}"))), "failed Some(401)");
+    assert_eq!(kind(Err(refused(503, "{}"))), "busy");
 }
 
 #[test]
@@ -316,380 +220,180 @@ fn a_minute_refusal_waits_two_to_five_seconds_more_each_time() {
     assert_eq!(pauses, [2, 3, 4, 5, 5, 5]);
 }
 
-/// How the fake account answers one message's next read.
-#[derive(Clone, Copy)]
-enum Answer {
-    Concurrency,
-    Minute,
-    Daily,
-}
-
-/// A Gmail answering batches from a script of refusals per message.
-///
-/// Sizes are for the pre-pass; the rest is served.
-struct FakeBatcher {
-    /// The token signed in with, one per fake so no test shares its pacing.
-    token: String,
-    /// The refusals each message meets before it is served, in order.
-    refusals: BTreeMap<String, Vec<Answer>>,
-    /// Messages gone.
-    gone: BTreeSet<String>,
-    /// Sizes the pre-pass reports, 1 KB unless named.
-    sizes: BTreeMap<String, u64>,
-    /// Every batch sent: what it read and its ids.
-    batches: Vec<(Read, Vec<String>)>,
-    /// Every read sent alone.
-    singles: Vec<String>,
-    paused: Vec<Duration>,
-}
-
-impl Default for FakeBatcher {
-    fn default() -> Self {
-        static TOKENS: AtomicUsize = AtomicUsize::new(0);
-        Self {
-            token: format!("batcher-{}", TOKENS.fetch_add(1, Ordering::Relaxed)),
-            refusals: BTreeMap::new(),
-            gone: BTreeSet::new(),
-            sizes: BTreeMap::new(),
-            batches: Vec::new(),
-            singles: Vec::new(),
-            paused: Vec::new(),
-        }
-    }
-}
-
-impl FakeBatcher {
-    /// Runs `verb` on a Gmail account this fake serves.
-    ///
-    /// Its requests are urgent, on a token of their own, so the pacing
-    /// never waits: every wait in [`Self::paused`] is between batches.
-    fn serve<T>(&mut self, verb: impl FnOnce(&mut Gmail<'_, BoxedServer<'_>>) -> T) -> T {
-        let token = self.token.clone();
-        let mut client = Client::new(FakeServer::boxed(|request| self.answer(request)));
-        client.urgent = true;
-        let served = verb(&mut Gmail {
-            client: &mut client,
-            token: &token,
-        });
-        let slept = mem::take(&mut client.host.slept);
-        drop(client);
-        self.paused.extend(slept);
-        served
-    }
-
-    /// Answers one request: a batch, or a message read alone.
-    fn answer(&mut self, request: &FakeRequest) -> FakeResponse {
-        let bearer = format!("Bearer {}", self.token);
-        assert_eq!(request.header("Authorization"), Some(bearer.as_str()));
-        if request.path == "/batch/gmail/v1" {
-            return self.batch(request);
-        }
-
-        assert_eq!(request.method, "GET");
-        let id = read_id(&request.path);
-        self.singles.push(id.clone());
-        json_response(200, &self.message(&id, read_of(request.param("format"))))
-    }
-
-    /// Answers one batch, each call met by its next refusal, gone or served.
-    fn batch(&mut self, request: &FakeRequest) -> FakeResponse {
-        let calls = batch_calls(request);
-        assert!(calls.len() <= BATCH, "{} reads in one batch", calls.len());
-        let read = read_of(calls[0].param("format"));
-        let mut ids = Vec::new();
-        let mut parts: Vec<(String, &str, String)> = Vec::new();
-        for call in &calls {
-            assert_eq!(call.method, "GET");
-            assert_eq!(read_of(call.param("format")), read, "one read per batch");
-            let id = read_id(&call.path);
-            let refusal = self
-                .refusals
-                .get_mut(&id)
-                .filter(|queued| !queued.is_empty())
-                .map(|queued| queued.remove(0));
-            let part = match refusal {
-                Some(Answer::Concurrency) => ("429 Too Many Requests", CONCURRENCY.into()),
-                Some(Answer::Minute) => ("403 Forbidden", MINUTE_QUOTA.into()),
-                Some(Answer::Daily) => ("403 Forbidden", DAILY_QUOTA.into()),
-                None if self.gone.contains(&id) => ("404 Not Found", "{}".into()),
-                None => ("200 OK", self.message(&id, read)),
-            };
-            parts.push((call.id.clone(), part.0, part.1));
-            ids.push(id);
-        }
-        self.batches.push((read, ids));
-        let parts: Vec<(&str, &str, String)> = parts
-            .iter()
-            .map(|(id, status, json)| (id.as_str(), *status, json.clone()))
-            .collect();
-        batch_response(&parts)
-    }
-
-    /// One message as `read` answers it.
-    fn message(&self, id: &str, read: Read) -> String {
-        match read {
-            Read::Metadata => metadata_json(id),
-            Read::Minimal => minimal_json(id, self.sizes.get(id).copied().unwrap_or(1024)),
-            Read::Raw => raw_json(id),
-        }
-    }
-}
-
-/// The path a message is read under, before its id.
-const MESSAGES: &str = "/gmail/v1/users/me/messages/";
-
-/// The id a message is read under, one percent-encoded path segment.
-fn read_id(path: &str) -> String {
-    let segment = path.strip_prefix(MESSAGES).unwrap();
-    assert!(!segment.contains('/'), "an id is one segment: {path}");
-    percent_decode_str(segment).decode_utf8().unwrap().into()
-}
-
-/// What a read's `format` parameter asks.
-fn read_of(format: Option<&str>) -> Read {
-    match format.map(str::to_ascii_lowercase).as_deref() {
-        Some("metadata") => Read::Metadata,
-        Some("minimal") => Read::Minimal,
-        Some("raw") => Read::Raw,
-        other => panic!("unexpected format {other:?}"),
-    }
-}
-
-/// A response carrying `json`, already written.
-fn json_response(status: u16, json: &str) -> FakeResponse {
-    FakeResponse {
-        status,
-        headers: Vec::new(),
-        content_type: "application/json",
-        body: json.as_bytes().to_vec(),
-        lost: false,
-        cut: false,
-    }
-}
-
-/// One inner call of a Gmail batch request.
-pub struct BatchCall {
-    /// Its `Content-ID`, which its answer carries back.
-    pub id: String,
-    /// Its method.
-    pub method: String,
-    /// Its target's path.
-    pub path: String,
-    /// Its target's query pairs, decoded, in order.
-    pub query: Vec<(String, String)>,
-}
-
-impl BatchCall {
-    /// The first value of the query parameter `key`.
-    pub fn param(&self, key: &str) -> Option<&str> {
-        self.query
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.as_str())
-    }
-}
-
-/// The inner calls of a Gmail batch request, in order.
-///
-/// A `multipart/mixed` body of one `application/http` part per call, each
-/// an HTTP request tagged by its `Content-ID`.
-pub fn batch_calls(request: &FakeRequest) -> Vec<BatchCall> {
-    assert_eq!(request.method, "POST");
-    let content_type = request.header("Content-Type").unwrap();
-    let (_, boundary) = content_type.split_once("boundary=").unwrap();
-    let delimiter = format!("--{boundary}");
-
-    request
-        .text
-        .split(&delimiter)
-        .skip(1)
-        .take_while(|part| !part.starts_with("--"))
-        .map(|part| {
-            let (head, http) = part.split_once("\r\n\r\n").unwrap();
-            assert!(head.contains("Content-Type: application/http"));
-            let id = head
-                .lines()
-                .find_map(|line| line.strip_prefix("Content-ID: "))
-                .unwrap()
-                .trim_matches(['<', '>']);
-            let mut line = http.lines().next().unwrap().split(' ');
-            let method = line.next().unwrap();
-            let target = Url::parse(GMAIL_API_BASE)
-                .unwrap()
-                .join(line.next().unwrap())
-                .unwrap();
-            BatchCall {
-                id: id.to_string(),
-                method: method.to_string(),
-                path: target.path().to_string(),
-                query: target.query_pairs().into_owned().collect(),
-            }
-        })
-        .collect()
-}
-
-/// A batch answer's body: one part per `(id, status, body)`, in order.
-///
-/// Google does not promise to keep that order.
-fn batch_body(parts: &[(&str, &str, String)]) -> String {
-    let mut body = String::new();
-    for (id, status, json) in parts {
-        body.push_str("--batch_x\r\nContent-Type: application/http\r\n");
-        body.push_str(&format!("Content-ID: <response-{id}>\r\n\r\n"));
-        body.push_str(&format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{json}\r\n"
-        ));
-    }
-    body.push_str("--batch_x--\r\n");
-    body
-}
-
-/// A batch answer as the fake server writes it ([`batch_body`]).
-pub fn batch_response(parts: &[(&str, &str, String)]) -> FakeResponse {
-    FakeResponse {
-        status: 200,
-        headers: Vec::new(),
-        content_type: "multipart/mixed; boundary=batch_x",
-        body: batch_body(parts).into_bytes(),
-        lost: false,
-        cut: false,
-    }
-}
-
 fn ids(count: usize) -> Vec<String> {
     (0..count).map(|n| format!("m{n:03}")).collect()
 }
 
+/// The answers of one batch: each id read, but those `refusals` refuse
+/// with their status and body.
+fn answers(
+    batch: &[String],
+    refusals: &[(&str, u16, &str)],
+) -> HashMap<String, Result<GmailMessage, GmailBatchResponseError>> {
+    batch
+        .iter()
+        .map(|id| {
+            let refusal = refusals.iter().find(|(refused, _, _)| refused == id);
+            let answer = match refusal {
+                Some((_, status, body)) => Err(refused(*status, body)),
+                None => Ok(metadata(id)),
+            };
+            (id.clone(), answer)
+        })
+        .collect()
+}
+
+/// The ids a batch's answers hand on, gone ones as `None`.
+fn handed(taken: Vec<Taken>) -> Vec<(String, bool)> {
+    taken
+        .into_iter()
+        .map(|taken| match taken {
+            Taken::Read(id, message) => (id, message.is_some()),
+            Taken::Stop(err) => panic!("stopped: {}", err.message),
+        })
+        .collect()
+}
+
+/// The batch the queue asks next, metadata reads weighing nothing.
+fn next_batch(queue: &mut ReadQueue) -> Vec<String> {
+    match queue.next(|_| 0) {
+        Next::Batch(batch) => batch,
+        other => panic!("not a batch: {other:?}"),
+    }
+}
+
 #[test]
 fn reads_ride_batches_of_ten_the_refused_put_back_into_the_next() {
-    let ids = ids(45);
-    let mut batcher = FakeBatcher {
-        refusals: [("m007".to_string(), vec![Answer::Concurrency])].into(),
-        gone: ["m030".to_string()].into(),
-        ..Default::default()
-    };
+    let mut queue = ReadQueue::new(&ids(45));
+    let busy = || Duration::from_millis(1_500);
 
-    let read = batcher.serve(|gmail| gmail.envelopes(&ids)).unwrap();
+    let first = next_batch(&mut queue);
+    assert_eq!(first.len(), BATCH);
+    let refusals = [("m007", 429, CONCURRENCY)];
+    let read = handed(queue.answer(first, answers(&ids(10), &refusals), busy));
+    assert_eq!(read.len(), 9, "the refused one is not handed");
 
-    let sizes: Vec<usize> = batcher.batches.iter().map(|(_, ids)| ids.len()).collect();
-    assert_eq!(sizes, [10, 10, 10, 10, 6], "the refused one rides again");
-    assert_eq!(
-        batcher.batches[1].1[0], "m007",
-        "at the head of the next batch"
-    );
-    assert!(batcher.singles.is_empty(), "never read again alone");
-    assert_eq!(batcher.paused.len(), 1);
-    let paused = batcher.paused[0];
+    assert_eq!(queue.next(|_| 0), Next::Pause(Duration::from_millis(1_500)));
+    let second = next_batch(&mut queue);
+    assert_eq!(second[0], "m007", "at the head of the next batch");
+    assert_eq!(second.len(), BATCH);
+    let gone = [("m016", 404, "{}")];
+    let all = answers(&second, &gone);
+    let read = handed(queue.answer(second, all, busy));
     assert!(
-        (Duration::from_secs(1)..=Duration::from_secs(2)).contains(&paused),
-        "{paused:?}"
+        read.contains(&("m016".to_string(), false)),
+        "gone, not failed"
     );
-    assert_eq!(read.len(), 45, "every id answered once");
-    let gone: Vec<&str> = read
-        .iter()
-        .filter(|(_, envelope)| envelope.is_none())
-        .map(|(id, _)| id.as_str())
-        .collect();
-    assert_eq!(gone, ["m030"]);
+    assert!(read.contains(&("m007".to_string(), true)));
+
+    let mut sizes = vec![BATCH, BATCH];
+    while let Next::Batch(batch) = queue.next(|_| 0) {
+        sizes.push(batch.len());
+        let all = answers(&batch, &[]);
+        queue.answer(batch, all, busy);
+    }
+    assert_eq!(sizes, [10, 10, 10, 10, 6], "the refused one rides again");
+    assert_eq!(queue.next(|_| 0), Next::Done);
 }
 
 #[test]
 fn minute_refusals_back_off_more_each_time_and_a_daily_one_stops() {
-    let mut batcher = FakeBatcher {
-        refusals: [("m001".to_string(), vec![Answer::Minute, Answer::Minute])].into(),
-        ..Default::default()
-    };
-    batcher.serve(|gmail| gmail.envelopes(&ids(3))).unwrap();
+    let busy = || Duration::from_secs(1);
+    let mut queue = ReadQueue::new(&ids(3));
+    let mut paused = Vec::new();
+    for _ in 0..2 {
+        let batch = match queue.next(|_| 0) {
+            Next::Batch(batch) => batch,
+            Next::Pause(pause) => {
+                paused.push(pause);
+                next_batch(&mut queue)
+            }
+            other => panic!("{other:?}"),
+        };
+        let all = answers(&batch, &[("m001", 403, MINUTE_QUOTA)]);
+        queue.answer(batch, all, busy);
+    }
+    if let Next::Pause(pause) = queue.next(|_| 0) {
+        paused.push(pause);
+    }
     assert_eq!(
-        batcher.paused,
+        paused,
         [Duration::from_secs(2), Duration::from_secs(3)],
         "never the next wall-clock minute"
     );
 
-    let mut batcher = FakeBatcher {
-        refusals: [("m001".to_string(), vec![Answer::Daily])].into(),
-        ..Default::default()
-    };
-    let err = batcher.serve(|gmail| gmail.envelopes(&ids(3))).unwrap_err();
-    assert_eq!(err.status, Some(403));
-    assert_eq!(batcher.batches.len(), 1, "nothing sent after it");
+    let mut queue = ReadQueue::new(&ids(3));
+    let batch = next_batch(&mut queue);
+    let all = answers(&batch, &[("m001", 403, DAILY_QUOTA)]);
+    let taken = queue.answer(batch, all, busy);
+    assert!(matches!(taken[0], Taken::Read(..)), "m000 read before it");
+    match taken.last() {
+        Some(Taken::Stop(err)) => assert_eq!(err.status, Some(403)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(taken.len(), 2, "nothing handed after it");
 }
 
 #[test]
 fn a_message_refused_without_end_fails_the_read() {
-    let mut batcher = FakeBatcher {
-        refusals: [("m000".to_string(), vec![Answer::Concurrency; 10])].into(),
-        ..Default::default()
-    };
-    assert!(batcher.serve(|gmail| gmail.envelopes(&ids(1))).is_err());
-    assert_eq!(batcher.batches.len(), MAX_TRIES as usize);
+    let busy = || Duration::from_secs(1);
+    let mut queue = ReadQueue::new(&ids(1));
+    let mut batches = 0;
+    loop {
+        let batch = match queue.next(|_| 0) {
+            Next::Pause(_) => continue,
+            Next::Batch(batch) => batch,
+            other => panic!("{other:?}"),
+        };
+        batches += 1;
+        let all = answers(&batch, &[("m000", 429, CONCURRENCY)]);
+        if let Some(Taken::Stop(_)) = queue.answer(batch, all, busy).pop() {
+            break;
+        }
+    }
+    assert_eq!(batches, 6, "MAX_TRIES batches, then the read fails");
 }
 
 #[test]
 fn raw_batches_hold_about_eight_megabytes_and_a_large_message_goes_alone() {
     const MB: u64 = 1024 * 1024;
-    let ids = ids(6);
-    let mut batcher = FakeBatcher {
-        sizes: [
-            ("m000", MB),
-            ("m001", 3 * MB),
-            ("m002", 6 * MB),
-            ("m003", 4 * MB),
-            ("m004", 2 * MB),
-            ("m005", MB),
-        ]
-        .into_iter()
-        .map(|(id, size)| (id.to_string(), size))
-        .collect(),
-        ..Default::default()
-    };
-    let dir = tempfile::tempdir().unwrap();
+    let sizes: HashMap<&str, u64> = [
+        ("m000", MB),
+        ("m001", 3 * MB),
+        ("m002", 6 * MB),
+        ("m003", 4 * MB),
+        ("m004", 2 * MB),
+        ("m005", MB),
+    ]
+    .into();
+    let size = |id: &str| sizes[id];
+    let mut queue = ReadQueue::new(&ids(6));
 
-    let fetched = batcher
-        .serve(|gmail| gmail.sources(&ids, dir.path()))
-        .unwrap()
-        .fetched;
-
-    let raw: Vec<Vec<String>> = batcher
-        .batches
-        .iter()
-        .filter(|(read, _)| *read == Read::Raw)
-        .map(|(_, ids)| ids.clone())
-        .collect();
     let strings = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
     assert_eq!(
-        raw,
-        [
-            strings(&["m000", "m001"]),
-            strings(&["m003", "m004", "m005"])
-        ],
-        "4 MB, then the 6 MB one alone, then 7 MB"
+        queue.next(size),
+        Next::Batch(strings(&["m000", "m001"])),
+        "4 MB, short of the next one past ALONE_BYTES"
     );
-    assert_eq!(batcher.singles, ["m002"]);
-    assert_eq!(fetched.len(), 6);
+    assert_eq!(queue.next(size), Next::Alone("m002".into()));
+    assert_eq!(
+        queue.next(size),
+        Next::Batch(strings(&["m003", "m004", "m005"])),
+        "7 MB"
+    );
+    assert_eq!(queue.next(size), Next::Done);
 }
 
 #[test]
 fn a_raw_read_writes_the_bytes_with_their_labels_and_reception() {
-    let mut batcher = FakeBatcher::default();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
 
-    let fetched = batcher
-        .serve(|gmail| gmail.sources(&["18b0/a1".to_string()], dir.path()))
-        .unwrap()
-        .fetched;
+    let message = written("18b0/a1".into(), raw("18b0/a1"), dir.path()).unwrap();
 
-    let reads: Vec<Read> = batcher.batches.iter().map(|(read, _)| *read).collect();
-    assert_eq!(
-        reads,
-        [Read::Minimal, Read::Raw],
-        "the pre-pass, then the bytes"
-    );
-    let message = &fetched[0];
     assert_eq!(message.path, dir.path().join("18b0_a1.eml"));
-    let written = fs::read(&message.path).unwrap();
-    assert_eq!(written, source_of("18b0/a1").as_bytes());
-    assert_eq!(message.size, written.len());
+    let bytes = fs::read(&message.path).unwrap();
+    assert_eq!(bytes, source_of("18b0/a1").as_bytes());
+    assert_eq!(message.size, bytes.len());
     assert_eq!(message.labels, ["INBOX", "Label_7", "STARRED"]);
     assert_eq!(message.received, Some(1_700_086_400_000));
     assert!(message.flags.iter().any(|flag| flag == "\\Seen"));
@@ -702,160 +406,121 @@ fn a_raw_read_writes_the_bytes_with_their_labels_and_reception() {
     );
 }
 
-#[test]
-fn a_raw_read_names_a_message_gone_apart_from_the_read() {
-    let mut batcher = FakeBatcher {
-        gone: ["m001".to_string()].into(),
-        ..Default::default()
-    };
-    let dir = tempfile::tempdir().unwrap();
-
-    let read = batcher
-        .serve(|gmail| gmail.sources(&ids(3), dir.path()))
-        .unwrap();
-
-    let fetched: Vec<&str> = read.fetched.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(fetched, ["m000", "m002"]);
-    assert_eq!(read.gone, ["m001"], "gone, not failed");
-}
-
-/// One message write answered `answer`, as a removal, move or marker sees it.
-///
-/// The failure is the bridge's, as [`Gmail::run`] reports it.
-fn write_answered<C, T>(coroutine: C, answer: &[u8]) -> Result<Option<T>, BridgeError>
-where
-    C: GmailCoroutine<Yield = GmailYield, Return = Result<GmailSendOutput<T>, GmailSendError>>,
-{
-    let sent = drive(coroutine, answer)
-        .map(|output| output.response)
-        .map_err(|err| coroutine_error(&err));
-    converged(sent)
+/// A write answered `status` and `body`, as [`Gmail::run`] hands it on.
+fn write_answered(status: u16, body: &str) -> Result<Option<()>, BridgeError> {
+    let api = GmailApiError::parse(status, body.as_bytes());
+    let failed: Result<(), GmailSendError> = Err(GmailSendError::Api(Box::new(api)));
+    converged(failed.map_err(|err| coroutine_error(&err)))
 }
 
 #[test]
 fn a_write_on_a_message_gone_converges() {
-    let auth = HttpAuthBearer::new("token");
-    let gone = http(
-        "404 Not Found",
-        "application/json",
-        r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
-    );
-    let label = ["STARRED".to_string()];
+    let gone = r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
 
     // NOTE: a message deleted for good, purged, or a draft saved under a
     // new id since the listing: nothing is left to write.
-    let delete = GmailMessageDelete::new(&auth, "me", "m1").unwrap();
-    assert!(write_answered(delete, &gone).unwrap().is_none());
-    let trash = GmailMessageTrash::new(&auth, "me", "m1").unwrap();
-    assert!(write_answered(trash, &gone).unwrap().is_none());
-    let untrash = GmailMessageUntrash::new(&auth, "me", "m1").unwrap();
-    assert!(write_answered(untrash, &gone).unwrap().is_none());
-    let modify = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
-    assert!(write_answered(modify, &gone).unwrap().is_none());
+    assert_eq!(write_answered(404, gone).unwrap(), None);
 
     // NOTE: the 404 crosses as one, for a copy of nothing to be refused.
-    let copy = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
-    let refused = drive(copy, &gone).unwrap_err();
-    assert_eq!(coroutine_error(&refused).status, Some(404));
+    let api = GmailApiError::parse(404, gone.as_bytes());
+    let refused = coroutine_error(&GmailSendError::Api(Box::new(api)));
+    assert_eq!(refused.status, Some(404));
 }
 
 #[test]
 fn a_write_failing_otherwise_still_fails() {
-    let auth = HttpAuthBearer::new("token");
-    let label = ["STARRED".to_string()];
-
-    let modify = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
-    let busy = http("503 Service Unavailable", "application/json", "{}");
-    let failed = write_answered(modify, &busy).unwrap_err();
+    let failed = write_answered(503, "{}").unwrap_err();
     assert_eq!(failed.status, Some(503));
 
-    let modify = GmailMessageModify::new(&auth, "me", "m1", &label, &[]).unwrap();
-    let done = http(
-        "200 OK",
-        "application/json",
-        r#"{"id":"m1","labelIds":["INBOX","STARRED"]}"#,
-    );
-    let written = write_answered(modify, &done).unwrap().unwrap();
-    assert_eq!(written.label_ids, vec!["INBOX", "STARRED"]);
+    let written = converged(Ok::<_, BridgeError>(vec!["INBOX", "STARRED"]));
+    assert_eq!(written.unwrap(), Some(vec!["INBOX", "STARRED"]));
 }
-
-/// Runs `verb` on a Gmail account that answers a `messages.modify` naming
-/// `SENT` or `DRAFT` 400 "Invalid label", as Gmail does, and any other
-/// write with the message; the requests it was sent, method and path.
-fn fixed_labels<T>(
-    verb: impl FnOnce(&mut Gmail<'_, BoxedServer<'_>>) -> T,
-) -> (T, Vec<(String, String)>) {
-    let mut requests = Vec::new();
-    let mut client = Client::new(FakeServer::boxed(|request: &FakeRequest| {
-        requests.push((request.method.clone(), request.path.clone()));
-        let body = String::from_utf8_lossy(&request.body);
-        if let Some(fixed) = ["SENT", "DRAFT"]
-            .into_iter()
-            .find(|label| body.contains(&format!("\"{label}\"")))
-        {
-            let refusal = format!(
-                r#"{{"error":{{"code":400,"message":"Invalid label: {fixed}","status":"INVALID_ARGUMENT"}}}}"#
-            );
-            return json_response(400, &refusal);
-        }
-        json_response(200, r#"{"id":"m1","labelIds":["TRASH"]}"#)
-    }));
-    client.urgent = true;
-    let served = verb(&mut Gmail {
-        client: &mut client,
-        token: "token-s3",
-    });
-    drop(client);
-    (served, requests)
-}
-
-/// One write of a test, over a Gmail account.
-type Write = fn(&mut Gmail<'_, BoxedServer<'_>>) -> Result<(), BridgeError>;
 
 /// Gmail takes no label change naming `SENT` or `DRAFT`: a move into or out
 /// of either, other than into the trash, and a copy into either, are
 /// refused before any request, saying why.
 #[test]
 fn a_move_or_copy_naming_sent_or_drafts_is_refused_unsent() {
-    let writes: [(&str, Write); 5] = [
-        ("SENT to a label", |gmail| {
-            gmail.relocate_message("m1", "SENT", "Label_7")
-        }),
-        ("DRAFT to the inbox", |gmail| {
-            gmail.relocate_message("m1", "DRAFT", INBOX)
-        }),
-        ("the inbox to SENT", |gmail| {
-            gmail.relocate_message("m1", INBOX, "SENT")
-        }),
-        ("the trash to DRAFT", |gmail| {
-            gmail.relocate_message("m1", TRASH, "DRAFT")
-        }),
-        ("a copy into SENT", |gmail| gmail.copy_message("m1", "SENT")),
+    let moves = [
+        ("SENT", "Label_7"),
+        ("DRAFT", INBOX),
+        (INBOX, "SENT"),
+        (TRASH, "DRAFT"),
     ];
-    for (write, verb) in writes {
-        let (written, requests) = fixed_labels(verb);
-        let err = written.expect_err(write);
-        assert!(err.refused, "{write}: {}", err.message);
-        assert!(err.message.contains("Gmail"), "{write}: {}", err.message);
-        assert_eq!(requests, Vec::new(), "{write}");
+    for (from, to) in moves {
+        let fixed = match relocation(from, to) {
+            GmailRelocation::Refused { label } => label,
+            other => panic!("{from} to {to}: {other:?}"),
+        };
+        assert!(FIXED_LABELS.contains(&fixed.as_str()), "{from} to {to}");
     }
+
+    let err = copy_refusal("SENT").expect("a copy into SENT");
+    assert!(err.refused, "{}", err.message);
+    assert!(err.message.contains("Gmail"), "{}", err.message);
+    assert!(copy_refusal("Label_7").is_none());
 }
 
 /// A removal from `SENT` or `DRAFT`, and a move out of either into the
 /// trash, go to the trash, the one way out Gmail takes.
 #[test]
 fn a_removal_from_sent_or_drafts_is_a_trash() {
-    let trash = vec![(
-        "POST".to_string(),
-        "/gmail/v1/users/me/messages/m1/trash".to_string(),
-    )];
     for from in ["SENT", "DRAFT"] {
-        let (detached, requests) = fixed_labels(|gmail| gmail.detach_message("m1", from));
-        detached.unwrap();
-        assert_eq!(requests, trash, "{from}");
+        assert_eq!(detachment(from), GmailDetachment::Trash, "{from}");
+        assert_eq!(relocation(from, TRASH), GmailRelocation::Trash, "{from}");
+    }
+    assert_eq!(detachment(TRASH), GmailDetachment::Untrash);
+    assert_eq!(detachment("Label_7"), GmailDetachment::Modify);
+}
 
-        let (moved, requests) = fixed_labels(|gmail| gmail.relocate_message("m1", from, TRASH));
-        moved.unwrap();
-        assert_eq!(requests, trash, "{from}");
+/// A send-as alias still pending verification is no address the user may
+/// send from; an accepted one, or one needing none, is.
+#[test]
+fn a_pending_send_as_alias_is_dropped() {
+    let aliases: Vec<GmailSendAs> = from_value(json!([
+        {"sendAsEmail": "a@x.org"},
+        {"sendAsEmail": "b@x.org", "verificationStatus": "accepted"},
+        {"sendAsEmail": "c@x.org", "verificationStatus": "pending"},
+    ]))
+    .unwrap();
+
+    assert_eq!(send_as_addresses(aliases), ["a@x.org", "b@x.org"]);
+}
+
+/// A send refused before any byte went out (an argument the coroutine
+/// refuses, a URL or a body that would not build) or answered by a status
+/// is not taken; a failure of the exchange may have sent it.
+#[test]
+fn a_send_refused_inside_the_coroutine_is_not_taken() {
+    let refused = GmailSendError::InvalidRequest("no user".into());
+    assert!(!send_taken(&refused));
+    let unbuilt = GmailSendError::ParseUrl(ParseError::EmptyHost);
+    assert!(!send_taken(&unbuilt));
+
+    let lost = GmailSendError::Send(HttpSendError::UrlUnsupportedScheme("ftp".into()));
+    assert!(send_taken(&lost));
+
+    let unparsed = from_str::<Value>("<html>accepted</html>").unwrap_err();
+    let unparsed = GmailSendError::ParseResponse(unparsed);
+    assert!(send_taken(&unparsed), "a 200 is a send that went");
+}
+
+/// The account's listing leaves spam and trash out and names no label; a
+/// label view lists its label, with spam and trash where the label is one
+/// of them or a marker.
+#[test]
+fn spam_and_trash_are_never_stepped_and_a_label_view_steps_its_label() {
+    let account = list_filter(None, None);
+    assert_eq!(account.label_ids, Vec::<String>::new());
+    assert!(!account.spam_and_trash);
+    assert_eq!(account.query, None);
+
+    let label = list_filter(Some("Label_1"), Some(1_700_000_000));
+    assert_eq!(label.label_ids, ["Label_1"]);
+    assert!(!label.spam_and_trash);
+    assert_eq!(label.query.as_deref(), Some("after:1700000000"));
+
+    for view in [TRASH, SPAM, UNREAD, STARRED] {
+        assert!(list_filter(Some(view), None).spam_and_trash, "{view}");
     }
 }

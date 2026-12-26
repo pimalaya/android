@@ -142,6 +142,14 @@ When the address's domain publishes no autoconfig, the protocol sweep SHALL ask 
 - WHEN discovery runs
 - THEN mail (IMAP, `imap.migadu.com:993`) and sending (SMTP, `smtp.migadu.com:465`) are offered
 
+### Requirement: A DAV host the provider names is kept
+A CalDAV or CardDAV host a PACC document names without a path SHALL be resolved to its context root through its well-known URI (RFC 6764 section 5), over https only, before the mechanisms are merged: the account keeps the provider's own host rather than the backend an SRV record names, to which its authorization server may give no token. A host that leads nowhere SHALL stay as the document names it.
+
+#### Scenario: Fastmail's calendars
+- GIVEN a PACC document naming `https://caldav.fastmail.com`, and an SRV record naming `d709745.caldav.fastmail.com`
+- WHEN discovery runs
+- THEN calendars connect to `https://caldav.fastmail.com/dav/calendars`
+
 ### Requirement: A provider grant is the app's own
 A browser grant against Google's or Microsoft's authorization server SHALL run with the app's registered client only when every endpoint the token will be presented to (each domain's base and the submission server) is that provider's own, and SHALL then ask only for that provider's fixed scopes; any other SHALL run as a generic grant. It SHALL NOT send an RFC 8707 resource. Domains SHALL share one grant only when their scopes address the same API.
 
@@ -284,6 +292,19 @@ A sign-in card asking for a password or token SHALL name, before it is sent, eac
 - GIVEN `jane@example.org` whose autoconfig names `imaps://imap.fastmail.com:993`
 - WHEN the sign-in card shows
 - THEN it reads that the password is sent to `imaps://imap.fastmail.com:993`, not on `example.org`, flagged
+
+### Requirement: A grant names the servers it signs in to
+A grant run at an issuer SHALL name every server its token will be presented to, the submission server included, as one RFC 8707 `resource` parameter each. The resource is what the issuer's metadata gives the server (draft-ietf-mailmaint-oauth-public section 5.2): the entry of `protected_resources` covering it, as written, or, without that list, the URL of an HTTP server and the hostname of an IMAP or SMTP one. A server a published list leaves out SHALL stop the grant before the browser opens, the error naming the issuer and the server: its token is not meant to go there.
+
+#### Scenario: Fastmail over IMAP and SMTP
+- GIVEN mail read at `imap.fastmail.com` and sent at `smtp.fastmail.com`, both behind the issuer `https://api.fastmail.com`
+- WHEN the browser opens on the consent page
+- THEN its URL carries `resource=imap.fastmail.com` and `resource=smtp.fastmail.com`
+
+#### Scenario: A server its issuer does not list
+- GIVEN calendars at `https://d709745.caldav.fastmail.com`, which the issuer's `protected_resources` leaves out
+- WHEN the grant starts
+- THEN it stops, saying `https://api.fastmail.com` gives no access to that server, and no browser opens
 
 ### Requirement: OAuth servers are checked
 The issuer and every URL its metadata names SHALL be https, a loopback host included, and the metadata's `issuer` SHALL be the issuer asked for (RFC 8414 section 3.3): io-pim-discovery checks both where it fetches the metadata, and no metadata is asked of a cleartext issuer. The authorization URL the browser opens and the token or registration endpoint a grant is given SHALL be https (http only on a loopback host, a custom client's own server). An issuer-flow redirect whose `iss` names another issuer SHALL be refused before the code is exchanged (RFC 9207). No error SHALL carry the redirect URL, which holds the code.

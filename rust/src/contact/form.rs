@@ -357,9 +357,19 @@ fn date_parts(value: &str) -> Option<FormDate> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, from_value, json, to_value};
+    use serde_json::{Value, from_value, json, to_string, to_value};
 
-    use crate::{contact::form::*, ffi::tests::assert_key_order};
+    use crate::contact::form::*;
+
+    /// Asserts the value serializes its keys in alphabetical order.
+    ///
+    /// The order a `json!` reply had: serde_json is built without
+    /// `preserve_order`.
+    fn assert_key_order(value: &impl Serialize) {
+        let typed = to_string(value).unwrap();
+        let sorted = to_string(&to_value(value).unwrap()).unwrap();
+        assert_eq!(typed, sorted);
+    }
 
     fn view(model: Value) -> Value {
         let view = form_view(&from_value(model).unwrap());

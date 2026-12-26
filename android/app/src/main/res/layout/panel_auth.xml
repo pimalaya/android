@@ -23,7 +23,6 @@
         android:id="@+id/auth_bar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@color/surface"
         android:gravity="center_vertical"
         android:minHeight="@dimen/app_bar_height"
         android:orientation="horizontal"
@@ -34,7 +33,7 @@
             android:id="@+id/auth_back"
             android:layout_width="@dimen/app_bar_button"
             android:layout_height="@dimen/app_bar_button"
-            android:background="@drawable/ripple_circle"
+            android:background="@drawable/ripple_control"
             android:contentDescription="@string/back"
             android:src="@drawable/ic_arrow_back"
             android:tint="?android:attr/textColorPrimary" />
@@ -48,14 +47,14 @@
             android:paddingStart="@dimen/app_bar_title_padding"
             android:paddingEnd="@dimen/app_bar_title_padding"
             android:text="@string/auth_step_email"
-            android:textAppearance="@android:style/TextAppearance.DeviceDefault.Widget.ActionBar.Title"
+            android:textAppearance="@style/Title.Bar"
             android:textColor="?android:attr/textColorPrimary" />
 
         <ImageButton
             android:id="@+id/auth_cancel"
             android:layout_width="@dimen/app_bar_button"
             android:layout_height="@dimen/app_bar_button"
-            android:background="@drawable/ripple_circle"
+            android:background="@drawable/ripple_control"
             android:contentDescription="@string/cancel_auth"
             android:src="@drawable/ic_close"
             android:tint="?android:attr/textColorPrimary" />

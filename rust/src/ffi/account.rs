@@ -6,9 +6,12 @@
 use std::collections::BTreeSet;
 
 use io_oauth::rfc7591::register::{Oauth20ClientInformation, Oauth20ClientRegisterParams};
-use io_pim_discovery::compose::{
-    collect::DiscoveryConfigCollector,
-    config::{DiscoveryService, DiscoveryServiceConfig},
+use io_pim_discovery::{
+    compose::{
+        collect::DiscoveryConfigCollector,
+        config::{DiscoveryService, DiscoveryServiceConfig},
+    },
+    rfc8414::DiscoveryOauthServerMetadata,
 };
 use jni::{
     Env, EnvUnowned,
@@ -23,10 +26,11 @@ use crate::{
         self, AccountInfo,
         oauth::{
             AuthorizationRequest, CodeExchange, TokenRefresh, authorize_url, domain_scope,
-            session_params, validate_redirect,
+            grant_resources, session_params, validate_redirect,
         },
     },
     client::Client,
+    error::BridgeError,
     ffi::{ErrorReply, error_json, host::JniHost, parse_url, read_string},
 };
 
@@ -272,8 +276,9 @@ fn search_merge(lists: &str) -> Result<String, String> {
 
 /// `Native.oauthAuthorizeUrl`: builds the RFC 6749 authorization URL.
 ///
-/// With PKCE (S256) and CSRF state; pure. `extras` is a JSON object of
-/// provider query parameters, empty or null for none. Returns `{"url": ".."}`.
+/// With PKCE (S256) and CSRF state; pure. `resources` is a JSON array of the
+/// RFC 8707 resources asked for, `extras` a JSON object of provider query
+/// parameters, either empty for none. Returns `{"url": ".."}`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_pimalaya_client_Native_oauthAuthorizeUrl<'local>(
     mut env: EnvUnowned<'local>,
@@ -284,6 +289,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_oauthAuthorizeUrl<'local>
     scope: JString<'local>,
     state: JString<'local>,
     pkce_verifier: JString<'local>,
+    resources: JString<'local>,
     extras: JString<'local>,
 ) -> JObject<'local> {
     env.with_env(|env| -> Result<JObject<'local>, Error> {
@@ -293,18 +299,22 @@ pub extern "system" fn Java_org_pimalaya_client_Native_oauthAuthorizeUrl<'local>
         let scope = read_string(env, &scope);
         let state = read_string(env, &state);
         let pkce_verifier = read_string(env, &pkce_verifier);
+        let resources = read_string(env, &resources);
         let extras = read_string(env, &extras);
 
-        let request = AuthorizationRequest {
-            authorization_endpoint: &authorization_endpoint,
-            client_id: &client_id,
-            redirect_uri: &redirect_uri,
-            scope: &scope,
-            state: &state,
-            pkce_verifier: &pkce_verifier,
-            extras: &extras,
-        };
-        let json = match authorize_url(&request) {
+        let url = url_list(&resources).and_then(|resources| {
+            authorize_url(&AuthorizationRequest {
+                authorization_endpoint: &authorization_endpoint,
+                client_id: &client_id,
+                redirect_uri: &redirect_uri,
+                scope: &scope,
+                state: &state,
+                pkce_verifier: &pkce_verifier,
+                resources: &resources,
+                extras: &extras,
+            })
+        });
+        let json = match url {
             Ok(url) => {
                 to_string(&UrlReply { url: &url }).unwrap_or_else(|err| error_json(err.to_string()))
             }
@@ -440,32 +450,68 @@ pub extern "system" fn Java_org_pimalaya_client_Native_oauthRequestAccessToken<'
 ///
 /// From the `oauth-authorization-server` well-known, falling back to OpenID
 /// Connect Discovery. Returns its JSON: issuer, endpoints, grants, scopes,
-/// and `registration_endpoint` when the server supports RFC 7591.
+/// and `registration_endpoint` when the server supports RFC 7591, with in
+/// `resources` what a grant signing in to `servers`, a JSON array of URLs,
+/// asks for (RFC 8707).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_pimalaya_client_Native_oauthServerMetadata<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     transport: JObject<'local>,
     issuer: JString<'local>,
+    servers: JString<'local>,
 ) -> JObject<'local> {
     env.with_env(|env| -> Result<JObject<'local>, Error> {
         let issuer = read_string(env, &issuer);
+        let servers = read_string(env, &servers);
 
-        let json = match parse_url(&issuer) {
+        let json = match server_metadata(env, &transport, &issuer, &servers) {
+            Ok(reply) => to_string(&reply).unwrap_or_else(|err| error_json(err.to_string())),
             Err(err) => error_json(err),
-            Ok(url) => {
-                match Client::new(JniHost::new(env, &transport, None)).oauth_server_metadata(&url) {
-                    Ok(metadata) => {
-                        to_string(&metadata).unwrap_or_else(|err| error_json(err.to_string()))
-                    }
-                    Err(err) => error_json(err),
-                }
-            }
         };
 
         Ok(env.new_string(json)?.into())
     })
     .resolve::<ErrorReply>()
+}
+
+/// An issuer's metadata, and the resources a grant on it asks for.
+#[derive(Serialize)]
+struct ServerMetadataReply {
+    /// The metadata, as the authorization server publishes it.
+    #[serde(flatten)]
+    metadata: DiscoveryOauthServerMetadata,
+    /// The RFC 8707 resources, none for a grant naming no server.
+    resources: Vec<String>,
+}
+
+/// Fetches the metadata of `issuer` and the resources of `servers`.
+fn server_metadata<'local>(
+    env: &mut Env<'local>,
+    transport: &JObject<'local>,
+    issuer: &str,
+    servers: &str,
+) -> Result<ServerMetadataReply, BridgeError> {
+    let issuer = parse_url(issuer)?;
+    let servers = url_list(servers)?;
+
+    let metadata =
+        Client::new(JniHost::new(env, transport, None)).oauth_server_metadata(&issuer)?;
+    let resources = grant_resources(&metadata, &servers)?;
+
+    Ok(ServerMetadataReply {
+        metadata,
+        resources,
+    })
+}
+
+/// Reads a JSON array of URLs, empty text for none.
+fn url_list(urls: &str) -> Result<Vec<String>, String> {
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    from_str(urls).map_err(|err| format!("Invalid URL list: {err}"))
 }
 
 /// `Native.oauthRegisterClient`: registers a public client (RFC 7591).

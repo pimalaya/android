@@ -20,6 +20,7 @@ use std::{
 };
 
 use io_jmap::rfc8621::email::JmapEmail;
+use log::warn;
 
 use crate::{
     client::{Host, jmap::JmapCalls},
@@ -57,41 +58,89 @@ impl<H: Host> JmapCalls<'_, '_, H> {
         chunk: usize,
         dir: &Path,
     ) -> Result<Sources, BridgeError> {
-        let mut read = Vec::with_capacity(ids.len());
-        let mut gone = Vec::new();
-        for ids in ids.chunks(chunk.max(1)) {
-            let emails = self.email_blobs(ids.to_vec())?;
-            gone.extend(
-                ids.iter()
-                    .filter(|id| !emails.iter().any(|email| email.id.as_ref() == Some(*id)))
-                    .cloned(),
-            );
-            for email in emails {
-                let (Some(id), Some(blob)) = (email.id, email.blob_id) else {
-                    continue;
-                };
-                let bytes = match self.download_blob(&blob) {
-                    Ok(bytes) => bytes,
-                    Err(err) if err.status == Some(401) => return Err(err),
-                    Err(err) => {
-                        log::warn!("source of {id} not read: {err}");
+        read_sources(
+            self,
+            ids,
+            chunk,
+            dir,
+            |calls, ids| calls.email_blobs(ids),
+            |calls, blob| calls.download_blob(blob),
+        )
+    }
+}
+
+/// The ids of `asked` no email of `emails` answers: gone (`notFound`).
+fn gone_ids(asked: &[String], emails: &[JmapEmail]) -> Vec<String> {
+    asked
+        .iter()
+        .filter(|id| !emails.iter().any(|email| email.id.as_ref() == Some(*id)))
+        .cloned()
+        .collect()
+}
+
+/// What a failed blob download does to a read.
+#[derive(Debug, Eq, PartialEq)]
+enum Download {
+    /// The message is left out, the read goes on.
+    Skip,
+    /// The read fails: an expired token fails every download after it.
+    Fail,
+}
+
+/// What the failure `err` of a blob download does to the read.
+fn download_failure(err: &BridgeError) -> Download {
+    match err.status {
+        Some(401) => Download::Fail,
+        _ => Download::Skip,
+    }
+}
+
+/// Some messages read whole into files of `dir`, `chunk` ids an `Email/get`
+/// (`get`, over `calls`), their blobs downloaded one after another
+/// (`download`).
+///
+/// A message whose blob fails is left out, one gone too (named in
+/// [`Sources::gone`]); an expired token fails the read.
+fn read_sources<C>(
+    calls: &mut C,
+    ids: &[String],
+    chunk: usize,
+    dir: &Path,
+    mut get: impl FnMut(&mut C, Vec<String>) -> Result<Vec<JmapEmail>, BridgeError>,
+    mut download: impl FnMut(&mut C, &str) -> Result<Vec<u8>, BridgeError>,
+) -> Result<Sources, BridgeError> {
+    let mut read = Vec::with_capacity(ids.len());
+    let mut gone = Vec::new();
+    for ids in ids.chunks(chunk.max(1)) {
+        let emails = get(calls, ids.to_vec())?;
+        gone.extend(gone_ids(ids, &emails));
+        for email in emails {
+            let (Some(id), Some(blob)) = (email.id, email.blob_id) else {
+                continue;
+            };
+            let bytes = match download(calls, &blob) {
+                Ok(bytes) => bytes,
+                Err(err) => match download_failure(&err) {
+                    Download::Fail => return Err(err),
+                    Download::Skip => {
+                        warn!("source of {id} not read: {err}");
                         continue;
                     }
-                };
-                let path = source_path(dir, &id);
-                fs::write(&path, &bytes).map_err(|err| format!("Could not write `{id}`: {err}"))?;
-                read.push(Source {
-                    id,
-                    path,
-                    size: bytes.len(),
-                });
-            }
+                },
+            };
+            let path = source_path(dir, &id);
+            fs::write(&path, &bytes).map_err(|err| format!("Could not write `{id}`: {err}"))?;
+            read.push(Source {
+                id,
+                path,
+                size: bytes.len(),
+            });
         }
-        Ok(Sources {
-            fetched: read,
-            gone,
-        })
     }
+    Ok(Sources {
+        fetched: read,
+        gone,
+    })
 }
 
 /// What `Email/changes` answered from one state.

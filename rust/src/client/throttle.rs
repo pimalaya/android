@@ -28,6 +28,8 @@
 //! so no answer reads as another's. An idempotent request a reused
 //! connection dropped unanswered goes again once (RFC 9112 section 9.3.1).
 
+use core::{mem, str::from_utf8};
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex},
@@ -36,9 +38,11 @@ use std::{
 
 use io_gmail::v1::send::GmailApiError;
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
+use log::{debug, warn};
+use rand::random_range;
 
 use crate::{
-    client::{Client, Host},
+    client::{Client, Host, READ_CHUNK, StreamRead},
     error::BridgeError,
     mail::gmail::{minute_pause, quota},
 };
@@ -127,6 +131,49 @@ pub struct Exchange {
     follow: Follow,
 }
 
+impl Exchange {
+    /// Records request bytes written to `url`: whether they begin a new
+    /// request, a write after the answer started or to another URL doing so.
+    fn write(&mut self, url: &str, bytes: &[u8]) -> bool {
+        let begins = self.answering || self.url != url || self.request.is_empty();
+        if begins {
+            self.url.clear();
+            self.url.push_str(url);
+            self.request.clear();
+            self.answering = false;
+            self.resent = false;
+            self.follow = Follow::Unknown;
+            self.limited = false;
+        }
+        self.request.extend_from_slice(bytes);
+        begins
+    }
+
+    /// Whether the first read on `url` awaits the request's answer: a
+    /// request written on it whose answer is not awaited yet, a `HEAD` aside.
+    fn fresh(&self, url: &str) -> bool {
+        !self.answering
+            && self.url == url
+            && !self.request.is_empty()
+            && !self.request.starts_with(b"HEAD ")
+    }
+
+    /// Marks the request written whole, its answer awaited.
+    fn await_answer(&mut self) {
+        self.answering = true;
+    }
+
+    /// Whether the request was written whole, its answer awaited.
+    fn sent(&self) -> bool {
+        self.answering
+    }
+
+    /// Forgets the request, as one never sent.
+    fn abandon(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// HTTP exchange with throttling, every HTTP runner's `read` and `write`.
 impl<H: Host> Client<H> {
     /// Whether the last request was written whole, its answer awaited.
@@ -135,7 +182,7 @@ impl<H: Host> Client<H> {
     /// idempotent (a send) failing past it with no verdict read may have
     /// happened.
     pub fn sent(&self) -> bool {
-        self.exchange.answering
+        self.exchange.sent()
     }
 
     /// Whether the last answer refused the request for a rate or a quota.
@@ -149,125 +196,89 @@ impl<H: Host> Client<H> {
     /// request ([`Host::begin`]). An idempotent request failing on a reused
     /// connection is sent again whole on a new one, once.
     pub fn http_write(&mut self, url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
-        let exchange = &mut self.exchange;
-        if exchange.answering || exchange.url != url || exchange.request.is_empty() {
-            exchange.url.clear();
-            exchange.url.push_str(url);
-            exchange.request.clear();
-            exchange.answering = false;
-            exchange.resent = false;
-            exchange.follow = Follow::Unknown;
-            exchange.limited = false;
+        if self.exchange.write(url, bytes) {
             let reused = self.host.begin(url);
             self.exchange.reused = reused;
         }
-        self.exchange.request.extend_from_slice(bytes);
 
         match self.write(url, bytes) {
             Err(err) if !resendable(&self.exchange) => Err(err),
             Err(err) => {
-                log::debug!("{} write failed ({err}), sending again", short(url));
+                debug!("{} write failed ({err}), sending again", short(url));
                 self.resend(url)
             }
             Ok(()) => Ok(()),
         }
     }
 
-    /// Reads the next chunk of the answer from `url`.
+    /// Reads the next octets of the answer from `url` into `into`.
     ///
     /// The first read reads its head, and the whole answer when it may be
-    /// throttled, retrying the request within the bounds.
-    pub fn http_read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError> {
+    /// throttled, retrying the request within the bounds: those octets
+    /// come back whole ([`StreamRead::Whole`]), the others into `into`.
+    pub fn http_read(&mut self, url: &str, into: &mut [u8]) -> Result<StreamRead, BridgeError> {
         let exchange = &mut self.exchange;
-        let fresh = !exchange.answering
-            && exchange.url == url
-            && !exchange.request.is_empty()
-            && !exchange.request.starts_with(b"HEAD ");
-        if !fresh {
+        if !exchange.fresh(url) {
             let following = exchange.answering && exchange.url == url;
-            let chunk = self.read(url)?;
+            let n = self.read(url, into)?;
             if following {
-                self.follow(url, &chunk);
+                self.follow(url, &into[..n]);
             }
-            return Ok(chunk);
+            return Ok(StreamRead::Into(n));
         }
-        self.exchange.answering = true;
+        self.exchange.await_answer();
 
         let mut retries = 0;
         loop {
-            let refusal = match self.read_answer(url)? {
+            let (refusal, bytes) = match self.read_answer(url)? {
                 Answered::Passed(bytes) => {
                     self.begin_follow(url, &bytes);
-                    return Ok(bytes);
+                    return Ok(StreamRead::Whole(bytes));
                 }
-                // NOTE: a timed-out read may be a server still at work, not
-                // an idle close: sending again could apply it twice, or meet
-                // its own 412.
-                Answered::Lost(lost)
-                    if !resendable(&self.exchange) || lost.as_ref().is_some_and(timed_out) =>
-                {
-                    return match lost {
-                        Some(err) => Err(err),
-                        None => Ok(Vec::new()),
-                    };
-                }
-                Answered::Lost(lost) => {
-                    let why = lost.map_or_else(|| "end of stream".to_string(), |err| err.message);
-                    log::debug!(
-                        "{} connection lost before its answer ({why}), sending again",
+                Answered::Lost(failure) => match lost(&self.exchange, failure.as_ref()) {
+                    Lost::Fail => return Err(failure.unwrap_or_default()),
+                    Lost::End => return Ok(StreamRead::Whole(Vec::new())),
+                    Lost::Resend => {
+                        let why =
+                            failure.map_or_else(|| "end of stream".to_string(), |err| err.message);
+                        debug!(
+                            "{} connection lost before its answer ({why}), sending again",
+                            short(url)
+                        );
+                        self.resend(url)?;
+                        continue;
+                    }
+                },
+                Answered::Throttled(refusal, bytes) => (refusal, bytes),
+            };
+
+            let paced = self.gmail_pace.is_some();
+            let jitter = random_range(0.0..=1.0);
+            let now = Timestamp::now();
+            let request = &self.exchange.request;
+            let delay = match verdict(&refusal, request, paced, retries, self.waited, now, jitter) {
+                Verdict::Wait(delay) => delay,
+                Verdict::Hand(Handed::NotIdempotent) => {
+                    debug!(
+                        "{} unavailable (503), not sent again: not idempotent",
                         short(url)
                     );
-                    self.resend(url)?;
-                    continue;
+                    self.begin_follow(url, &bytes);
+                    return Ok(StreamRead::Whole(bytes));
                 }
-                Answered::Throttled(refusal) => refusal,
-            };
-
-            // NOTE: a 503 may come from a gateway after the server behind it
-            // did the work: only a request that may be applied twice is sent
-            // again; a 429 or a quota 403 refuses before any work.
-            if refusal.status == 503 && !idempotent(&self.exchange.request) {
-                log::debug!(
-                    "{} unavailable (503), not sent again: not idempotent",
-                    short(url)
-                );
-                self.begin_follow(url, &refusal.bytes);
-                return Ok(refusal.bytes);
-            }
-
-            let (delay, budget) = match (refusal.retry_after, refusal.throttle) {
-                (Some(delay), Throttle::Minute) => (delay, QUOTA_WAIT_BUDGET),
-                (Some(delay), Throttle::Burst) => (delay, WAIT_BUDGET),
-                // NOTE: Gmail's minute quota refills by the second, measured
-                // clearing within 2 s: a few seconds more each retry, never
-                // the next minute, and no quota budget spent for it.
-                (None, Throttle::Minute) if self.gmail_pace.is_some() => {
-                    (minute_pause(retries + 1), WAIT_BUDGET)
-                }
-                (None, Throttle::Minute) => {
-                    let jitter = MINUTE_JITTER.mul_f64(rand::random_range(0.0..=1.0));
-                    (
-                        until_next_minute(self.host.now()) + jitter,
-                        QUOTA_WAIT_BUDGET,
-                    )
-                }
-                (None, Throttle::Burst) => {
-                    (backoff(retries, rand::random_range(0.5..=1.0)), WAIT_BUDGET)
+                Verdict::Hand(_) => {
+                    warn!(
+                        "{} still throttled ({} {}), giving up after {retries} retries",
+                        short(url),
+                        refusal.status,
+                        refusal.reason
+                    );
+                    self.begin_follow(url, &bytes);
+                    return Ok(StreamRead::Whole(bytes));
                 }
             };
-            let left = budget.saturating_sub(self.waited);
-            if retries >= MAX_RETRIES || delay > left {
-                log::warn!(
-                    "{} still throttled ({} {}), giving up after {retries} retries",
-                    short(url),
-                    refusal.status,
-                    refusal.reason
-                );
-                self.begin_follow(url, &refusal.bytes);
-                return Ok(refusal.bytes);
-            }
 
-            log::debug!(
+            debug!(
                 "{} throttled ({} {}), {:?} wait, retry {} in {} ms",
                 short(url),
                 refusal.status,
@@ -276,15 +287,16 @@ impl<H: Host> Client<H> {
                 retries + 1,
                 delay.as_millis()
             );
-            if let Err(err) = self.host.sleep(delay) {
-                log::debug!("{} wait cut short ({err}), giving up", short(url));
-                self.begin_follow(url, &refusal.bytes);
-                return Ok(refusal.bytes);
+            let slept = self.host.sleep(delay);
+            if let (Some(Handed::Stopped), Err(err)) = (after_wait(&slept), &slept) {
+                debug!("{} wait cut short ({err}), giving up", short(url));
+                self.begin_follow(url, &bytes);
+                return Ok(StreamRead::Whole(bytes));
             }
             self.waited += delay;
             retries += 1;
 
-            let request = std::mem::take(&mut self.exchange.request);
+            let request = mem::take(&mut self.exchange.request);
             let written = self.write(url, &request);
             self.exchange.request = request;
             written?;
@@ -302,7 +314,7 @@ impl<H: Host> Client<H> {
         if !wait.is_zero()
             && let Err(err) = self.host.sleep(wait)
         {
-            self.exchange = Exchange::default();
+            self.exchange.abandon();
             return Err(err);
         }
         Ok(wait)
@@ -315,6 +327,95 @@ impl<H: Host> Client<H> {
 /// is idempotent (RFC 9112 section 9.3.1).
 fn resendable(exchange: &Exchange) -> bool {
     exchange.reused && !exchange.resent && idempotent(&exchange.request)
+}
+
+/// What becomes of a request whose connection gave no answer byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lost {
+    /// Sent again whole on a new connection.
+    Resend,
+    /// The read's failure is the answer.
+    Fail,
+    /// The empty answer is the answer.
+    End,
+}
+
+/// What becomes of the request in flight when its connection gave no
+/// answer byte, ended or failed with `lost`.
+///
+/// A timed-out read may be a server still at work, not an idle close:
+/// sending again could apply it twice, or meet its own 412.
+fn lost(exchange: &Exchange, lost: Option<&BridgeError>) -> Lost {
+    match lost {
+        Some(err) if !resendable(exchange) || timed_out(err) => Lost::Fail,
+        None if !resendable(exchange) => Lost::End,
+        _ => Lost::Resend,
+    }
+}
+
+/// What a throttled answer leads to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Verdict {
+    /// Waiting this long, then sending the request again.
+    Wait(Duration),
+    /// Handing the throttled answer back to the coroutine.
+    Hand(Handed),
+}
+
+/// Why a throttled answer is handed back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Handed {
+    /// A 503 to a request that is not idempotent.
+    NotIdempotent,
+    /// Past [`MAX_RETRIES`] or the wait budget.
+    GivenUp,
+    /// The app stopped the call during the wait.
+    Stopped,
+}
+
+/// What `refusal` leads to for `request`, after `retries` retries and
+/// `waited` spent waiting this call, at `now`, `jitter` drawn in `0..=1`.
+///
+/// A 503 may come from a gateway after the server behind it did the work:
+/// only a request that may be applied twice is sent again; a 429 or a
+/// quota 403 refuses before any work. A paced (Gmail) minute quota refills
+/// by the second: a few seconds more each retry, never the next minute,
+/// and no quota budget spent for it.
+fn verdict(
+    refusal: &Refusal,
+    request: &[u8],
+    paced: bool,
+    retries: u32,
+    waited: Duration,
+    now: Timestamp,
+    jitter: f64,
+) -> Verdict {
+    if refusal.status == 503 && !idempotent(request) {
+        return Verdict::Hand(Handed::NotIdempotent);
+    }
+
+    let (delay, budget) = match (refusal.retry_after, refusal.throttle) {
+        (Some(delay), Throttle::Minute) => (delay, QUOTA_WAIT_BUDGET),
+        (Some(delay), Throttle::Burst) => (delay, WAIT_BUDGET),
+        (None, Throttle::Minute) if paced => (minute_pause(retries + 1), WAIT_BUDGET),
+        (None, Throttle::Minute) => (
+            until_next_minute(now) + MINUTE_JITTER.mul_f64(jitter),
+            QUOTA_WAIT_BUDGET,
+        ),
+        (None, Throttle::Burst) => (backoff(retries, 0.5 + jitter / 2.0), WAIT_BUDGET),
+    };
+
+    let left = budget.saturating_sub(waited);
+    match retries >= MAX_RETRIES || delay > left {
+        true => Verdict::Hand(Handed::GivenUp),
+        false => Verdict::Wait(delay),
+    }
+}
+
+/// What a throttled wait that ended as `slept` leads to: the refusal
+/// handed back when the app stopped the call during it.
+fn after_wait(slept: &Result<(), BridgeError>) -> Option<Handed> {
+    slept.is_err().then_some(Handed::Stopped)
 }
 
 /// Whether a request's method is idempotent (RFC 9110 section 9.2.2).
@@ -349,7 +450,7 @@ impl<H: Host> Client<H> {
         let exchange = &mut self.exchange;
         exchange.resent = true;
         exchange.reused = false;
-        let request = std::mem::take(&mut exchange.request);
+        let request = mem::take(&mut exchange.request);
         let written = self.write(url, &request);
         self.exchange.request = request;
         written
@@ -365,7 +466,7 @@ impl<H: Host> Client<H> {
     ///
     /// Bytes past that end drop the connection.
     fn follow(&mut self, url: &str, bytes: &[u8]) {
-        let was = std::mem::take(&mut self.exchange.follow);
+        let was = mem::take(&mut self.exchange.follow);
         match was.feed(bytes) {
             Follow::Ended => {
                 self.exchange.follow = Follow::Settled;
@@ -376,76 +477,110 @@ impl<H: Host> Client<H> {
         }
     }
 
+    /// Reads the next octets from `url` onto the end of `bytes`, at most
+    /// [`READ_CHUNK`]: how many came, zero at its end.
+    fn read_onto(&mut self, url: &str, bytes: &mut Vec<u8>) -> Result<usize, BridgeError> {
+        let at = bytes.len();
+        bytes.resize(at + READ_CHUNK, 0);
+        let read = self.read(url, &mut bytes[at..]);
+        bytes.truncate(at + read.as_ref().map_or(0, |n| *n));
+        read
+    }
+
     /// Reads an answer's head, and its body when it may be throttled.
     fn read_answer(&mut self, url: &str) -> Result<Answered, BridgeError> {
         self.exchange.limited = false;
         let mut bytes = Vec::new();
 
-        let head_end = loop {
-            if let Some(end) = head_end(&bytes) {
-                break end;
-            }
-            if bytes.len() > HEAD_CAP {
-                return Ok(Answered::Passed(bytes));
-            }
-            let chunk = match self.read(url) {
+        loop {
+            let n = match self.read_onto(url, &mut bytes) {
                 Err(err) if bytes.is_empty() => return Ok(Answered::Lost(Some(err))),
                 read => read?,
             };
-            if chunk.is_empty() && bytes.is_empty() {
+            if n == 0 && bytes.is_empty() {
                 return Ok(Answered::Lost(None));
             }
-            if chunk.is_empty() {
-                return Ok(Answered::Passed(bytes));
-            }
-            bytes.extend_from_slice(&chunk);
-        };
 
-        let Some(head) = Head::parse(&bytes[..head_end]) else {
-            return Ok(Answered::Passed(bytes));
-        };
-        if !matches!(head.status, 403 | 429 | 503) || head.close {
-            return Ok(Answered::Passed(bytes));
-        }
-
-        let body = loop {
-            match head.framing.body(&bytes[head_end..]) {
-                Body::Complete(body) => break body,
-                Body::Unframed => return Ok(Answered::Passed(bytes)),
-                Body::Partial if bytes.len() - head_end > BODY_CAP => {
+            match classify(&bytes, n == 0, Timestamp::now()) {
+                Classified::More => continue,
+                Classified::Passed { limited } => {
+                    self.exchange.limited = limited;
                     return Ok(Answered::Passed(bytes));
                 }
-                Body::Partial => {
-                    let chunk = self.read(url)?;
-                    if chunk.is_empty() {
-                        return Ok(Answered::Passed(bytes));
-                    }
-                    bytes.extend_from_slice(&chunk);
+                Classified::Throttled(refusal) => {
+                    self.exchange.limited = refusal.limited;
+                    return Ok(Answered::Throttled(refusal, bytes));
                 }
             }
-        };
-
-        let throttle = throttled(head.status, &body);
-        self.exchange.limited =
-            matches!(head.status, 403 | 429) && (throttle.is_some() || names_daily_quota(&body));
-        let Some(throttle) = throttle else {
-            return Ok(Answered::Passed(bytes));
-        };
-
-        let now = self.host.now();
-        let retry_after = head
-            .retry_after
-            .as_deref()
-            .and_then(|value| retry_after(value, now))
-            .or_else(|| retry_after_named(&body, now));
-        Ok(Answered::Throttled(Refusal {
-            status: head.status,
-            reason: reason(head.status, &body),
-            bytes,
-            retry_after,
-            throttle,
-        }))
+        }
     }
+}
+
+/// What the octets of an answer read so far tell.
+enum Classified {
+    /// More octets are needed to tell.
+    More,
+    /// Anything but a throttled answer, handed as is; whether it refused
+    /// the request for a rate or a quota.
+    Passed { limited: bool },
+    /// A throttled answer, read to its end.
+    Throttled(Refusal),
+}
+
+/// What the first octets of an answer tell at `now`, `ended` when the
+/// stream gave nothing more on the last read.
+///
+/// A head past [`HEAD_CAP`], a body past [`BODY_CAP`], an answer that is
+/// no 403, 429 or 503, that closes its connection, or whose end cannot be
+/// told passes as is; a throttled one is read to its end first.
+fn classify(bytes: &[u8], ended: bool, now: Timestamp) -> Classified {
+    let Some(head_end) = head_end(bytes) else {
+        return match ended || bytes.len() > HEAD_CAP {
+            true => Classified::Passed { limited: false },
+            false => Classified::More,
+        };
+    };
+
+    let Some(head) = Head::parse(&bytes[..head_end]) else {
+        return Classified::Passed { limited: false };
+    };
+    if !matches!(head.status, 403 | 429 | 503) || head.close {
+        return Classified::Passed { limited: false };
+    }
+
+    let body = match head.framing.body(&bytes[head_end..]) {
+        Body::Complete(body) => body,
+        Body::Unframed => return Classified::Passed { limited: false },
+        Body::Partial if ended || bytes.len() - head_end > BODY_CAP => {
+            return Classified::Passed { limited: false };
+        }
+        Body::Partial => return Classified::More,
+    };
+
+    let throttle = throttled(head.status, &body);
+    let limited = limited(head.status, throttle, &body);
+    let Some(throttle) = throttle else {
+        return Classified::Passed { limited };
+    };
+
+    let retry_after = head
+        .retry_after
+        .as_deref()
+        .and_then(|value| retry_after(value, now))
+        .or_else(|| retry_after_named(&body, now));
+    Classified::Throttled(Refusal {
+        status: head.status,
+        reason: reason(head.status, &body),
+        retry_after,
+        throttle,
+        limited,
+    })
+}
+
+/// Whether an answer of `status` refused the request for a rate or a
+/// quota: a throttled or a daily-quota 403 or 429.
+fn limited(status: u16, throttle: Option<Throttle>, body: &[u8]) -> bool {
+    matches!(status, 403 | 429) && (throttle.is_some() || names_daily_quota(body))
 }
 
 /// Books a Gmail request of `units` under `key`, answering its wait.
@@ -465,7 +600,7 @@ pub fn pace_gmail(key: &str, units: u32, urgent: bool) -> Duration {
     };
 
     if !wait.is_zero() {
-        log::debug!(
+        debug!(
             "gmail paced {} ms for {units} units{}",
             wait.as_millis(),
             if urgent { ", urgent" } else { "" }
@@ -606,17 +741,19 @@ enum Answered {
     Passed(Vec<u8>),
     /// No answer byte: the connection ended, or failed with the error.
     Lost(Option<BridgeError>),
-    /// A throttled answer, read to its end.
-    Throttled(Refusal),
+    /// A throttled answer, read to its end, and its octets.
+    Throttled(Refusal, Vec<u8>),
 }
 
 /// A throttled answer, with its status, reason and asked wait.
+#[derive(Debug)]
 struct Refusal {
     status: u16,
     reason: String,
-    bytes: Vec<u8>,
     retry_after: Option<Duration>,
     throttle: Throttle,
+    /// Whether it refused the request for a rate or a quota.
+    limited: bool,
 }
 
 /// How a complete answer is waited out, if it says it was throttled.
@@ -722,7 +859,7 @@ fn retry_after_named(body: &[u8], now: Timestamp) -> Option<Duration> {
         .iter()
         .position(|byte| !(byte.is_ascii_alphanumeric() || b":.-+".contains(byte)))
         .unwrap_or(rest.len());
-    let named = std::str::from_utf8(&rest[..end]).ok()?;
+    let named = from_utf8(&rest[..end]).ok()?;
     let instant: Timestamp = named.trim_end_matches('.').parse().ok()?;
     Some(until(instant, now))
 }
@@ -757,7 +894,7 @@ struct Head {
 
 impl Head {
     fn parse(head: &[u8]) -> Option<Self> {
-        let head = std::str::from_utf8(head).ok()?;
+        let head = from_utf8(head).ok()?;
         let mut lines = head.split("\r\n");
 
         let status = lines.next()?;
@@ -931,7 +1068,7 @@ impl Chunks {
             };
             self.line.extend_from_slice(&rest[..lf]);
             at += lf + 1;
-            let taken = std::mem::take(&mut self.line);
+            let taken = mem::take(&mut self.line);
             let line = taken.strip_suffix(b"\r").unwrap_or(&taken);
 
             if self.trailer {
@@ -997,7 +1134,7 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
     if size.is_empty() || !size.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let size = usize::from_str_radix(std::str::from_utf8(size).ok()?, 16).ok()?;
+    let size = usize::from_str_radix(from_utf8(size).ok()?, 16).ok()?;
     (size <= CHUNK_CAP).then_some(size)
 }
 
@@ -1085,23 +1222,6 @@ mod tests {
         let fed = chunks.feed(b"4000000\r\nhello");
         assert!(matches!(fed, ChunkFeed::Pending));
         assert_eq!(chunks.data, CHUNK_CAP + 2 - 5);
-    }
-
-    /// An overflowing chunk size passes through, its connection never reused.
-    #[test]
-    fn an_answer_with_an_overflowing_chunk_passes_through_unsettled() {
-        for status in ["200 OK", "429 Too Many Requests"] {
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\nhi"
-            );
-            let mut client =
-                Client::new(Scripted::new(&[answer.as_bytes()], "2026-10-11T08:00:00Z"));
-            client.http_write(GRAPH, GRAPH_GET).unwrap();
-            let read = client.http_read(GRAPH).unwrap();
-            assert_eq!(read, answer.as_bytes());
-            assert!(client.host.slept.is_empty());
-            assert_eq!(client.host.settled, 0);
-        }
     }
 
     /// Gmail's per-minute quota refusal, its project number made up.
@@ -1216,92 +1336,6 @@ mod tests {
         );
     }
 
-    /// A server answering from a script, on a clock that never sleeps.
-    struct Scripted {
-        answers: VecDeque<Vec<u8>>,
-        writes: Vec<Vec<u8>>,
-        slept: Vec<Duration>,
-        now: Timestamp,
-        /// Whether a request goes out on a connection that served one.
-        reused: bool,
-        /// How many reads fail before the script answers again.
-        failing: u32,
-        /// What a failing read fails with.
-        failure: &'static str,
-        begun: u32,
-        settled: u32,
-        resets: u32,
-        /// Whether the app stops the call at its first wait.
-        stops: bool,
-    }
-
-    impl Scripted {
-        fn new(answers: &[&[u8]], now: &str) -> Self {
-            Self {
-                answers: answers.iter().map(|answer| answer.to_vec()).collect(),
-                writes: Vec::new(),
-                slept: Vec::new(),
-                now: now.parse().unwrap(),
-                reused: false,
-                failing: 0,
-                failure: "Transport read failed: SocketException: Connection reset",
-                begun: 0,
-                settled: 0,
-                resets: 0,
-                stops: false,
-            }
-        }
-    }
-
-    impl Host for Scripted {
-        fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
-            if self.failing > 0 {
-                self.failing -= 1;
-                return Err(self.failure.into());
-            }
-            Ok(self.answers.pop_front().unwrap_or_default())
-        }
-
-        fn write(&mut self, _url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
-            self.writes.push(bytes.to_vec());
-            Ok(())
-        }
-
-        fn begin(&mut self, _url: &str) -> bool {
-            self.begun += 1;
-            self.reused
-        }
-
-        fn settle(&mut self, _url: &str) {
-            self.settled += 1;
-        }
-
-        fn reset(&mut self, _url: &str) {
-            self.resets += 1;
-        }
-
-        fn starttls(&mut self, _url: &str) -> Result<(), BridgeError> {
-            Err("Unscripted".into())
-        }
-
-        fn serve(&mut self, _request: &str) -> Result<String, BridgeError> {
-            Err("Unscripted".into())
-        }
-
-        fn sleep(&mut self, delay: Duration) -> Result<(), BridgeError> {
-            if self.stops {
-                return Err("Stopped while waiting".into());
-            }
-            self.slept.push(delay);
-            self.now += delay;
-            Ok(())
-        }
-
-        fn now(&self) -> Timestamp {
-            self.now
-        }
-    }
-
     fn answer(status: &str, body: &[u8]) -> Vec<u8> {
         let mut bytes = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -1312,141 +1346,9 @@ mod tests {
         bytes
     }
 
-    // NOTE: a scripted wire paces no account, leaving the process-wide
-    // pacing alone; a refusal reads the same on any API.
     const URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
     const REQUEST: &[u8] =
         b"GET /gmail/v1/users/me/messages HTTP/1.1\r\nHost: gmail.googleapis.com\r\n\r\n";
-
-    /// A rate limit given up on, or a daily quota, refused nothing for good.
-    #[test]
-    fn a_rate_or_quota_refusal_handed_back_is_limited() {
-        let refused = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
-        let answers = vec![refused.as_slice(); MAX_RETRIES as usize + 1];
-        let mut client = Client::new(Scripted::new(&answers, "2026-10-07T08:49:20Z"));
-        client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), refused);
-        assert!(client.limited(), "a rate limit given up on");
-
-        let daily = answer("403 Forbidden", br#"{"reason":"dailyLimitExceeded"}"#);
-        let mut client = Client::new(Scripted::new(&[&daily], "2026-10-07T08:49:20Z"));
-        client.http_write(URL, REQUEST).unwrap();
-        client.http_read(URL).unwrap();
-        assert!(client.limited(), "a daily quota");
-
-        let denied = answer("403 Forbidden", b"Forbidden");
-        let mut client = Client::new(Scripted::new(&[&denied], "2026-10-07T08:49:20Z"));
-        client.http_write(URL, REQUEST).unwrap();
-        client.http_read(URL).unwrap();
-        assert!(!client.limited(), "a plain refusal");
-    }
-
-    #[test]
-    fn a_minute_quota_refusal_waits_for_the_next_minute_then_succeeds() {
-        let refused = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(&[&refused, &served], "2026-10-07T08:49:20Z"));
-
-        client.http_write(URL, REQUEST).unwrap();
-        let read = client.http_read(URL).unwrap();
-
-        assert_eq!(read, served);
-        assert_eq!(client.host.writes, [REQUEST, REQUEST]);
-        assert_eq!(client.host.slept.len(), 1);
-        let slept = client.host.slept[0];
-        assert!(slept >= Duration::from_secs(40), "{slept:?}");
-        assert!(
-            slept <= Duration::from_secs(40) + MINUTE_JITTER,
-            "{slept:?}"
-        );
-    }
-
-    #[test]
-    fn a_gmail_minute_quota_refusal_backs_off_seconds_more_each_time() {
-        let refused = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(
-            &[&refused, &refused, &served],
-            "2026-10-07T08:49:20Z",
-        ));
-        client.gmail_pace = Some("token".into());
-
-        client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
-
-        // NOTE: two, then three seconds, never the forty to the minute.
-        assert_eq!(
-            client.host.slept,
-            [Duration::from_secs(2), Duration::from_secs(3)]
-        );
-    }
-
-    #[test]
-    fn a_minute_quota_refusal_past_its_budget_is_the_answer() {
-        let refused = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
-        let mut client = Client::new(Scripted::new(
-            &[&refused, &refused, &refused],
-            "2026-10-07T08:49:20Z",
-        ));
-
-        client.http_write(URL, REQUEST).unwrap();
-        let read = client.http_read(URL).unwrap();
-
-        // NOTE: one wait to the next minute fits the budget, a second
-        // does not.
-        assert_eq!(read, refused);
-        assert_eq!(client.host.slept.len(), 1);
-        assert!(client.waited <= QUOTA_WAIT_BUDGET);
-    }
-
-    #[test]
-    fn a_concurrency_refusal_is_retried_within_a_second() {
-        let refused = answer("429 Too Many Requests", GMAIL_CONCURRENCY);
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(
-            &[&refused, &refused, &served],
-            "2026-10-07T08:49:20Z",
-        ));
-
-        client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
-
-        // NOTE: two short back-offs, never the forty to the next minute.
-        assert_eq!(client.host.slept.len(), 2);
-        assert!(
-            client.host.slept[0] <= Duration::from_secs(1),
-            "{:?}",
-            client.host.slept
-        );
-        assert!(
-            client.host.slept[1] <= Duration::from_secs(2),
-            "{:?}",
-            client.host.slept
-        );
-    }
-
-    #[test]
-    fn a_user_rate_refusal_waits_until_the_instant_it_names() {
-        let refused = answer("429 Too Many Requests", GMAIL_USER_RATE);
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(&[&refused, &served], "2026-10-10T20:21:40Z"));
-
-        client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
-        assert_eq!(client.host.slept, [Duration::from_millis(1500)]);
-    }
-
-    #[test]
-    fn a_retry_after_on_a_429_is_taken_as_named() {
-        let refused =
-            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 2\r\n\r\n{}";
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(&[refused, &served], "2026-10-07T08:49:20Z"));
-
-        client.http_write(URL, REQUEST).unwrap();
-        assert_eq!(client.http_read(URL).unwrap(), served);
-        assert_eq!(client.host.slept, [Duration::from_secs(3)]);
-    }
 
     #[test]
     fn retry_after_reads_seconds_dates_and_named_instants() {
@@ -1575,226 +1477,371 @@ mod tests {
     const GRAPH_PUT: &[u8] =
         b"PUT /v1.0/me/events/e1 HTTP/1.1\r\nHost: graph.microsoft.com\r\nContent-Length: 2\r\n\r\n{}";
 
-    /// A connection Graph closed while idle is resent on a new one.
+    /// The refusal `answer` is classified as, read whole at `now`.
+    fn refusal(answer: &[u8], now: &str) -> Refusal {
+        match classify(answer, false, now.parse().unwrap()) {
+            Classified::Throttled(refusal) => refusal,
+            Classified::More => panic!("more octets asked"),
+            Classified::Passed { .. } => panic!("passed"),
+        }
+    }
+
+    /// Whether `answer`, read whole, passes, and limited if so.
+    fn passed(answer: &[u8]) -> Option<bool> {
+        match classify(answer, false, Timestamp::UNIX_EPOCH) {
+            Classified::Passed { limited } => Some(limited),
+            _ => None,
+        }
+    }
+
+    /// The verdict on `refusal` for a fresh GET at `now`, unpaced, with
+    /// no retry nor wait behind it.
+    fn first_verdict(refusal: &Refusal, now: &str, jitter: f64) -> Verdict {
+        let now = now.parse().unwrap();
+        verdict(refusal, REQUEST, false, 0, Duration::ZERO, now, jitter)
+    }
+
+    /// A 429 whose chunked framing does not parse passes untouched, as a
+    /// 200 does, and its end can never be told, so it is never settled.
+    #[test]
+    fn an_answer_with_an_overflowing_chunk_passes_through_unsettled() {
+        for status in ["200 OK", "429 Too Many Requests"] {
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\nhi"
+            );
+            assert_eq!(passed(answer.as_bytes()), Some(false), "{status}");
+            assert!(matches!(Follow::of(answer.as_bytes()), Follow::Unknown));
+        }
+    }
+
+    /// A rate limit or a daily quota marks the answer limited, whether it
+    /// is waited out or handed back; a plain refusal does not.
+    #[test]
+    fn a_rate_or_quota_refusal_handed_back_is_limited() {
+        let minute = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
+        let minute = refusal(&minute, "2026-10-07T08:49:20Z");
+        assert!(minute.limited, "a rate limit");
+        let now = "2026-10-07T08:49:20Z".parse().unwrap();
+        let given_up = verdict(
+            &minute,
+            REQUEST,
+            false,
+            MAX_RETRIES,
+            Duration::ZERO,
+            now,
+            0.0,
+        );
+        assert_eq!(given_up, Verdict::Hand(Handed::GivenUp));
+
+        let daily = answer("403 Forbidden", br#"{"reason":"dailyLimitExceeded"}"#);
+        assert_eq!(passed(&daily), Some(true), "a daily quota");
+
+        let denied = answer("403 Forbidden", b"Forbidden");
+        assert_eq!(passed(&denied), Some(false), "a plain refusal");
+
+        let unavailable = answer("503 Service Unavailable", b"");
+        assert!(!refusal(&unavailable, "2026-10-07T08:49:20Z").limited);
+    }
+
+    /// Off Gmail, a minute quota waits until the next minute, jittered by
+    /// at most [`MINUTE_JITTER`].
+    #[test]
+    fn a_minute_quota_refusal_waits_for_the_next_minute() {
+        let refused = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
+        let refused = refusal(&refused, "2026-10-07T08:49:20Z");
+
+        let least = first_verdict(&refused, "2026-10-07T08:49:20Z", 0.0);
+        let most = first_verdict(&refused, "2026-10-07T08:49:20Z", 1.0);
+
+        assert_eq!(least, Verdict::Wait(Duration::from_secs(40)));
+        assert_eq!(most, Verdict::Wait(Duration::from_secs(40) + MINUTE_JITTER));
+    }
+
+    /// A paced Gmail minute quota backs off a few seconds more each retry,
+    /// never to the next minute.
+    #[test]
+    fn a_gmail_minute_quota_refusal_backs_off_seconds_more_each_time() {
+        let refused = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
+        let refused = refusal(&refused, "2026-10-07T08:49:20Z");
+        let now = "2026-10-07T08:49:20Z".parse().unwrap();
+
+        let waits: Vec<_> = (0..2)
+            .map(|retries| verdict(&refused, REQUEST, true, retries, Duration::ZERO, now, 1.0))
+            .collect();
+
+        assert_eq!(
+            waits,
+            [
+                Verdict::Wait(Duration::from_secs(2)),
+                Verdict::Wait(Duration::from_secs(3))
+            ]
+        );
+    }
+
+    /// One wait to the next minute fits the quota budget, a second does
+    /// not: the refusal is handed back.
+    #[test]
+    fn a_minute_quota_refusal_past_its_budget_is_the_answer() {
+        let refused = answer("403 Forbidden", GMAIL_MINUTE_QUOTA);
+        let refused = refusal(&refused, "2026-10-07T08:49:20Z");
+        let now = "2026-10-07T08:50:00Z".parse().unwrap();
+        let waited = Duration::from_secs(40);
+
+        let second = verdict(&refused, REQUEST, false, 1, waited, now, 0.0);
+
+        assert_eq!(second, Verdict::Hand(Handed::GivenUp));
+    }
+
+    /// A concurrency refusal naming no wait takes the short jittered
+    /// back-off, never the minute.
+    #[test]
+    fn a_concurrency_refusal_is_retried_within_a_second() {
+        let refused = answer("429 Too Many Requests", GMAIL_CONCURRENCY);
+        let refused = refusal(&refused, "2026-10-07T08:49:20Z");
+        let now = "2026-10-07T08:49:20Z".parse().unwrap();
+
+        let first = verdict(&refused, REQUEST, false, 0, Duration::ZERO, now, 1.0);
+        let second = verdict(&refused, REQUEST, false, 1, Duration::ZERO, now, 0.0);
+
+        assert_eq!(first, Verdict::Wait(Duration::from_secs(1)));
+        assert_eq!(second, Verdict::Wait(Duration::from_secs(1)));
+    }
+
+    /// The instant Gmail names after `Retry after` is the wait.
+    #[test]
+    fn a_user_rate_refusal_waits_until_the_instant_it_names() {
+        let refused = answer("429 Too Many Requests", GMAIL_USER_RATE);
+        let refused = refusal(&refused, "2026-10-10T20:21:40Z");
+
+        assert_eq!(refused.retry_after, Some(Duration::from_millis(1500)));
+        assert_eq!(
+            first_verdict(&refused, "2026-10-10T20:21:40Z", 1.0),
+            Verdict::Wait(Duration::from_millis(1500))
+        );
+    }
+
+    /// A `Retry-After` header's seconds are the wait as named.
+    #[test]
+    fn a_retry_after_on_a_429_is_taken_as_named() {
+        let refused =
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 2\r\n\r\n{}";
+        let refused = refusal(refused, "2026-10-07T08:49:20Z");
+
+        assert_eq!(
+            first_verdict(&refused, "2026-10-07T08:49:20Z", 0.5),
+            Verdict::Wait(Duration::from_secs(3))
+        );
+    }
+
+    /// A throttled answer is read on until its body is whole, unless its
+    /// stream ends or it grows past the caps.
+    #[test]
+    fn a_throttled_answer_is_read_to_its_end_before_it_is_judged() {
+        let refused = answer("429 Too Many Requests", b"{}");
+        let (head, _) = refused.split_at(refused.len() - 1);
+        let now = Timestamp::UNIX_EPOCH;
+
+        assert!(matches!(
+            classify(b"HTTP/1.1 429", false, now),
+            Classified::More
+        ));
+        assert!(matches!(classify(head, false, now), Classified::More));
+        assert!(matches!(
+            classify(head, true, now),
+            Classified::Passed { limited: false }
+        ));
+        assert!(matches!(
+            classify(b"HTTP/1.1 429", true, now),
+            Classified::Passed { limited: false }
+        ));
+        assert!(matches!(
+            classify(&refused, false, now),
+            Classified::Throttled(_)
+        ));
+    }
+
+    /// An exchange as the transport left it on a request written on `url`.
+    fn exchange(request: &[u8], reused: bool, resent: bool) -> Exchange {
+        let mut exchange = Exchange::default();
+        exchange.write(GRAPH, request);
+        exchange.reused = reused;
+        exchange.resent = resent;
+        exchange.await_answer();
+        exchange
+    }
+
+    /// An idempotent request on a reused connection that ended before any
+    /// answer byte goes again on a new connection.
     #[test]
     fn a_reused_connection_ended_before_its_answer_sends_the_request_again() {
-        let served = answer("200 OK", b"From: a\r\n\r\nbody");
-        let mut client = Client::new(Scripted::new(&[b"", &served], "2026-10-11T08:00:00Z"));
-        client.host.reused = true;
+        let reused = exchange(GRAPH_GET, true, false);
 
-        client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), served);
-
-        assert_eq!(client.host.writes, [GRAPH_GET, GRAPH_GET]);
-        assert_eq!(client.host.resets, 1);
-        assert_eq!(client.host.settled, 1, "the answer read whole is settled");
+        assert_eq!(lost(&reused, None), Lost::Resend);
     }
 
+    /// The same resend when the reused connection is reset first.
     #[test]
     fn a_reused_connection_reset_before_its_answer_sends_the_request_again() {
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(&[&served], "2026-10-11T08:00:00Z"));
-        client.host.reused = true;
-        client.host.failing = 1;
+        let reused = exchange(GRAPH_GET, true, false);
+        let reset = BridgeError::from("Transport read failed: SocketException: Connection reset");
 
-        client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), served);
-        assert_eq!(client.host.writes, [GRAPH_GET, GRAPH_GET]);
+        assert_eq!(lost(&reused, Some(&reset)), Lost::Resend);
     }
 
+    /// No resend for a POST, on a fresh connection, nor after a resend.
     #[test]
     fn a_request_is_sent_again_once_only_idempotent_and_reused() {
-        // NOTE: a POST may have been served before the connection went.
-        let mut post = Client::new(Scripted::new(&[b""], "2026-10-11T08:00:00Z"));
-        post.host.reused = true;
-        post.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert!(post.http_read(GRAPH).unwrap().is_empty());
-        assert_eq!(post.host.writes.len(), 1);
+        let reset = BridgeError::from("Transport read failed: SocketException: Connection reset");
 
-        // NOTE: a fresh connection ending is an answer, not an idle close.
-        let mut fresh = Client::new(Scripted::new(&[b""], "2026-10-11T08:00:00Z"));
-        fresh.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert!(fresh.http_read(GRAPH).unwrap().is_empty());
-        assert_eq!(fresh.host.writes.len(), 1);
-
-        let mut failing = Client::new(Scripted::new(&[], "2026-10-11T08:00:00Z"));
-        failing.host.reused = true;
-        failing.host.failing = 2;
-        failing.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert!(failing.http_read(GRAPH).is_err());
-        assert_eq!(failing.host.writes.len(), 2, "sent again once");
+        assert_eq!(lost(&exchange(GRAPH_POST, true, false), None), Lost::End);
+        assert_eq!(lost(&exchange(GRAPH_GET, false, false), None), Lost::End);
+        let resent = exchange(GRAPH_GET, true, true);
+        assert_eq!(lost(&resent, Some(&reset)), Lost::Fail);
     }
 
-    /// A PUT that timed out may still apply: nothing is sent again.
+    /// A timed-out read may be a server still at work: a PUT is not sent
+    /// again, its failure is the answer.
     #[test]
     fn a_read_timeout_is_not_a_lost_connection() {
-        let mut client = Client::new(Scripted::new(&[], "2026-10-11T08:00:00Z"));
-        client.host.reused = true;
-        client.host.failing = 1;
-        client.host.failure =
-            "Transport read failed: java.net.SocketTimeoutException: Read timed out";
+        let put = exchange(GRAPH_PUT, true, false);
+        let timeout = BridgeError::from(
+            "Transport read failed: java.net.SocketTimeoutException: Read timed out",
+        );
 
-        client.http_write(GRAPH, GRAPH_PUT).unwrap();
-        assert!(client.http_read(GRAPH).is_err());
-        assert_eq!(client.host.writes, [GRAPH_PUT]);
+        assert_eq!(lost(&put, Some(&timeout)), Lost::Fail);
     }
 
-    /// A send written whole may have happened, answered or not; a new
-    /// request starts unsent.
+    /// A request is sent once written whole and its answer awaited, and a
+    /// new request starts unsent; more bytes of one request begin nothing.
     #[test]
     fn a_request_written_whole_is_sent() {
-        let mut lost = Client::new(Scripted::new(&[b""], "2026-10-11T08:00:00Z"));
-        lost.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert!(!lost.sent(), "its answer not awaited yet");
-        assert!(lost.http_read(GRAPH).unwrap().is_empty());
-        assert!(lost.sent());
+        let mut exchange = Exchange::default();
+        assert!(exchange.write(GRAPH, &GRAPH_POST[..10]));
+        assert!(!exchange.write(GRAPH, &GRAPH_POST[10..]));
+        assert!(exchange.fresh(GRAPH));
+        assert!(!exchange.sent(), "its answer not awaited yet");
 
-        let served = answer("500 Internal Server Error", b"{}");
-        let mut answered = Client::new(Scripted::new(&[&served], "2026-10-11T08:00:00Z"));
-        answered.http_write(GRAPH, GRAPH_POST).unwrap();
-        answered.http_read(GRAPH).unwrap();
-        assert!(answered.sent(), "its status is the verdict, read beside it");
+        exchange.await_answer();
+        assert!(exchange.sent());
+        assert!(!exchange.fresh(GRAPH));
 
-        answered.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert!(!answered.sent(), "a new request resets it");
+        assert!(exchange.write(GRAPH, GRAPH_POST), "a new request begins");
+        assert!(!exchange.sent());
+        assert!(exchange.write(URL, REQUEST), "so does another URL");
     }
 
-    /// A gateway's 503 may follow the work: a POST is not resent, a GET is.
+    /// A gateway's 503 may follow the work: a POST is handed back, a GET
+    /// waits and goes again.
     #[test]
     fn only_an_idempotent_request_is_sent_again_after_a_503() {
         let unavailable =
             b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 2\r\n\r\n{}";
-        let served = answer("200 OK", b"{}");
+        let refused = refusal(unavailable, "2026-10-11T08:00:00Z");
+        let now = "2026-10-11T08:00:00Z".parse().unwrap();
 
-        let mut post = Client::new(Scripted::new(
-            &[unavailable, &served],
-            "2026-10-11T08:00:00Z",
-        ));
-        post.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert_eq!(post.http_read(GRAPH).unwrap(), unavailable);
-        assert_eq!(post.host.writes, [GRAPH_POST]);
-        assert!(post.host.slept.is_empty());
+        let post = verdict(&refused, GRAPH_POST, false, 0, Duration::ZERO, now, 1.0);
+        let get = verdict(&refused, GRAPH_GET, false, 0, Duration::ZERO, now, 1.0);
 
-        let mut get = Client::new(Scripted::new(
-            &[unavailable, &served],
-            "2026-10-11T08:00:00Z",
-        ));
-        get.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(get.http_read(GRAPH).unwrap(), served);
-        assert_eq!(get.host.writes, [GRAPH_GET, GRAPH_GET]);
+        assert_eq!(post, Verdict::Hand(Handed::NotIdempotent));
+        assert_eq!(get, Verdict::Wait(Duration::from_secs(1)));
     }
 
-    /// A stop during a throttled wait hands the refusal back at once.
+    /// A stop during a throttled wait hands the refusal back; a wait that
+    /// ran its course sends again.
     #[test]
     fn a_stop_cuts_a_throttled_wait_short() {
-        let refused = answer("429 Too Many Requests", b"{}");
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(&[&refused, &served], "2026-10-11T08:00:00Z"));
-        client.host.stops = true;
+        let stopped = Err(BridgeError::from("Stopped while waiting"));
 
-        client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), refused);
-        assert_eq!(client.host.writes, [GRAPH_GET], "not sent again");
-        assert_eq!(client.waited, Duration::ZERO);
+        assert_eq!(after_wait(&stopped), Some(Handed::Stopped));
+        assert_eq!(after_wait(&Ok(())), None);
     }
 
-    /// A 429 refuses before any work: a POST waits and goes again.
+    /// A 429 refuses before any work, so a POST waits and goes again.
     #[test]
     fn a_post_refused_by_a_429_is_sent_again() {
         let refused = answer("429 Too Many Requests", b"{}");
-        let served = answer("200 OK", b"{}");
-        let mut post = Client::new(Scripted::new(&[&refused, &served], "2026-10-11T08:00:00Z"));
+        let refused = refusal(&refused, "2026-10-11T08:00:00Z");
+        let now = "2026-10-11T08:00:00Z".parse().unwrap();
 
-        post.http_write(GRAPH, GRAPH_POST).unwrap();
-        assert_eq!(post.http_read(GRAPH).unwrap(), served);
-        assert_eq!(post.host.writes, [GRAPH_POST, GRAPH_POST]);
+        let post = verdict(&refused, GRAPH_POST, false, 0, Duration::ZERO, now, 1.0);
+
+        assert_eq!(post, Verdict::Wait(Duration::from_secs(1)));
     }
 
+    /// A `Content-Length` answer settles at its last octet, and the next
+    /// write begins a new request.
     #[test]
     fn an_answer_is_settled_once_read_to_its_end() {
         let served = answer("200 OK", b"0123456789");
         let (head, tail) = served.split_at(served.len() - 4);
-        let mut client = Client::new(Scripted::new(&[head, tail], "2026-10-11T08:00:00Z"));
 
-        client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.host.begun, 1, "a new request begins on its origin");
-        client.http_read(GRAPH).unwrap();
-        assert_eq!(client.host.settled, 0, "four octets still to come");
-        client.http_read(GRAPH).unwrap();
-        assert_eq!(client.host.settled, 1);
+        let follow = Follow::of(head);
+        assert!(matches!(follow, Follow::Length(4)), "four octets to come");
+        assert!(matches!(follow.feed(tail), Follow::Ended));
 
-        client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.host.begun, 2);
+        let mut exchange = exchange(GRAPH_GET, false, false);
+        assert!(exchange.write(GRAPH, GRAPH_GET), "a new request begins");
     }
 
+    /// A chunked answer settles only after its zero chunk and trailer.
     #[test]
     fn a_chunked_answer_is_settled_at_its_last_chunk() {
-        let mut client = Client::new(Scripted::new(
-            &[
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
-                b"lo\r\n6;x=y\r\n world\r",
-                b"\n0\r\nX-T: 1\r\n",
-                b"\r\n",
-            ],
-            "2026-10-11T08:00:00Z",
-        ));
-        client.http_write(GRAPH, GRAPH_GET).unwrap();
-        for _ in 0..3 {
-            client.http_read(GRAPH).unwrap();
-            assert_eq!(client.host.settled, 0);
+        let mut follow =
+            Follow::of(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel");
+        for piece in [&b"lo\r\n6;x=y\r\n world\r"[..], b"\n0\r\nX-T: 1\r\n"] {
+            follow = follow.feed(piece);
+            assert!(matches!(follow, Follow::Chunked(_)));
         }
-        client.http_read(GRAPH).unwrap();
-        assert_eq!(client.host.settled, 1);
+
+        assert!(matches!(follow.feed(b"\r\n"), Follow::Ended));
     }
 
+    /// An answer closing its connection or without framing is never
+    /// settled; octets past an answer's end put the connection out of step.
     #[test]
     fn an_answer_whose_end_cannot_be_told_is_never_settled() {
         let closing = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
         let unframed = b"HTTP/1.1 200 OK\r\n\r\n{}";
-        for answer in [&closing[..], &unframed[..]] {
-            let mut client = Client::new(Scripted::new(&[answer], "2026-10-11T08:00:00Z"));
-            client.http_write(GRAPH, GRAPH_GET).unwrap();
-            client.http_read(GRAPH).unwrap();
-            assert_eq!(client.host.settled, 0);
-        }
+        let excess = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}HTTP/1.1";
 
-        // NOTE: bytes past the end put the connection out of step.
-        let mut excess = Client::new(Scripted::new(
-            &[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}HTTP/1.1"],
-            "2026-10-11T08:00:00Z",
-        ));
-        excess.http_write(GRAPH, GRAPH_GET).unwrap();
-        excess.http_read(GRAPH).unwrap();
-        assert_eq!(excess.host.settled, 0);
-        assert_eq!(excess.host.resets, 1);
+        assert!(matches!(Follow::of(closing), Follow::Unknown));
+        assert!(matches!(Follow::of(unframed), Follow::Unknown));
+        assert!(matches!(Follow::of(excess), Follow::Excess));
     }
 
+    /// A 503 handed back past [`MAX_RETRIES`] is still followed to its end
+    /// and settled.
     #[test]
     fn a_throttled_answer_given_up_on_is_settled() {
-        let refused = answer("503 Service Unavailable", b"");
-        let answers: Vec<&[u8]> = vec![&refused; MAX_RETRIES as usize + 1];
-        let mut client = Client::new(Scripted::new(&answers, "2026-10-11T08:00:00Z"));
-        client.http_write(GRAPH, GRAPH_GET).unwrap();
-        assert_eq!(client.http_read(GRAPH).unwrap(), refused);
-        assert_eq!(client.host.settled, 1);
+        let unavailable = answer("503 Service Unavailable", b"");
+        let refused = refusal(&unavailable, "2026-10-11T08:00:00Z");
+        let now = "2026-10-11T08:00:00Z".parse().unwrap();
+
+        let given_up = verdict(
+            &refused,
+            GRAPH_GET,
+            false,
+            MAX_RETRIES,
+            Duration::ZERO,
+            now,
+            1.0,
+        );
+
+        assert_eq!(given_up, Verdict::Hand(Handed::GivenUp));
+        assert!(matches!(Follow::of(&unavailable), Follow::Ended));
     }
 
-    /// A stop during a Gmail pacing wait fails before the request, which
-    /// is not told sent even after an answered one.
+    /// A stop during the Gmail pacing wait forgets the exchange, so the
+    /// paced request is never told sent, even after an answered one.
     #[test]
     fn a_stop_cuts_a_pacing_wait_short_unsent() {
-        let key = "test-pacing-stopped";
-        let served = answer("200 OK", b"{}");
-        let mut client = Client::new(Scripted::new(&[&served], "2026-10-11T08:00:00Z"));
-        client.http_write(URL, REQUEST).unwrap();
-        client.http_read(URL).unwrap();
-        assert!(client.sent());
+        let mut exchange = exchange(REQUEST, false, false);
+        assert!(exchange.sent());
 
-        client.pace_gmail(key, GMAIL_UNITS_PER_MINUTE).unwrap();
-        client.host.stops = true;
-        assert!(client.pace_gmail(key, GMAIL_UNITS_PER_MINUTE).is_err());
-        assert!(!client.sent(), "the paced request never went");
-        assert_eq!(client.host.writes, [REQUEST]);
+        exchange.abandon();
+
+        assert!(!exchange.sent());
+        assert!(exchange.write(URL, REQUEST), "the next write begins anew");
     }
 
     #[test]

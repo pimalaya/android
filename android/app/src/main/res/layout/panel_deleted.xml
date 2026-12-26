@@ -23,7 +23,6 @@
             android:id="@+id/deleted_bar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="@color/surface"
             android:gravity="center_vertical"
             android:minHeight="@dimen/app_bar_height"
             android:orientation="horizontal"
@@ -34,7 +33,7 @@
                 android:id="@+id/deleted_back"
                 android:layout_width="@dimen/app_bar_button"
                 android:layout_height="@dimen/app_bar_button"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/deleted_close"
                 android:src="@drawable/ic_close"
                 android:tint="?android:attr/textColorPrimary" />
@@ -48,7 +47,7 @@
                 android:paddingEnd="@dimen/app_bar_title_padding"
                 android:singleLine="true"
                 android:text="@string/deleted_title"
-                android:textAppearance="@android:style/TextAppearance.DeviceDefault.Widget.ActionBar.Title"
+                android:textAppearance="@style/Title.Bar"
                 android:textColor="?android:attr/textColorPrimary" />
 
         </LinearLayout>
@@ -77,7 +76,7 @@
                 android:layout_height="wrap_content"
                 android:text="@string/deleted_free"
                 android:textAllCaps="false"
-                android:textColor="?android:attr/colorAccent" />
+                android:textColor="@color/accent_ink" />
 
         </LinearLayout>
 

@@ -1254,15 +1254,15 @@ public final class ContactEngine extends PimdirEngine {
             if (!isPreconditionFailure(failure)) {
                 throw failure;
             }
-            if (!listingUnchanged(url, handle, ifMatch)) {
+            if (!stillAtBase(transport, url, handle, ifMatch)) {
                 if (account.info().accountLevel()) {
                     refused.add(handle);
                 }
                 return result(handle, false, null, null);
             }
 
-            // NOTE: the enumerate moments ago proves the remote unchanged,
-            // so the unguarded write carries the same guarantee.
+            // NOTE: the card read again just now stands at the revision the
+            // server refused, so it is its ETag that never matches.
             Log.w(
                     "pimalaya",
                     "retrying push unguarded, If-Match rejected but listing "
@@ -1340,7 +1340,7 @@ public final class ContactEngine extends PimdirEngine {
                 // NOTE: already deleted upstream; the removal converged.
             } else if (!isPreconditionFailure(failure)) {
                 throw failure;
-            } else if (!listingUnchanged(url, handle, ifMatch)) {
+            } else if (!stillAtBase(transport, url, handle, ifMatch)) {
                 return result(handle, false, null, null);
             } else {
                 Log.w(
@@ -1548,6 +1548,19 @@ public final class ContactEngine extends PimdirEngine {
                 new BooksUpdate(id, List.of(bookId(url)), books(elsewhere, "leaving", List.of())));
         joined.add(url);
         return result(handle, true, id, updated.etag());
+    }
+
+    /**
+     * Whether a card refused at {@code ifMatch} still stands there, read
+     * again: the listing is as old as the pass, and an edit made elsewhere
+     * since it is what the server refuses to lose.
+     */
+    private boolean stillAtBase(Transport transport, String url, String handle, String ifMatch) {
+        if (!listingUnchanged(url, handle, ifMatch)) {
+            return false;
+        }
+        List<Card> read = clients.contact().multigetCards(transport, account, url, List.of(handle));
+        return !read.isEmpty() && ifMatch.equals(read.get(0).etag());
     }
 
     /** Whether the last enumerate proves the handle unchanged at the base. */

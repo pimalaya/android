@@ -18,7 +18,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
-        android:paddingStart="14dp">
+        android:paddingStart="@dimen/row_gutter">
 
         <include layout="@layout/avatar_slot" />
 
@@ -92,7 +92,7 @@
                     android:paddingBottom="3dp"
                     android:textColor="@color/accent_ink"
                     android:textSize="13sp"
-                    android:textStyle="bold"
+                    android:fontFamily="sans-serif-medium"
                     android:visibility="gone" />
 
             </LinearLayout>

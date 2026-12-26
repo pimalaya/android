@@ -37,9 +37,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:singleLine="true"
-                android:textColor="?android:attr/textColorPrimary"
-                android:textSize="22sp"
-                android:textStyle="bold" />
+                android:textAppearance="@style/Title.Sheet" />
 
             <TextView
                 android:id="@+id/header_meta"

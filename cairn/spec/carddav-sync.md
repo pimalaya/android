@@ -166,7 +166,7 @@ A card whose bytes are not UTF-8 (a Latin-1 vCard 2.1) SHALL be stored as its se
 - THEN the save is refused, and neither card is updated nor removed
 
 ### Requirement: A contact push refused as it stands is held
-A contact push the server refuses as it stands SHALL be answered refused with the server's reason, held by the engine on its binding and reported every sync, as a mail push is (offline-store, "A change refused as it stands is held"), and the book's other changes SHALL be pushed. The bridge SHALL read the refusal off the answer: a CardDAV status naming the request (400 to 499 but 401, 407, 408, 409, 412, 423, 425 and 429) whose body names no exceeded quota, a People answer of such a status naming no rate limit nor quota, a Graph one naming neither `ErrorQuotaExceeded` nor a rate, inside a `$batch` as alone, and a JMAP `ContactCard/set` error naming the change (`forbidden`, `invalidProperties`, `invalidPatch`, `blobNotFound`, `tooLarge`, `singleton`), never `notFound`, `overQuota` nor `rateLimit`. A card gone (404) SHALL stay gone first, a removal converging on it, and a 412 SHALL stay the stale guard, retried unguarded when the listing proves the card unchanged and else rejected. A People batch create or delete refused whole still fails the round: no one card can be told from the others.
+A contact push the server refuses as it stands SHALL be answered refused with the server's reason, held by the engine on its binding and reported every sync, as a mail push is (offline-store, "A change refused as it stands is held"), and the book's other changes SHALL be pushed. The bridge SHALL read the refusal off the answer: a CardDAV status naming the request (400 to 499 but 401, 407, 408, 409, 412, 423, 425 and 429) whose body names no exceeded quota, a People answer of such a status naming no rate limit nor quota, a Graph one naming neither `ErrorQuotaExceeded` nor a rate, inside a `$batch` as alone, and a JMAP `ContactCard/set` error naming the change (`forbidden`, `invalidProperties`, `invalidPatch`, `blobNotFound`, `tooLarge`, `singleton`), never `notFound`, `overQuota` nor `rateLimit`. A card gone (404) SHALL stay gone first, a removal converging on it, and a 412 SHALL stay the stale guard, retried unguarded when the listing shows the card unchanged and the card, read again, still stands at the revision refused (an edit made elsewhere may be younger than the listing), and else rejected. A People batch create or delete refused whole still fails the round: no one card can be told from the others.
 
 #### Scenario: One card of three refused
 - GIVEN three cards edited on the phone in a CardDAV book, the server answering one update 415
@@ -174,7 +174,7 @@ A contact push the server refuses as it stands SHALL be answered refused with th
 - THEN the other two land, the refused one is recorded on its binding and reported, and the next sync asks the server nothing for it
 
 ### Requirement: A DAV listing is bounded
-A `sync-collection` drain SHALL follow the token of each truncated page (a `507` row, RFC 6578 section 3.6), 32 rounds at most, and SHALL stop on a truncated page naming no new token or on its last round. The listing so cut SHALL answer incomplete, its token the last one known, so the engine retires no member it did not list; the next sync lists again from that token.
+A `sync-collection` drain SHALL follow the token of each truncated page (a `507` row, RFC 6578 section 3.6), 32 rounds at most, and SHALL stop on a truncated page naming no new token or on its last round. The listing so cut SHALL answer incomplete, its token the last one known, so the engine retires no member it did not list; the next sync lists again from that token. The last page naming a member SHALL say where it stands: one removed, then written again before the next page, is changed.
 
 #### Scenario: A server cutting every answer short
 - GIVEN a CardDAV server answering every `sync-collection` truncated with no token
@@ -182,9 +182,9 @@ A `sync-collection` drain SHALL follow the token of each truncated page (a `507`
 - THEN one REPORT is sent, the round answers incomplete, and no card is retired
 
 ### Requirement: A DAV listing holding a refused member is incomplete
-A `sync-collection` drain, or its `PROPFIND` fallback, of a calendar or an address book SHALL keep every member row the server answered with an error other than 404 and 507 (a 403, a 5xx; io-webdav's `unreadable`), and a round holding one SHALL answer incomplete, so the engine retires no member: the refused member is neither changed nor removed.
+A `sync-collection` drain, or its `PROPFIND` fallback, of a calendar or an address book SHALL keep every member row the server answered with an error other than 404 and 507 (a 403, a 5xx; io-webdav's `unreadable`), and a round holding one SHALL answer incomplete, so the engine retires no member: the refused member is neither changed nor removed. Such a round SHALL state no token, the server's being past the change of the member it refused, so the next sync lists from the one the phone holds.
 
 #### Scenario: A member the server refuses to show
 - GIVEN a CardDAV server whose initial `sync-collection` lists one card and answers a second one `403`
 - WHEN an initial sync runs
-- THEN the listed card lands, the round answers incomplete, and the refused card, held from an earlier sync, is not retired
+- THEN the listed card lands, the round answers incomplete, the refused card, held from an earlier sync, is not retired, and the next sync asks for it again

@@ -12,7 +12,7 @@ import java.util.function.IntConsumer;
 import org.pimalaya.R;
 
 /**
- * A filter chip: a tonal pill naming what it keeps, accent-filled while on.
+ * A filter chip: a white tag naming what it keeps, on the ink's grey while on.
  *
  * <p>Hand-built on a TextView: the platform has no chip.
  */
@@ -114,9 +114,8 @@ public final class Chips {
      */
     public static void draw(Host host, TextView chip, int icon, boolean on) {
         chip.setSelected(on);
-        chip.setBackgroundResource(on ? R.drawable.button_pill : R.drawable.button_tonal);
-        int color =
-                on ? host.accentContrast() : host.ui.resolveColor(android.R.attr.textColorPrimary);
+        chip.setBackgroundResource(on ? R.drawable.chip_on : R.drawable.chip);
+        int color = host.ui.resolveColor(android.R.attr.textColorPrimary);
         chip.setTextColor(color);
         if (!on && icon == 0) {
             chip.setCompoundDrawablesRelative(null, null, null, null);

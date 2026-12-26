@@ -11,6 +11,7 @@ import java.util.List;
 import org.pimalaya.R;
 import org.pimalaya.calendar.WeekStart;
 import org.pimalaya.sync.BackgroundCheck;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.Panels;
 import org.pimalaya.ui.RecentsSnapshot;
@@ -132,9 +133,7 @@ public final class AppSettings {
         label.setText(text);
         label.setTextColor(host.resolveColor(android.R.attr.textColorSecondary));
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        label.setTypeface(null, android.graphics.Typeface.BOLD);
-        label.setAllCaps(true);
-        label.setLetterSpacing(0.02f);
+        label.setTypeface(Faces.MEDIUM);
         int gutter = host.getResources().getDimensionPixelSize(R.dimen.card_gutter);
         LinearLayout.LayoutParams params =
                 new LinearLayout.LayoutParams(

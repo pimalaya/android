@@ -61,7 +61,7 @@ public final class MarkdownField extends EditText {
                 context.obtainStyledAttributes(new int[] {android.R.attr.textColorSecondary});
         secondary = colors.getColor(0, 0);
         colors.recycle();
-        faint = context.getColorStateList(R.color.faint).getDefaultColor();
+        faint = context.getColor(R.color.selection);
         margin = Math.round(28 * getResources().getDisplayMetrics().density);
 
         addTextChangedListener(

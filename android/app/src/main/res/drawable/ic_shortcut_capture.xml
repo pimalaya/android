@@ -4,7 +4,7 @@
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item>
         <shape android:shape="oval">
-            <solid android:color="#BF1E83" />
+            <solid android:color="#FAB8CC" />
             <size
                 android:width="48dp"
                 android:height="48dp" />
@@ -22,7 +22,7 @@
             android:viewportHeight="960">
             <group android:translateY="960">
                 <path
-                    android:fillColor="#FFFFFFFF"
+                    android:fillColor="#FF581D34"
                     android:pathData="M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z" />
             </group>
         </vector>

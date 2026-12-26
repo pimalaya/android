@@ -15,7 +15,7 @@ use jni::{
     sys::{jboolean, jint, jlong},
 };
 use serde::Serialize;
-use serde_json::to_string;
+use serde_json::{from_str, to_string};
 
 use crate::{
     error::BridgeError,
@@ -315,7 +315,7 @@ pub extern "system" fn Java_org_pimalaya_client_Native_pimdirIndexMailHits<'loca
     env.with_env(|env| -> Result<JObject<'local>, Error> {
         let query = read_string(env, &query);
         let scope = read_string(env, &scope);
-        let found = serde_json::from_str::<MailScope>(&scope)
+        let found = from_str::<MailScope>(&scope)
             .map_err(|err| BridgeError::from(format!("Unreadable mail scope: {err}")))
             .and_then(|scope| {
                 let mut sql = HostSql(JniHost::offline(env, &index));

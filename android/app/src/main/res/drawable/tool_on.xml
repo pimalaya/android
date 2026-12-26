@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Behind the glyph of a toolbox's mode that is on: the grey of what is
+     picked, inside the box's hairline. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/selection" />
+    <corners android:radius="11dp" />
+</shape>

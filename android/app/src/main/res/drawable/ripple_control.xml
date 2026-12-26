@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A bare icon button: no ground, a ripple bounded to the controls' corner.
+     Unlike the borderless one, it is drawn by the view itself instead of
+     projected into the nearest background ancestor, so it stays above
+     overlapping siblings. -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="?android:attr/colorControlHighlight">
+    <item android:id="@android:id/mask">
+        <shape>
+            <solid android:color="@android:color/white" />
+            <corners android:radius="@dimen/control_radius" />
+        </shape>
+    </item>
+</ripple>

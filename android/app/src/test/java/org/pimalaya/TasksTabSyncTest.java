@@ -19,13 +19,16 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.pimalaya.account.AccountCredential;
 import org.pimalaya.account.PimDomain;
+import org.pimalaya.account.SecureStore;
 import org.pimalaya.calendar.CalendarEngine;
 import org.pimalaya.calendar.CalendarParts;
 import org.pimalaya.calendar.EventStore;
 import org.pimalaya.calendar.RemoteAccount;
 import org.pimalaya.client.Account;
 import org.pimalaya.client.AccountClient;
+import org.pimalaya.client.Addressbook;
 import org.pimalaya.client.Calendar;
 import org.pimalaya.client.CalendarClient;
 import org.pimalaya.client.Clients;
@@ -46,6 +49,7 @@ import org.pimalaya.task.TasksList;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.shadows.ShadowLog;
 
 import java.lang.reflect.Field;
@@ -55,32 +59,42 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** The Tasks tab around a calendar pass: its pull, and its rows after one. */
 @RunWith(RobolectricTestRunner.class)
 public class TasksTabSyncTest {
     private static final String EMAIL = "jane@gmail.com";
     private static final String LIST = "google://" + EMAIL + "/tasks/list-1";
+    private static final String ANN = "ann@example.org";
 
-    /** The app's screen, its syncs counted rather than run. */
-    public static class TasksHost extends MainActivity {
-        int calendarPulls;
-        int otherPulls;
+    /** An account's servers, each listing nothing and counting its listings. */
+    private static final class Listings {
+        final AtomicInteger calendars = new AtomicInteger();
+        final AtomicInteger addressbooks = new AtomicInteger();
 
-        @Override
-        void syncCalendars() {
-            calendarPulls++;
-        }
-
-        @Override
-        void syncContacts() {
-            otherPulls++;
-        }
-
-        @Override
-        void syncAll() {
-            otherPulls++;
-        }
+        /** The bridge client the activity syncs through. */
+        final Clients clients =
+                new Clients(
+                        new AccountClient(),
+                        new ContactClient() {
+                            @Override
+                            public List<Addressbook> listAddressbooks(
+                                    Transport transport, Account account) {
+                                addressbooks.incrementAndGet();
+                                return List.of();
+                            }
+                        },
+                        new CalendarClient() {
+                            @Override
+                            public List<Calendar> listCalendars(
+                                    Transport transport, Account account) {
+                                calendars.incrementAndGet();
+                                return List.of();
+                            }
+                        },
+                        new MailClient(),
+                        new OfflineClient());
     }
 
     /** One Google task list, filing each create under an id of its own. */
@@ -132,7 +146,20 @@ public class TasksTabSyncTest {
 
     @Test
     public void pullingTheTasksListSyncsTheCalendars() throws Exception {
-        TasksHost host = Robolectric.buildActivity(TasksHost.class).create().get();
+        // NOTE: the activity's bridge client swapped before it is created,
+        // so its real sync reaches the fake servers.
+        Listings listings = new Listings();
+        ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class);
+        Field clients = MainActivity.class.getDeclaredField("clients");
+        clients.setAccessible(true);
+        clients.set(controller.get(), listings.clients);
+        MainActivity host = controller.create().get();
+        SecureStore accounts = new SecureStore(context);
+        for (PimDomain domain : List.of(PimDomain.CALENDAR, PimDomain.CONTACTS)) {
+            accounts.connect(
+                    ANN, domain, "https://dav.example.org/", null,
+                    AccountCredential.password(ANN, "secret"));
+        }
 
         ViewParent parent = host.findViewById(R.id.tasks_list).getParent();
         assertTrue(
@@ -144,15 +171,16 @@ public class TasksTabSyncTest {
         Field listener = SwipeRefreshLayout.class.getDeclaredField("mListener");
         listener.setAccessible(true);
         ((SwipeRefreshLayout.OnRefreshListener) listener.get(refresh)).onRefresh();
-
-        assertEquals("the pull syncs the calendars", 1, host.calendarPulls);
-        assertEquals("and nothing else", 0, host.otherPulls);
         assertFalse("its spinner leaves the wait to the dock", refresh.isRefreshing());
+        settle(host);
+
+        assertEquals("the pull syncs the calendars", 1, listings.calendars.get());
+        assertEquals("and nothing else", 0, listings.addressbooks.get());
     }
 
     @Test
     public void aTaskTickedAfterThePassFilingItIsDone() throws Exception {
-        TasksHost host = Robolectric.buildActivity(TasksHost.class).create().get();
+        MainActivity host = Robolectric.buildActivity(MainActivity.class).create().get();
         PimdirDb pimdir = App.of(context).pimdir();
         Google google = new Google();
         Clients clients =
@@ -194,7 +222,7 @@ public class TasksTabSyncTest {
 
     @Test
     public void aTapOnTheDiscMarksTheTaskDone() throws Exception {
-        TasksHost host = Robolectric.buildActivity(TasksHost.class).create().get();
+        MainActivity host = Robolectric.buildActivity(MainActivity.class).create().get();
         PimdirDb pimdir = App.of(context).pimdir();
         Clients clients =
                 new Clients(
@@ -230,12 +258,12 @@ public class TasksTabSyncTest {
     }
 
     /** Taps the avatar disc of the one task row the Tasks list shows. */
-    private static void tapDisc(TasksHost host) {
+    private static void tapDisc(MainActivity host) {
         row(host).findViewById(R.id.avatar_slot).performClick();
     }
 
     /** The one task row the Tasks list shows. */
-    private static View row(TasksHost host) {
+    private static View row(MainActivity host) {
         ListView list = host.findViewById(R.id.tasks_list);
         ListAdapter adapter = list.getAdapter();
         List<View> rows = new ArrayList<>();
@@ -253,7 +281,7 @@ public class TasksTabSyncTest {
      * Lets the tab's reads, the app's writes and what they post on the main
      * thread run out, a few rounds as each may start another.
      */
-    private static void settle(TasksHost host) throws Exception {
+    private static void settle(MainActivity host) throws Exception {
         Field field = TasksList.class.getDeclaredField("reads");
         field.setAccessible(true);
         ExecutorService reads = (ExecutorService) field.get(host.tasksList);

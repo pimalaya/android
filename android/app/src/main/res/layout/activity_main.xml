@@ -58,20 +58,20 @@
             android:layout_width="40dp"
             android:layout_height="40dp"
             android:layout_margin="4dp"
-            android:background="@drawable/button_tonal"
+            android:background="@drawable/ripple_control"
             android:contentDescription="@string/accounts_open"
             android:src="@drawable/ic_menu"
             android:tint="?android:attr/textColorPrimary"
             android:visibility="gone" />
 
-        <!-- A selection, of contacts, mail or tasks: cancel it, a round
-             tonal button as the other leading ones. -->
+        <!-- A selection, of contacts, mail or tasks: cancel it, as bare as
+             the other leading buttons. -->
         <ImageButton
             android:id="@+id/selection_close"
             android:layout_width="40dp"
             android:layout_height="40dp"
             android:layout_margin="4dp"
-            android:background="@drawable/button_tonal"
+            android:background="@drawable/ripple_control"
             android:contentDescription="@string/cancel_selection"
             android:src="@drawable/ic_close"
             android:tint="?android:attr/textColorPrimary"
@@ -89,11 +89,11 @@
             android:maxLines="1"
             android:paddingStart="@dimen/app_bar_title_padding"
             android:paddingEnd="@dimen/app_bar_title_padding"
-            android:textAppearance="@android:style/TextAppearance.DeviceDefault.Widget.ActionBar.Title"
+            android:textAppearance="@style/Title.Bar"
             android:textColor="?android:attr/textColorPrimary" />
 
         <!-- Every group of actions at the bar's end is a toolbox, the
-             reader's tonal pill (ToolGroup), whatever the screen; it
+             reader's (ToolGroup), whatever the screen; it
              folds away while none of its buttons shows. -->
 
         <!-- Contacts: the next-birthday dialog, the duplicate remover,
@@ -111,7 +111,7 @@
                 android:id="@+id/contacts_birthdays"
                 android:layout_width="@dimen/app_bar_tool_width"
                 android:layout_height="@dimen/app_bar_tool_height"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/birthdays_title"
                 android:src="@drawable/ic_birthday"
                 android:tint="?android:attr/textColorPrimary"
@@ -121,7 +121,7 @@
                 android:id="@+id/contacts_duplicates"
                 android:layout_width="@dimen/app_bar_tool_width"
                 android:layout_height="@dimen/app_bar_tool_height"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/dup_find"
                 android:src="@drawable/ic_find_duplicates"
                 android:tint="?android:attr/textColorPrimary"
@@ -131,7 +131,7 @@
                 android:id="@+id/contacts_transfer"
                 android:layout_width="@dimen/app_bar_tool_width"
                 android:layout_height="@dimen/app_bar_tool_height"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/contacts_transfer"
                 android:src="@drawable/ic_import_export"
                 android:tint="?android:attr/textColorPrimary"
@@ -154,7 +154,7 @@
                 android:id="@+id/tasks_clarify"
                 android:layout_width="@dimen/app_bar_tool_width"
                 android:layout_height="@dimen/app_bar_tool_height"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/task_clarify"
                 android:src="@drawable/ic_task_clarify"
                 android:tint="?android:attr/textColorPrimary"
@@ -164,7 +164,7 @@
                 android:id="@+id/tasks_review"
                 android:layout_width="@dimen/app_bar_tool_width"
                 android:layout_height="@dimen/app_bar_tool_height"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/task_review"
                 android:src="@drawable/ic_task_review"
                 android:tint="?android:attr/textColorPrimary"
@@ -173,13 +173,13 @@
         </org.pimalaya.ui.ToolGroup>
 
         <!-- Calendar: the agenda's two modes, the list and the week, the
-             one on drawn on the nav indicator by CalendarList. -->
+             one on drawn on the grey of what is picked by CalendarList. -->
         <LinearLayout
             android:id="@+id/calendar_modes"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="@dimen/app_bar_toggle_margin"
-            android:background="@drawable/button_tonal"
+            android:background="@drawable/control_box"
             android:orientation="horizontal"
             android:padding="@dimen/app_bar_toggle_padding"
             android:visibility="gone">
@@ -188,7 +188,7 @@
                 android:id="@+id/calendar_mode_list"
                 android:layout_width="@dimen/app_bar_toggle_width"
                 android:layout_height="@dimen/app_bar_toggle_height"
-                android:background="@drawable/nav_indicator"
+                android:background="@drawable/tool_on"
                 android:contentDescription="@string/calendar_mode_list"
                 android:src="@drawable/ic_view_agenda" />
 
@@ -196,22 +196,21 @@
                 android:id="@+id/calendar_mode_week"
                 android:layout_width="@dimen/app_bar_toggle_width"
                 android:layout_height="@dimen/app_bar_toggle_height"
-                android:layout_marginStart="@dimen/app_bar_toggle_padding"
-                android:background="@drawable/ripple_circle"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/calendar_mode_week"
                 android:src="@drawable/ic_calendar_view_week" />
 
         </LinearLayout>
 
         <!-- Every list screen's two-axis filter, last so it sits at the
-             same spot whatever the domain. Tinted with the accent while
+             same spot whatever the domain. Tinted with the accent's mark while
              it hides anything, so a narrowed list never looks like an
              empty one. -->
         <ImageButton
             android:id="@+id/bar_filter"
             android:layout_width="@dimen/app_bar_button"
             android:layout_height="@dimen/app_bar_button"
-            android:background="@drawable/ripple_circle"
+            android:background="@drawable/ripple_control"
             android:contentDescription="@string/filter_title"
             android:src="@drawable/ic_filter_list"
             android:tint="?android:attr/textColorPrimary"
@@ -278,7 +277,7 @@
         android:id="@+id/sync_dock"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@color/surface"
+        android:background="@drawable/bottom_bar"
         android:clickable="true"
         android:contentDescription="@string/sync_dock_details"
         android:focusable="true"
@@ -307,7 +306,7 @@
                     android:layout_width="@dimen/spinner"
                     android:layout_height="@dimen/spinner"
                     android:importantForAccessibility="no"
-                    android:indeterminateTint="?android:attr/colorAccent" />
+                    android:indeterminateTint="@color/accent_mark" />
 
             </FrameLayout>
 
@@ -326,7 +325,7 @@
                     android:maxLines="1"
                     android:textColor="?android:attr/textColorPrimary"
                     android:textSize="14sp"
-                    android:textStyle="bold" />
+                    android:fontFamily="sans-serif-medium" />
 
                 <TextView
                     android:id="@+id/sync_dock_line"
@@ -374,23 +373,17 @@
             android:minHeight="3dp"
             android:progressDrawable="@drawable/sync_dock_bar" />
 
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:layout_gravity="bottom"
-            android:background="@color/divider_light" />
-
     </FrameLayout>
 
     <!-- The app's top-level navigation, on the four lists only: one
          item per tab, mail, contacts, calendars then files, the one on
-         screen on an accent pill (showDomainBar). It takes the bottom
-         system inset, so the lists above it need none. -->
+         screen on the grey of what is picked (showDomainBar). It takes the
+         bottom system inset, so the lists above it need none. -->
     <LinearLayout
         android:id="@+id/bottom_nav"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@color/surface"
+        android:background="@drawable/bottom_bar"
         android:orientation="horizontal">
 
         <LinearLayout
@@ -427,6 +420,7 @@
                     android:minWidth="16dp"
                     android:paddingStart="4dp"
                     android:paddingEnd="4dp"
+                    android:textColor="@color/on_accent"
                     android:textSize="10sp"
                     android:textStyle="bold"
                     android:visibility="gone" />
@@ -582,7 +576,7 @@
         android:id="@+id/selection_actions"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@color/surface"
+        android:background="@drawable/bottom_bar"
         android:orientation="horizontal"
         android:visibility="gone" />
 
@@ -615,7 +609,7 @@
                         android:id="@+id/contact_books"
                         android:layout_width="@dimen/app_bar_tool_width"
                         android:layout_height="@dimen/app_bar_tool_height"
-                        android:background="@drawable/ripple_circle"
+                        android:background="@drawable/ripple_control"
                         android:contentDescription="@string/manage_books_title"
                         android:src="@drawable/ic_account"
                         android:tint="?android:attr/textColorPrimary"
@@ -625,7 +619,7 @@
                         android:id="@+id/contact_add_field"
                         android:layout_width="@dimen/app_bar_tool_width"
                         android:layout_height="@dimen/app_bar_tool_height"
-                        android:background="@drawable/ripple_circle"
+                        android:background="@drawable/ripple_control"
                         android:contentDescription="@string/contact_add_field"
                         android:src="@drawable/ic_add_entry"
                         android:tint="?android:attr/textColorPrimary"
@@ -645,7 +639,8 @@
 
         <LinearLayout
             android:id="@+id/page_compose"
-            style="@style/Page">
+            style="@style/Page"
+            android:background="@color/surface">
 
             <LinearLayout
                 android:id="@+id/compose_bar"
@@ -653,21 +648,23 @@
 
                 <include layout="@layout/page_bar_lead" />
 
-                <!-- Send, an accent pill naming what it does. -->
+                <!-- Send, the page's main action, naming what it does. -->
                 <TextView
                     android:id="@+id/bar_send"
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
                     android:layout_marginEnd="4dp"
-                    android:background="@drawable/button_pill"
+                    android:background="@drawable/button_primary"
                     android:drawableStart="@drawable/ic_send"
                     android:drawablePadding="6dp"
+                    android:drawableTint="@color/on_accent"
                     android:gravity="center_vertical"
                     android:paddingStart="12dp"
                     android:paddingEnd="16dp"
                     android:text="@string/compose_send"
+                    android:textColor="@color/on_accent"
                     android:textSize="15sp"
-                    android:textStyle="bold" />
+                    android:fontFamily="sans-serif-medium" />
 
             </LinearLayout>
 
@@ -681,7 +678,8 @@
 
         <LinearLayout
             android:id="@+id/page_message"
-            style="@style/Page">
+            style="@style/Page"
+            android:background="@color/surface">
 
             <LinearLayout
                 android:id="@+id/message_bar"
@@ -694,35 +692,34 @@
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
                     android:layout_marginEnd="4dp"
-                    android:background="@drawable/button_tonal"
+                    android:background="@drawable/control_box"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingStart="2dp"
-                    android:paddingEnd="2dp">
+                    android:padding="@dimen/hairline">
 
                     <ImageButton
                         android:id="@+id/message_view_task"
-                        android:layout_width="38dp"
-                        android:layout_height="36dp"
-                        android:background="@drawable/ripple_circle"
+                        android:layout_width="@dimen/app_bar_tool_width"
+                        android:layout_height="@dimen/app_bar_tool_height"
+                        android:background="@drawable/ripple_control"
                         android:contentDescription="@string/task_add_from_mail"
                         android:src="@drawable/ic_component_todo"
                         android:tint="?android:attr/textColorPrimary" />
 
                     <ImageButton
                         android:id="@+id/message_view_copy"
-                        android:layout_width="38dp"
-                        android:layout_height="36dp"
-                        android:background="@drawable/ripple_circle"
+                        android:layout_width="@dimen/app_bar_tool_width"
+                        android:layout_height="@dimen/app_bar_tool_height"
+                        android:background="@drawable/ripple_control"
                         android:contentDescription="@string/message_copy"
                         android:src="@drawable/ic_content_copy"
                         android:tint="?android:attr/textColorPrimary" />
 
                     <ImageButton
                         android:id="@+id/message_view_flags"
-                        android:layout_width="38dp"
-                        android:layout_height="36dp"
-                        android:background="@drawable/ripple_circle"
+                        android:layout_width="@dimen/app_bar_tool_width"
+                        android:layout_height="@dimen/app_bar_tool_height"
+                        android:background="@drawable/ripple_control"
                         android:contentDescription="@string/message_flags"
                         android:src="@drawable/ic_flag"
                         android:tint="?android:attr/textColorPrimary" />
@@ -741,7 +738,7 @@
                 android:id="@+id/message_bottom"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="@color/surface"
+                android:background="@drawable/bottom_bar"
                 android:orientation="horizontal" />
 
         </LinearLayout>
@@ -764,7 +761,7 @@
                     android:layout_width="40dp"
                     android:layout_height="40dp"
                     android:layout_margin="4dp"
-                    android:background="@drawable/button_tonal"
+                    android:background="@drawable/button_outlined"
                     android:contentDescription="@string/event_delete"
                     android:src="@drawable/ic_delete_bar"
                     android:tint="?android:attr/textColorPrimary"
@@ -859,14 +856,23 @@
         android:clipChildren="false"
         android:clipToPadding="false">
 
-        <ImageButton
+        <Button
             android:id="@+id/fab"
-            android:layout_width="@dimen/fab"
+            android:layout_width="wrap_content"
             android:layout_height="@dimen/fab"
-            android:background="@drawable/fab_background"
-            android:contentDescription="@string/contacts_add"
+            android:background="@drawable/fab_extended"
+            android:drawablePadding="10dp"
             android:elevation="@dimen/fab_elevation"
-            android:src="@drawable/ic_add" />
+            android:fontFamily="sans-serif-medium"
+            android:gravity="center_vertical"
+            android:minWidth="@dimen/fab"
+            android:minHeight="0dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="20dp"
+            android:stateListAnimator="@null"
+            android:textAllCaps="false"
+            android:textColor="@color/on_accent"
+            android:textSize="15sp" />
 
         <ProgressBar
             android:id="@+id/fab_progress"
@@ -874,12 +880,12 @@
             android:layout_height="@dimen/spinner"
             android:layout_gravity="center"
             android:elevation="@dimen/fab_elevation"
-            android:indeterminateTint="?android:attr/colorAccent"
+            android:indeterminateTint="@color/on_accent"
             android:visibility="gone" />
 
     </FrameLayout>
 
-    <!-- The lists' add button: the FAB's disc stretched over a label,
+    <!-- The lists' add button: the save button's shape and label,
          which folds away while the list scrolls down (ListHeader). It
          sits above the bottom navigation the lists carry; the plain FAB
          above serves every other screen. -->
@@ -898,7 +904,7 @@
         android:minWidth="@dimen/fab"
         android:orientation="horizontal"
         android:paddingStart="16dp"
-        android:paddingEnd="16dp"
+        android:paddingEnd="20dp"
         android:visibility="gone">
 
         <ImageView
@@ -906,16 +912,18 @@
             android:layout_width="@dimen/item_icon"
             android:layout_height="@dimen/item_icon"
             android:contentDescription="@null"
-            android:src="@drawable/ic_add" />
+            android:src="@drawable/ic_add"
+            android:tint="@color/on_accent" />
 
         <TextView
             android:id="@+id/fab_extended_label"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
+            android:layout_marginStart="10dp"
             android:maxLines="1"
+            android:textColor="@color/on_accent"
             android:textSize="15sp"
-            android:textStyle="bold" />
+            android:fontFamily="sans-serif-medium" />
 
     </LinearLayout>
 
@@ -934,7 +942,7 @@
         android:elevation="16dp"
         android:orientation="vertical">
 
-        <!-- Title bar: the logo and the app's name, then a tonal cross closing the
+        <!-- Title bar: the logo and the app's name, then a cross closing the
              drawer, as tall as the app bar so their bottoms line up. -->
         <LinearLayout
             android:id="@+id/drawer_header"
@@ -959,15 +967,13 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:text="@string/app_name"
-                android:textColor="?android:attr/textColorPrimary"
-                android:textSize="24sp"
-                android:textStyle="bold" />
+                android:textAppearance="@style/Title.Page" />
 
             <ImageButton
                 android:id="@+id/drawer_close"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:background="@drawable/button_tonal"
+                android:background="@drawable/ripple_control"
                 android:contentDescription="@string/drawer_close"
                 android:src="@drawable/ic_close"
                 android:tint="?android:attr/textColorPrimary" />
@@ -1069,8 +1075,7 @@
 
                 <FrameLayout
                     android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:background="@drawable/drawer_tile">
+                    android:layout_height="30dp">
 
                     <ImageView
                         android:layout_width="18dp"
@@ -1114,8 +1119,7 @@
 
                 <FrameLayout
                     android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:background="@drawable/drawer_tile">
+                    android:layout_height="30dp">
 
                     <ImageView
                         android:layout_width="18dp"
@@ -1159,8 +1163,7 @@
 
                 <FrameLayout
                     android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:background="@drawable/drawer_tile">
+                    android:layout_height="30dp">
 
                     <ImageView
                         android:layout_width="18dp"
@@ -1204,8 +1207,7 @@
 
                 <FrameLayout
                     android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:background="@drawable/drawer_tile">
+                    android:layout_height="30dp">
 
                     <ImageView
                         android:layout_width="18dp"
@@ -1249,8 +1251,7 @@
 
                 <FrameLayout
                     android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:background="@drawable/drawer_tile">
+                    android:layout_height="30dp">
 
                     <ImageView
                         android:layout_width="18dp"

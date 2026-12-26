@@ -834,7 +834,7 @@ public final class FilesList implements SelectionBar.Owner {
             TextView kind = view.findViewById(R.id.event_kind);
             TextView origin = view.findViewById(R.id.event_origin);
             if (row.file == null) {
-                AvatarSlot.bind(host, view, "", row.collection.id, null, false, false);
+                AvatarSlot.bind(host, view, "", row.collection.id, null, false);
                 summary.setText(R.string.files_folder_empty);
                 start.setText("");
                 kind.setText("");
@@ -843,14 +843,14 @@ public final class FilesList implements SelectionBar.Owner {
             }
 
             String name = fileActions.label(row.file);
+            boolean picked = selected.containsKey(keyOf(row));
             AvatarSlot.bind(
                     host,
                     view,
                     Avatar.letter(name),
                     row.file.linkId,
                     null,
-                    selected.containsKey(keyOf(row)),
-                    false);
+                    picked);
             summary.setText(name);
             start.setText(size(row.file.size));
             String type =

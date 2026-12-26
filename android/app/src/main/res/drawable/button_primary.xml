@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The main action: a ripple over the accent, its words in on_accent. -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="?android:attr/colorControlHighlight">
+    <item>
+        <shape>
+            <solid android:color="@color/accent" />
+            <corners android:radius="@dimen/control_radius" />
+        </shape>
+    </item>
+</ripple>

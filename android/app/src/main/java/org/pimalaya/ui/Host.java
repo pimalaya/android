@@ -115,17 +115,11 @@ public abstract class Host extends Activity {
     public abstract void reloadHome();
 
     /**
-     * A deep plum or white, whichever contrasts more with the accent.
-     *
-     * <p>By WCAG: above a relative luminance of 0.179 a dark tone contrasts
-     * more than white does, so the light theme's magenta takes white and the
-     * dark theme's pastel the plum.
+     * What is written on the accent, in either theme: a deep plum of its hue,
+     * never white.
      */
     public int accentContrast() {
-        int accent = resolveColor(android.R.attr.colorAccent);
-        return android.graphics.Color.luminance(accent) > 0.179f
-                ? getColor(org.pimalaya.R.color.on_accent_dark)
-                : android.graphics.Color.WHITE;
+        return getColor(org.pimalaya.R.color.on_accent);
     }
 
     /** Resolves a theme colour attribute to an ARGB int. */
@@ -181,7 +175,7 @@ public abstract class Host extends Activity {
      * acknowledged.
      */
     public void showError(Exception error, int fallback) {
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(this, org.pimalaya.R.style.AppNotice)
                 .setTitle(R.string.error_title)
                 .setMessage(message(error, fallback))
                 .setPositiveButton(android.R.string.ok, null)

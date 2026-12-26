@@ -1,7 +1,6 @@
 package org.pimalaya.task;
 
 import android.content.res.ColorStateList;
-import android.graphics.Typeface;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -12,6 +11,7 @@ import android.widget.TextView;
 import org.pimalaya.R;
 import org.pimalaya.client.Task;
 import org.pimalaya.ui.Dates;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.Panels;
 
@@ -49,7 +49,6 @@ public final class WeeklyReview {
         this.openCalendar = openCalendar;
         this.steps = host.findViewById(R.id.review_steps);
         TextView finish = host.findViewById(R.id.review_finish);
-        finish.setTextColor(host.accentContrast());
         finish.setOnClickListener(view -> finish());
     }
 
@@ -129,7 +128,7 @@ public final class WeeklyReview {
     }
 
     /**
-     * One step: its number in a ring, or a check on an accent disc once done,
+     * One step: its number in a ring, or a check on a green wash once done,
      * its title and its count, and a chevron while it is left to do.
      */
     private void step(Step step, int title, String line, Runnable open) {
@@ -140,15 +139,15 @@ public final class WeeklyReview {
         if (done) {
             ImageView check = new ImageView(host);
             check.setImageResource(R.drawable.ic_check);
-            check.setImageTintList(ColorStateList.valueOf(host.accentContrast()));
+            check.setImageTintList(ColorStateList.valueOf(host.getColor(R.color.ok)));
             check.setBackgroundResource(R.drawable.review_step_done);
-            check.setPadding(host.dp(5), host.dp(5), host.dp(5), host.dp(5));
+            check.setPadding(host.dp(4), host.dp(4), host.dp(4), host.dp(4));
             mark = check;
         } else {
             TextView number = new TextView(host);
             number.setText(String.valueOf(step.ordinal() + 1));
             number.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            number.setTypeface(null, Typeface.BOLD);
+            number.setTypeface(Faces.MEDIUM);
             number.setTextColor(host.resolveColor(android.R.attr.textColorSecondary));
             number.setGravity(Gravity.CENTER);
             number.setBackgroundResource(R.drawable.review_step);

@@ -2,7 +2,6 @@ package org.pimalaya.ui;
 
 import android.app.Activity;
 import android.content.res.ColorStateList;
-import android.graphics.Typeface;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -25,9 +24,6 @@ public final class Sections {
     private final LinearLayout container;
     private final Ui ui;
 
-    /** The accent the headers are drawn in, also used by the callers. */
-    public final int accentColor;
-
     private final int labelColor;
     private final int dividerColor;
 
@@ -36,7 +32,6 @@ public final class Sections {
         this.activity = activity;
         this.container = container;
         this.ui = new Ui(activity);
-        this.accentColor = ui.resolveColor(android.R.attr.colorAccent);
         this.labelColor = ui.resolveColor(android.R.attr.textColorSecondary);
         this.dividerColor = activity.getColor(R.color.divider_light);
     }
@@ -100,9 +95,7 @@ public final class Sections {
         label.setText(title);
         label.setTextColor(labelColor);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        label.setTypeface(null, Typeface.BOLD);
-        label.setAllCaps(true);
-        label.setLetterSpacing(0.02f);
+        label.setTypeface(Faces.MEDIUM);
         LinearLayout.LayoutParams labelParams =
                 new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         labelParams.setMarginStart(ui.dp(8));

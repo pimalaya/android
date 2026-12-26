@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An important message's star, filled in its own yellow and edged with
+     star_line, which only shows by day. Material Symbols Outlined, filled
+     (Apache-2.0); never tinted. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="960"
+    android:viewportHeight="960">
+    <group android:translateY="960">
+        <path
+            android:fillColor="@color/star"
+            android:pathData="m233-120 65-281L80-590l288-25 112-265 112 265 288 25-218 189 65 281-247-149-247 149Z"
+            android:strokeWidth="70"
+            android:strokeColor="@color/star_line"
+            android:strokeLineJoin="round" />
+    </group>
+</vector>

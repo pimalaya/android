@@ -28,6 +28,7 @@ import org.pimalaya.pimdir.PimdirSummary;
 import org.pimalaya.pimdir.Stager;
 import org.pimalaya.sync.SyncPasses;
 import org.pimalaya.ui.Dates;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.Panels;
 
@@ -491,7 +492,7 @@ public final class DeletedItemsPage {
                 TextView more =
                         convertView instanceof TextView ? (TextView) convertView : line(15, true);
                 more.setText(R.string.deleted_more);
-                more.setTextColor(host.resolveColor(android.R.attr.colorAccent));
+                more.setTextColor(host.getColor(R.color.accent_ink));
                 more.setPadding(host.dp(16), host.dp(16), host.dp(16), host.dp(16));
                 return more;
             }
@@ -508,11 +509,10 @@ public final class DeletedItemsPage {
             TextView state = (TextView) view.getChildAt(3);
             state.setText(status(row));
             state.setTextColor(
-                    host.resolveColor(
-                            row.waiting()
-                                    ? android.R.attr.colorAccent
-                                    : android.R.attr.textColorSecondary));
-            view.setAlpha(row.waiting() ? 0.7f : 1f);
+                    host.getColor(row.waiting() ? R.color.accent_ink : R.color.ink_secondary));
+            // NOTE: what waits for the server is no longer the phone's to act
+            // on, so its name steps back.
+            ((TextView) view.getChildAt(0)).setTextColor(Faces.ink(host, row.waiting()));
             return view;
         }
 

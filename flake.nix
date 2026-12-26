@@ -375,7 +375,8 @@
         # crate leaves out: the Rust and Java tests read it from
         # PIMALAYA_IO_PIMDIR_SPEC (rust/src/offline.rs, PimdirVectors.java).
         # Pinned to the tag of the version rust/Cargo.lock locks; bump both
-        # together, the shell warns while they differ.
+        # together, the shell warns while they differ. A git pin counts for
+        # the version it states.
         ioPimdirVersion = "1.0.0";
         ioPimdirSpec =
           pkgs.fetchFromGitHub {
@@ -390,7 +391,7 @@
             blocks = builtins.filter builtins.isString (
               builtins.split "\n\n" (builtins.readFile ./rust/Cargo.lock)
             );
-            pattern = "[[][[]package]]\nname = \"io-pimdir\"\nversion = \"([^\"]*)\"\nsource = \"registry[+][^\"]*\"(\n.*)?";
+            pattern = "[[][[]package]]\nname = \"io-pimdir\"\nversion = \"([^\"]*)\"\nsource = \"(registry|git)[+][^\"]*\"(\n.*)?";
             found = builtins.filter (m: m != null) (map (builtins.match pattern) blocks);
           in
           if found == [ ] then "none" else builtins.head (builtins.head found);

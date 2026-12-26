@@ -3,6 +3,7 @@ package org.pimalaya.client;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -13,6 +14,7 @@ import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -127,18 +129,34 @@ public class TransportTest {
 
     /** Sends the request and reads its answer whole, settling it. */
     private void exchange() throws IOException {
+        exchange(16 * 1024);
+    }
+
+    /**
+     * Sends the request and reads its answer whole, at most {@code max} bytes
+     * a read, settling it.
+     */
+    private void exchange(int max) throws IOException {
         transport.begin(url);
         transport.write(url, REQUEST);
         ByteArrayOutputStream answer = new ByteArrayOutputStream();
         while (answer.size() < ANSWER.length) {
-            byte[] chunk = transport.read(url);
+            byte[] chunk = read(max);
             if (chunk.length == 0) {
                 fail("the answer ended early");
             }
+            assertTrue("a read takes at most what it asks", chunk.length <= max);
             answer.write(chunk);
         }
         assertArrayEquals(ANSWER, answer.toByteArray());
         transport.settle(url);
+    }
+
+    /** Reads at most {@code max} bytes of the URL's stream, empty at its end. */
+    private byte[] read(int max) throws IOException {
+        byte[] into = new byte[max];
+        int read = transport.read(url, into, max);
+        return Arrays.copyOf(into, read);
     }
 
     private void accepted(int count) throws InterruptedException {
@@ -153,7 +171,7 @@ public class TransportTest {
         exchange();
         accepted(1);
 
-        assertEquals(0, transport.read(url).length);
+        assertEquals(0, read(16).length);
         assertEquals(1, transport.losses());
 
         script.add(Then.STAY);
@@ -173,7 +191,7 @@ public class TransportTest {
         Thread.sleep(200);
         try {
             transport.write(url, REQUEST);
-            assertEquals(0, transport.read(url).length);
+            assertEquals(0, read(16).length);
         } catch (IOException reset) {
             // NOTE: the expected end.
         }
@@ -199,6 +217,24 @@ public class TransportTest {
         exchange();
         accepted(1);
         assertEquals("a drop asked for is no loss", 0, transport.losses());
+    }
+
+    /**
+     * A read takes at most the bytes the bridge has room for, the rest left on
+     * the connection for the next read: an answer read a byte at a time is
+     * whole, and its connection kept.
+     */
+    @Test
+    public void aReadTakesAtMostWhatItAsks() throws Exception {
+        script.add(Then.STAY);
+        exchange(1);
+        accepted(1);
+        assertTrue("its answer was read whole", transport.begin(url));
+
+        script.add(Then.STAY);
+        exchange(3);
+        assertNull("no other connection", seen.poll(200, TimeUnit.MILLISECONDS));
+        assertEquals(0, transport.losses());
     }
 
     @Test
@@ -248,7 +284,21 @@ public class TransportTest {
         assertFalse(
                 "a body chunk is no head",
                 Transport.cleartextCredential("http", bytes("Authorization: in a body\r\n")));
-        assertFalse(Transport.cleartextCredential("tcp", bytes("AUTH x\r\n")));
+    }
+
+    /** A plain TCP stream names no protocol: it carries none's credential. */
+    @Test
+    public void aPlainTcpStreamCarriesNoCredential() {
+        assertTrue(
+                Transport.cleartextCredential(
+                        "tcp", bytes("GET / HTTP/1.1\r\nAuthorization: Basic eA==\r\n\r\n")));
+        assertTrue(Transport.cleartextCredential("tcp", bytes("A1 AUTHENTICATE PLAIN\r\n")));
+        assertTrue(Transport.cleartextCredential("tcp", bytes("A1 LOGIN jane secret\r\n")));
+        assertTrue(Transport.cleartextCredential("tcp", bytes("AUTH PLAIN AGphbmUAcw==\r\n")));
+        assertFalse(Transport.cleartextCredential("tcp", bytes("EHLO localhost\r\nSTARTTLS\r\n")));
+        assertFalse(
+                "a DNS query",
+                Transport.cleartextCredential("tcp", new byte[] {0, 2, (byte) 0xab, 0x0a}));
     }
 
     /** A host java.net.URI cannot parse is a typed failure, not a crash. */

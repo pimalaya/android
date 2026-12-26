@@ -1,5 +1,6 @@
 package org.pimalaya.client;
 
+import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -12,13 +13,15 @@ import org.json.JSONObject;
  * @param registrationEndpoint RFC 7591 registration endpoint; null when a
  *     public client cannot register, so a pre-registered client id is needed
  * @param scopesSupported the advertised scopes, space-separated; empty if none
+ * @param resources the RFC 8707 resources the grant asks for, empty if none
  */
 public record ServerMetadata(
         String issuer,
         String authorizationEndpoint,
         String tokenEndpoint,
         String registrationEndpoint,
-        String scopesSupported) {
+        String scopesSupported,
+        List<String> resources) {
     static ServerMetadata from(JSONObject json) {
         StringBuilder scopes = new StringBuilder();
         JSONArray supported = json.optJSONArray("scopes_supported");
@@ -36,7 +39,8 @@ public record ServerMetadata(
                 json.isNull("registration_endpoint")
                         ? null
                         : json.optString("registration_endpoint", null),
-                scopes.toString());
+                scopes.toString(),
+                Json.strings(json.optJSONArray("resources")));
     }
 
     /** Whether a public client can register itself here (RFC 7591). */

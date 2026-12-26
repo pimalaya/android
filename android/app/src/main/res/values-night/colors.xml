@@ -1,50 +1,55 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <!-- The palette at night (cairn/changes/brand-palette). The accent is
-         the day's magenta lightened and calmed (OKLCH 0.80 0.10 349, where
-         the day's is 0.54 0.21), a pastel the dark page carries without
-         glare. -->
-    <color name="accent">#EFA3C8</color>
-    <color name="accent_ink">#F3B6D3</color>
-    <color name="page">#1A0D15</color>
-    <color name="ink">#F7E9F0</color>
-    <color name="ink_secondary">#BB9CAD</color>
-    <color name="wash">#422232</color>
-    <color name="dialog_ground">#2B1824</color>
-    <color name="error">#FFB4AB</color>
-    <color name="on_accent">#410B2B</color>
-    <!-- The ink at 20%, a ripple the dark page shows; the accent at 30%. -->
-    <color name="ripple">#33F7E9F0</color>
-    <color name="text_highlight">#4DEFA3C8</color>
+    <!-- The palette by night (values/colors.xml says what each is for): the
+         same hues, lighter as marks and deeper as grounds. -->
+    <color name="page">#150F12</color>
+    <color name="surface">#20181C</color>
+    <color name="sunken">#1B1417</color>
+    <color name="dialog_ground">#20181C</color>
+    <color name="ink">#F1E9EC</color>
+    <color name="ink_secondary">#B8A7AE</color>
+    <!-- The ink at 10%, where the day's hairline is a tone of its own. -->
+    <color name="divider_light">#1AF1E9EC</color>
+    <color name="divider">#77676D</color>
+    <color name="selection">#14F1E9EC</color>
+    <!-- The ripple at 20%: at the day's 12% a touch does not show. -->
+    <color name="ripple">#33F1E9EC</color>
 
-    <color name="divider">#5A4351</color>
-    <!-- The ink at 10%. -->
-    <color name="divider_light">#1AF7E9F0</color>
-    <color name="surface">#23121C</color>
+    <color name="accent">#F8B5C9</color>
+    <color name="on_accent">#49172A</color>
+    <color name="accent_mark">#F293B2</color>
+    <color name="accent_ink">#F8C6D5</color>
+    <color name="wash">#492632</color>
+    <color name="text_highlight">#4DF8B5C9</color>
 
-    <color name="star">#F2BE3C</color>
-    <color name="widget_ground">#1A0D15</color>
-    <color name="widget_text">#F7E9F0</color>
-    <color name="widget_text_secondary">#BB9CAD</color>
+    <color name="error">#F59D8B</color>
+    <color name="error_wash">#4C221B</color>
+    <color name="ok">#91D6AE</color>
+    <color name="ok_wash">#183525</color>
 
-    <!-- The avatars at night: a deep fill (OKLCH 0.36 0.05) under a pale
-         letter of its hue (0.88 0.06), 7.5:1. -->
-    <color name="avatar_fill_0">#553330</color>
-    <color name="avatar_fill_1">#4E381F</color>
-    <color name="avatar_fill_2">#3A4122</color>
-    <color name="avatar_fill_3">#244534</color>
-    <color name="avatar_fill_4">#164547</color>
-    <color name="avatar_fill_5">#2E3D57</color>
-    <color name="avatar_fill_6">#413754</color>
-    <color name="avatar_fill_7">#503243</color>
-    <color name="avatar_ink_0">#FDC9C4</color>
-    <color name="avatar_ink_1">#F2D1AD</color>
-    <color name="avatar_ink_2">#D2DEB2</color>
-    <color name="avatar_ink_3">#B6E4CA</color>
-    <color name="avatar_ink_4">#A9E4E7</color>
-    <color name="avatar_ink_5">#C2D9FF</color>
-    <color name="avatar_ink_6">#DDCFFA</color>
-    <color name="avatar_ink_7">#F6C8E1</color>
+    <!-- No ochre edge by night: the yellow stands out on its own. -->
+    <color name="star_line">#F2BE3C</color>
+
+    <color name="widget_ground">#20181C</color>
+    <color name="widget_text">#F1E9EC</color>
+    <color name="widget_text_secondary">#B8A7AE</color>
+
+    <color name="avatar_fill_0">#523125</color>
+    <color name="avatar_fill_1">#4B3A1D</color>
+    <color name="avatar_fill_2">#373F1E</color>
+    <color name="avatar_fill_3">#224230</color>
+    <color name="avatar_fill_4">#104247</color>
+    <color name="avatar_fill_5">#263C57</color>
+    <color name="avatar_fill_6">#3F3452</color>
+    <color name="avatar_fill_7">#582E3C</color>
+    <color name="avatar_ink_0">#F7CFC1</color>
+    <color name="avatar_ink_1">#EFD8AE</color>
+    <color name="avatar_ink_2">#D4DFBA</color>
+    <color name="avatar_ink_3">#BDE6CD</color>
+    <color name="avatar_ink_4">#B3E3E9</color>
+    <color name="avatar_ink_5">#C7DDF9</color>
+    <color name="avatar_ink_6">#DED2F6</color>
+    <color name="avatar_ink_7">#F8CEDA</color>
 
 </resources>

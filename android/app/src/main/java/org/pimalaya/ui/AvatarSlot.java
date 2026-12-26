@@ -10,11 +10,14 @@ import org.pimalaya.R;
  * A row's avatar, one code for every domain (layout/avatar_slot.xml): mail,
  * contacts, calendar entries, tasks and files.
  *
- * <p>The disc in the palette's tones under its letter or a glyph, the accent
- * disc and its check in its place while the row is picked, at its size, and
- * an unread message's badge on its top-right edge.
+ * <p>The disc in the palette's tones under its letter or a glyph, an ink disc
+ * and its check in its place while the row is picked, on the grey its card then
+ * takes, at its size.
  */
 public final class AvatarSlot {
+    /** How much of an avatar is left on a row stepping back. */
+    private static final float BACK_ALPHA = 0.7f;
+
     private AvatarSlot() {}
 
     /**
@@ -31,9 +34,8 @@ public final class AvatarSlot {
             String letter,
             String seed,
             String declared,
-            boolean picked,
-            boolean unread) {
-        bind(host, row, letter, 0, seed, declared, picked, unread);
+            boolean picked) {
+        bind(host, row, letter, 0, seed, declared, picked);
     }
 
     /**
@@ -47,8 +49,9 @@ public final class AvatarSlot {
             int glyph,
             String seed,
             String declared,
-            boolean picked,
-            boolean unread) {
+            boolean picked) {
+        // NOTE: the row and not its card, whose drawable state is the row's.
+        row.setActivated(picked);
         TextView disc = row.findViewById(R.id.avatar_disc);
         disc.setText(glyph == 0 ? letter : "");
         Avatar.paint(disc, seed, declared);
@@ -65,9 +68,16 @@ public final class AvatarSlot {
         ImageView check = row.findViewById(R.id.avatar_check);
         check.setVisibility(picked ? View.VISIBLE : View.GONE);
         if (picked) {
-            check.setImageTintList(ColorStateList.valueOf(host.accentContrast()));
+            check.setImageTintList(ColorStateList.valueOf(host.getColor(R.color.surface)));
         }
+    }
 
-        row.findViewById(R.id.avatar_badge).setVisibility(unread ? View.VISIBLE : View.GONE);
+    /**
+     * Steps a bound row's avatar back, as its texts take the secondary tone: a
+     * message not downloaded, an entry that is over. A picked row's check
+     * stays whole.
+     */
+    public static void back(View row, boolean back, boolean picked) {
+        row.findViewById(R.id.avatar_slot).setAlpha(back && !picked ? BACK_ALPHA : 1f);
     }
 }

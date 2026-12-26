@@ -17,7 +17,7 @@ Four backends answer, told apart by the account's base URL: an IMAP session behi
 The reader can write three things back, all of them into the store: the markers, whether the message has been read, and where it is filed. A fourth thing, a message of their own, does not go into the store at all: it is an action on the store's queue, pimdir's write door for what a process wants done somewhere else, with a mail submission as the standard's own worked example. The outbox is that queue read back.
 
 ### Requirement: A row's trailing marks sit on the line they describe
-A message row SHALL lead the sender's line with the replied mark and end it with the time and, while unread, a dot; end the subject's line with its marks read from the edge inwards (a paperclip while it carries an attachment, a star shown only while it is important), the dot above centred on the paperclip's column; and name the mailbox and account on the third line. The star SHALL be a mark, filled in yellow whatever the theme's accent, not a button. A hairline SHALL part the rows of one card.
+A message row SHALL carry a dot in the gutter before its avatar while unread, lead the sender's line with the replied mark and end it with the time; end the subject's line with its marks read from the edge inwards (a paperclip while it carries an attachment, a star shown only while it is important); and name the mailbox and account on the third line. The star SHALL be a mark, filled in yellow whatever the theme's accent and edged in ochre on the light theme, not a button. A row whose body is not on the phone SHALL step back, its sender and subject in the secondary tone and its avatar at 70%. A hairline SHALL part the rows of one card.
 
 #### Scenario: A row with a long subject
 - GIVEN a subject wider than the row
@@ -27,7 +27,7 @@ A message row SHALL lead the sender's line with the replied mark and end it with
 #### Scenario: A row with markers
 - GIVEN an unread message that was replied to, marked important and carrying an attachment
 - WHEN it is drawn
-- THEN the sender's line opens with the replied mark and ends with the time and the dot, and the subject's line ends with the yellow star and the paperclip under that dot
+- THEN the dot stands in the gutter before the avatar, the sender's line opens with the replied mark and ends with the time, and the subject's line ends with the yellow star and the paperclip
 
 ### Requirement: A mailbox with a role is shown under the role's name
 Wherever a mailbox is named to the reader (a row, the reader, the filter page, deleted items), a mailbox whose source states a role a chip names (inbox, sent, drafts, trash, junk, archive) SHALL be shown under that chip's name in the reader's language, and any other under its own name. Servers name those mailboxes in their own words, IMAP's `INBOX` and Gmail's system labels `SENT`, `DRAFT`, `TRASH` and `SPAM` among them. The name the server knows the mailbox by stays its address.
@@ -241,7 +241,7 @@ The reader SHALL offer Reply and Forward in its bar (The reader leaves the page 
 - THEN the composer goes to Ada and Bob, copies Carol, and the account's own address is on neither line
 
 ### Requirement: The reader leaves the page to the message
-The reader SHALL give the page to the message: the subject on at most two lines with no star beside it, the mailbox and account under it, then a sender card folded by default to the avatar, the sender and how long ago it was sent. A tap on the card SHALL unfold the recipients, the exact date and the Linked badge, and another fold them away. Only the card's text SHALL scroll sideways when an address runs past it, the avatar staying put. Every action on the message SHALL sit as an icon in the bar, from left to right: delete, move, copy, flags, forward and reply, the flags icon yellow while the message is important. A message in the outbox SHALL offer delete alone, and reply standing for *Send again* when its submission may have gone.
+The reader SHALL give the page to the message: the subject on at most two lines with no star beside it, the mailbox and account under it, then a sender card folded by default to the avatar, the sender and how long ago it was sent. A tap on the card SHALL unfold the recipients, the exact date and the Linked badge, and another fold them away. Only the card's text SHALL scroll sideways when an address runs past it, the avatar staying put. Every action on the message SHALL sit as an icon in the bar, from left to right: delete, move, copy, flags, forward and reply, the flags icon in the star's ochre, yellow on the dark theme, while the message is important. A message in the outbox SHALL offer delete alone, and reply standing for *Send again* when its submission may have gone.
 
 The flags icon SHALL open a dialog ticking the markers the message carries, read and important, and answered where the backend keeps that marker, each change staged as a marker write (A message's markers can be written).
 
@@ -894,7 +894,7 @@ A message a delta lists new to the store (IMAP CONDSTORE or QRESYNC, Gmail histo
 - THEN its body downloads
 
 ### Requirement: A dead connection is dropped, never read again
-The transport SHALL drop an origin's connection on any read or write failure, a read timeout included, and at the end of its stream, and the bridge SHALL tell it to on any transport error, on every backend. Before a new HTTP request on a held connection, the connection SHALL be dropped unless the last answer on it was read to its end by its framing (`Content-Length` or chunked) and did not say `Connection: close`, so no answer, late or cut short, is ever read as another request's. A chunk size that is not bare hex digits, or names more than 64 MiB, SHALL count as framing that cannot be told: the answer passes through untouched and its connection is not reused. A reused connection that ends or fails before the first byte of an answer to an idempotent request (GET, HEAD, OPTIONS, PROPFIND, REPORT, PUT, DELETE) SHALL be reopened and the request sent again once (RFC 9112 section 9.3.1); a read that timed out SHALL NOT, the server being perhaps still at work on it, and any other request SHALL fail. A verb on a held session that fails after its connection was lost SHALL be run once more on a reopened session, an IMAP one greeted and authenticated again; a verb a live server refuses SHALL NOT be run again.
+The transport SHALL drop an origin's connection on any read or write failure, a read timeout included, and at the end of its stream, and the bridge SHALL tell it to on any transport error, on every backend. Before a new HTTP request on a held connection, the connection SHALL be dropped unless the last answer on it was read to its end by its framing (`Content-Length` or chunked) and did not say `Connection: close`, so no answer, late or cut short, is ever read as another request's. A stream a run left out of step, stopped before its reply came, SHALL have its connection dropped before its origin is opened again, whatever the protocol. A chunk size that is not bare hex digits, or names more than 64 MiB, SHALL count as framing that cannot be told: the answer passes through untouched and its connection is not reused. A reused connection that ends or fails before the first byte of an answer to an idempotent request (GET, HEAD, OPTIONS, PROPFIND, REPORT, PUT, DELETE) SHALL be reopened and the request sent again once (RFC 9112 section 9.3.1); a read that timed out SHALL NOT, the server being perhaps still at work on it, and any other request SHALL fail. A verb on a held session that fails after its connection was lost SHALL be run once more on a reopened session, an IMAP one greeted and authenticated again; a verb a live server refuses SHALL NOT be run again. An IMAP session whose command an internal failure cut off (a panic caught at the native call) SHALL open its connection again, greeted and authenticated, before its next verb, its read buffers built anew. A session spanning native calls SHALL keep its read buffers and lend them to each call's catalogue (io-free's `App::with_buffers`), never moving them, so the out-of-step mark io-free sets on a command cut off stays with the session, where its next verb reads it.
 
 #### Scenario: Graph after two idle minutes
 - GIVEN a Graph session idle for two minutes, its connection closed by the server
@@ -905,6 +905,16 @@ The transport SHALL drop an origin's connection on any read or write failure, a 
 - GIVEN a read that timed out before its answer arrived
 - WHEN the next request goes out
 - THEN it goes on a new connection, and the late answer is never read as its own
+
+#### Scenario: A run stopped before its reply
+- GIVEN a run that wrote a request and stopped before reading its reply
+- WHEN the next run opens the same origin and sends its own request
+- THEN it goes on a new connection, and the late reply is never read as its own
+
+#### Scenario: An IMAP command cut off by a panic
+- GIVEN an IMAP session whose LIST panicked after it was sent, its answer unread
+- WHEN the next verb runs on the session
+- THEN the connection opens again, signed in, and the verb reads its own answer
 
 #### Scenario: A slow PUT
 - GIVEN a CalDAV PUT whose answer takes longer than the read timeout
@@ -1120,7 +1130,7 @@ A mail step SHALL NOT carry the handles the store holds: each backend SHALL ask 
 - THEN each listed page of 500 ids is asked of the store, and no list of 500k handles crosses the bridge
 
 ### Requirement: A step and a pass skip a mailbox the server refuses to open
-The bridge SHALL answer a `NO` to an IMAP `EXAMINE` or `SELECT` (RFC 3501 6.3.1, 6.3.2: a mailbox that does not exist or cannot be accessed, whatever its text and whether it carries RFC 5530's `[NONEXISTENT]`) with status 404, as it answers a Graph folder or a Gmail label gone, and SHALL NOT answer a `BAD`, a `BYE`, a closed connection or a refused sign-in so. A mail step SHALL leave such a mailbox out: of an IMAP first step's account floor and listing, of a later step's widening, and of a first step's listings elsewhere, the others stepped as if it were not there, and a step that left one out SHALL NOT report the account held whole. A pass SHALL skip such a mailbox and report nothing for it. When every mailbox a step reads, or every mailbox of a pass, is refused, the first refusal SHALL be reported. The next pass's roster SHALL drop a mailbox the server no longer lists, with its messages.
+The bridge SHALL answer a `NO` to an IMAP `EXAMINE` or `SELECT` (RFC 3501 6.3.1, 6.3.2: a mailbox that does not exist or cannot be accessed, whatever its text and whether it carries RFC 5530's `[NONEXISTENT]`) with status 404, as it answers a Graph folder or a Gmail label gone, and SHALL NOT answer a `BAD`, a `BYE`, a closed connection or a refused sign-in so. A mail step SHALL leave such a mailbox out: of an IMAP first step's account floor and listing, of a later step's widening, and of a first step's listings elsewhere, the others stepped as if it were not there, and a step that left one out SHALL NOT report the account held whole. A pass SHALL skip such a mailbox and report nothing for it. When every mailbox a step reads, or every mailbox of a pass, is refused, the first refusal SHALL be reported. The next pass's roster SHALL drop a mailbox the server no longer lists, with its messages, unless it holds a body the server has not got (a message not pushed, the target of a staged move included, or an edit): it SHALL stay until that body has left, as an address book or a calendar does, since dropped with it, the move's source would push a plain delete. Forgetting an account drops them all.
 
 #### Scenario: A folder deleted between the roster and the step
 - GIVEN an IMAP account whose roster names a folder another client deleted since, and Exchange answering its `EXAMINE` `NO ... doesn't exist.`

@@ -245,7 +245,11 @@ pub fn organized(ical: &str, addresses: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::calendar::{read::*, tests::object};
+    use crate::calendar::read::*;
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
 
     #[test]
     fn reads_a_whole_event_including_its_attendees() {
@@ -332,31 +336,28 @@ mod tests {
     #[test]
     fn an_object_is_organized_by_one_of_the_users_addresses_or_nobody() {
         let addresses = ["jane@example.com".to_string()];
-        let organized = |people: &str| {
+        let organizes = |people: &str| {
             let event = format!(
                 "BEGIN:VEVENT\r\nUID:1\r\nDTSTART:20261012T090000Z\r\n{people}END:VEVENT\r\n"
             );
-            crate::calendar::read::organized(&object(&event), &addresses)
+            organized(&object(&event), &addresses)
         };
         let ada = "ATTENDEE:mailto:ada@example.com\r\n";
 
-        assert!(organized(&format!(
+        assert!(organizes(&format!(
             "ORGANIZER:mailto:JANE@example.COM\r\n{ada}"
         )));
-        assert!(organized(ada), "the server fills the owner");
-        assert!(organized(&format!(
+        assert!(organizes(ada), "the server fills the owner");
+        assert!(organizes(&format!(
             "ORGANIZER;EMAIL=jane@example.com:urn:uuid:jane\r\n{ada}"
         )));
-        assert!(!organized("ORGANIZER:mailto:jane@example.com\r\n"));
-        assert!(!organized(
+        assert!(!organizes("ORGANIZER:mailto:jane@example.com\r\n"));
+        assert!(!organizes(
             "ORGANIZER:mailto:jane@example.com\r\nATTENDEE:urn:uuid:nobody\r\n"
         ));
-        assert!(!organized(&format!(
+        assert!(!organizes(&format!(
             "ORGANIZER:mailto:boss@example.com\r\n{ada}"
         )));
-        assert!(!crate::calendar::read::organized(
-            "not a calendar",
-            &addresses
-        ));
+        assert!(!organized("not a calendar", &addresses));
     }
 }

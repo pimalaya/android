@@ -17,10 +17,11 @@
 //! [`Filed::Failing`], for the owner to move into quarantine/ and file
 //! again.
 
+use core::{ops::Deref, ptr::null_mut, slice::from_raw_parts};
+
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    ops::Deref,
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawFd,
@@ -31,6 +32,9 @@ use std::{
 use io_pimdir::{
     hash::{self, PimdirHasher},
     object::PimdirHash,
+};
+use libc::{
+    EINVAL, ELOOP, ENOSYS, MAP_FAILED, MAP_PRIVATE, O_NOFOLLOW, PROT_READ, c_void, mmap, munmap,
 };
 
 /// What a no-replace rename did.
@@ -122,11 +126,11 @@ fn checked(filed: Filed, to: &Path) -> io::Result<Filed> {
 fn regular(path: &Path) -> io::Result<Option<File>> {
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW)
         .open(path)
     {
         Ok(file) => file,
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(ELOOP) => return Ok(None),
         Err(err) => return Err(err),
     };
     Ok(file.metadata()?.is_file().then_some(file))
@@ -162,7 +166,7 @@ pub fn verified(path: &Path, name: &str) -> io::Result<Option<Mapped>> {
 /// mapped here keeps its length while it is mapped, so no read of the map
 /// faults past its end.
 pub struct Mapped {
-    at: *mut libc::c_void,
+    at: *mut c_void,
     len: usize,
 }
 
@@ -177,22 +181,13 @@ impl Mapped {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too large to map"))?;
         if len == 0 {
             return Ok(Self {
-                at: std::ptr::null_mut(),
+                at: null_mut(),
                 len,
             });
         }
         // SAFETY: a new read-only private map of a readable fd, `len` long.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if at == libc::MAP_FAILED {
+        let at = unsafe { mmap(null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if at == MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
         Ok(Self { at, len })
@@ -207,7 +202,7 @@ impl Deref for Mapped {
             return &[];
         }
         // SAFETY: `len` bytes mapped at `at` until drop, the file never cut.
-        unsafe { std::slice::from_raw_parts(self.at.cast::<u8>(), self.len) }
+        unsafe { from_raw_parts(self.at.cast::<u8>(), self.len) }
     }
 }
 
@@ -216,7 +211,7 @@ impl Drop for Mapped {
         if self.len > 0 {
             // SAFETY: the map `of` made, unmapped once, no slice outliving it.
             unsafe {
-                libc::munmap(self.at, self.len);
+                munmap(self.at, self.len);
             }
         }
     }
@@ -306,8 +301,7 @@ fn holds(path: &Path, ours: &Metadata) -> bool {
 /// Whether a failed `renameat2` says the kernel or the file system lacks
 /// it rather than refusing this rename.
 fn unsupported(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::Unsupported
-        || matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL))
+    err.kind() == io::ErrorKind::Unsupported || matches!(err.raw_os_error(), Some(ENOSYS | EINVAL))
 }
 
 /// `renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE)` as a raw
@@ -317,18 +311,20 @@ fn unsupported(err: &io::Error) -> bool {
 fn renameat2(from: &Path, to: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
+    use libc::{AT_FDCWD, RENAME_NOREPLACE, SYS_renameat2, c_uint, syscall};
+
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: two NUL-terminated paths, alive for the whole call, and the
     // arguments `renameat2` takes, in its order.
     let done = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
+        syscall(
+            SYS_renameat2,
+            AT_FDCWD,
             from.as_ptr(),
-            libc::AT_FDCWD,
+            AT_FDCWD,
             to.as_ptr(),
-            libc::RENAME_NOREPLACE as libc::c_uint,
+            RENAME_NOREPLACE as c_uint,
         )
     };
     match done {
@@ -345,9 +341,11 @@ fn renameat2(_from: &Path, _to: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, io::Error, os::unix::fs::symlink, path::Path, thread::spawn};
 
     use io_pimdir::hash;
+    use libc::{EINVAL, ENOSYS};
+    use tempfile::tempdir;
 
     use crate::offline::blobs::{
         Filed, claimed, file, rename_noreplace, rename_noreplace_on, verified,
@@ -362,7 +360,7 @@ mod tests {
 
         const WRITERS: usize = 8;
         for round in 0..200 {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempdir().unwrap();
             let to = dir.path().join("x");
             let barrier = Arc::new(Barrier::new(WRITERS));
             let writers: Vec<_> = (0..WRITERS)
@@ -370,7 +368,7 @@ mod tests {
                     let from = dir.path().join(format!(".x.{writer}.tmp"));
                     fs::write(&from, format!("writer {writer}")).unwrap();
                     let (to, barrier) = (to.clone(), barrier.clone());
-                    std::thread::spawn(move || {
+                    spawn(move || {
                         barrier.wait();
                         (writer, claimed(&from, &to).unwrap())
                     })
@@ -391,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_free_name_takes_the_source() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let (from, to) = (dir.path().join(".x.tmp"), dir.path().join("x"));
         fs::write(&from, b"body").unwrap();
 
@@ -404,7 +402,7 @@ mod tests {
     /// delete (STORAGE §5).
     #[test]
     fn a_held_name_is_never_replaced() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let (from, to) = (dir.path().join(".x.tmp"), dir.path().join("x"));
         fs::write(&from, b"new").unwrap();
         fs::write(&to, b"held").unwrap();
@@ -427,10 +425,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_holding_the_name_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let (from, to) = (dir.path().join(".x.tmp"), dir.path().join("x"));
         fs::write(&from, b"new").unwrap();
-        std::os::unix::fs::symlink(dir.path().join("nowhere"), &to).unwrap();
+        symlink(dir.path().join("nowhere"), &to).unwrap();
 
         assert_eq!(rename_noreplace(&from, &to).unwrap(), Filed::Held);
         assert_eq!(claimed(&from, &to).unwrap(), Filed::Held);
@@ -439,7 +437,7 @@ mod tests {
 
     #[test]
     fn a_missing_source_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let missing = dir.path().join("gone");
         assert!(rename_noreplace(&missing, &dir.path().join("x")).is_err());
         assert!(claimed(&missing, &dir.path().join("x")).is_err());
@@ -453,7 +451,7 @@ mod tests {
     fn a_platform_forbidding_renameat2_files_by_an_exclusive_create() {
         use std::os::unix::fs::MetadataExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let (from, to) = (dir.path().join(".y.tmp"), dir.path().join("y"));
         fs::write(&from, b"body").unwrap();
         let source = fs::metadata(&from).unwrap().ino();
@@ -484,14 +482,12 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let body: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
-        for errno in [libc::ENOSYS, libc::EINVAL] {
-            let dir = tempfile::tempdir().unwrap();
+        for errno in [ENOSYS, EINVAL] {
+            let dir = tempdir().unwrap();
             let (from, to) = (dir.path().join(".x.tmp"), dir.path().join("x"));
             fs::write(&from, &body).unwrap();
             let source = fs::metadata(&from).unwrap().ino();
-            let unsupported = |_: &std::path::Path, _: &std::path::Path| {
-                Err(std::io::Error::from_raw_os_error(errno))
-            };
+            let unsupported = |_: &Path, _: &Path| Err(Error::from_raw_os_error(errno));
 
             assert_eq!(file(&from, &to, unsupported).unwrap(), Filed::Moved);
             let filed = fs::symlink_metadata(&to).unwrap();
@@ -515,9 +511,9 @@ mod tests {
     #[test]
     fn a_name_held_is_kept_only_once_it_checks() {
         let body = b"the body";
-        let name = io_pimdir::hash::hash(body).0;
+        let name = hash::hash(body).0;
         for renameat2 in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempdir().unwrap();
             let (from, to) = (dir.path().join(".tmp"), dir.path().join(&name));
             fs::write(&from, body).unwrap();
 
@@ -537,7 +533,7 @@ mod tests {
 
             fs::remove_file(&to).unwrap();
             fs::write(dir.path().join("elsewhere"), body).unwrap();
-            std::os::unix::fs::symlink(dir.path().join("elsewhere"), &to).unwrap();
+            symlink(dir.path().join("elsewhere"), &to).unwrap();
             let filed = rename_noreplace_on(&from, &to, renameat2).unwrap();
             assert_eq!(filed, Filed::Failing, "{renameat2}: a link holds no body");
 
@@ -555,7 +551,7 @@ mod tests {
     /// no length of zero); bytes the name does not hash to answer `None`.
     #[test]
     fn a_body_is_read_through_a_map_of_its_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         for body in [&b"From: a@example.org\r\n\r\nHello\r\n"[..], b""] {
             let path = dir.path().join("body");
             fs::write(&path, body).unwrap();

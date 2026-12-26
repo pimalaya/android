@@ -6,7 +6,9 @@ import android.util.Log;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.net.InetAddress;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.json.JSONObject;
 import org.pimalaya.R;
@@ -39,9 +41,9 @@ public final class OauthFlow {
      * The account one grant is for.
      *
      * @param email the address signing in, the login hint
-     * @param resource the RFC 8707 resource asked for, null or empty for none
+     * @param resources the RFC 8707 resources asked for, empty for none
      */
-    record Target(String email, String resource) {}
+    record Target(String email, List<String> resources) {}
 
     /** The two endpoints of the authorization server one grant runs against. */
     record AuthServer(String authEndpoint, String tokenEndpoint) {}
@@ -412,11 +414,18 @@ public final class OauthFlow {
      * user's {@code own} client, its grant at the metadata's endpoints instead;
      * with no registration endpoint, the client page prefilled.
      *
+     * @param servers the servers the grant signs in to, whose resources the
+     *     metadata names: Fastmail answers {@code invalid_target} without
      * @param own the client typed on the servers page, its scope unused; null
      *     to register one
      */
     void startIssuerOauth(
-            Target target, String issuer, String domains, String heading, OauthRequest own) {
+            String email,
+            String issuer,
+            Collection<String> servers,
+            String domains,
+            String heading,
+            OauthRequest own) {
         onBusy.run();
 
         host.io.execute(
@@ -424,8 +433,9 @@ public final class OauthFlow {
                     try {
                         ServerMetadata metadata;
                         try (Transport transport = new Transport()) {
-                            metadata = client.serverMetadata(transport, issuer);
+                            metadata = client.serverMetadata(transport, issuer, servers);
                         }
+                        Target target = new Target(email, metadata.resources());
                         if (metadata.authorizationEndpoint() == null
                                 || metadata.tokenEndpoint() == null) {
                             throw new IllegalStateException(
@@ -562,7 +572,6 @@ public final class OauthFlow {
     void launchSchemeGrant(
             Target target, AuthServer authServer, OauthRequest request, String issuer) {
         String email = target.email();
-        String resource = target.resource();
         String authEndpoint = authServer.authEndpoint();
         String tokenEndpoint = authServer.tokenEndpoint();
         String clientId = request.clientId();
@@ -575,21 +584,16 @@ public final class OauthFlow {
         pendingClientId = clientId;
         pendingClientSecret = clientSecret;
 
-        // NOTE: the RFC 8707 resource is required: fastmail bounces a
-        // request without one as invalid_target. Google's
-        // access_type/prompt hints stay off this flow: refresh comes
-        // from offline_access, and unknown parameters risk an
+        // NOTE: Google's access_type/prompt hints stay off this flow: refresh
+        // comes from offline_access, and unknown parameters risk an
         // invalid_request bounce from strict servers.
         Map<String, String> extras = new LinkedHashMap<>();
-        if (resource != null && !resource.isEmpty()) {
-            extras.put("resource", resource);
-        }
         if (email.contains("@")) {
             extras.put("login_hint", email);
         }
 
         try {
-            String url = pendingOauth.authorizeUrl(authEndpoint, extras);
+            String url = pendingOauth.authorizeUrl(authEndpoint, target.resources(), extras);
             Log.d("pimalaya", "scheme grant authorize url: " + url);
             persistPendingOauth(clientId, request.redirectUri());
             onBusy.run();
@@ -608,7 +612,6 @@ public final class OauthFlow {
      */
     private void startLoopbackOauth(Target target, AuthServer authServer, OauthRequest request) {
         String email = target.email();
-        String resource = target.resource();
         String clientId = request.clientId();
         String clientSecret = request.clientSecret();
         String authEndpoint = authServer.authEndpoint();
@@ -653,14 +656,10 @@ public final class OauthFlow {
 
         // NOTE: access_type=offline + prompt=consent make Google-style
         // servers issue a refresh token (ignored by servers that do not
-        // use them); login_hint preselects the account. The RFC 8707
-        // resource goes as on the scheme grant.
+        // use them); login_hint preselects the account.
         Map<String, String> extras = new LinkedHashMap<>();
         extras.put("access_type", "offline");
         extras.put("prompt", "consent");
-        if (resource != null && !resource.isEmpty()) {
-            extras.put("resource", resource);
-        }
         if (email.contains("@")) {
             extras.put("login_hint", email);
         }
@@ -669,7 +668,9 @@ public final class OauthFlow {
                 new Thread(
                         () -> {
                             try {
-                                String authUrl = session.authorizeUrl(authEndpoint, extras);
+                                String authUrl =
+                                        session.authorizeUrl(
+                                                authEndpoint, target.resources(), extras);
                                 host.postAlive(
                                         () -> {
                                             onBusy.run();

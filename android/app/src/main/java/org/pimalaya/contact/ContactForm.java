@@ -90,7 +90,6 @@ public final class ContactForm {
     }
 
     final Activity activity;
-    final int accentColor;
     private final ScrollView scroll;
     private final LinearLayout container;
 
@@ -160,7 +159,6 @@ public final class ContactForm {
         this.activity = activity;
         this.ui = new Ui(activity);
         this.dialogs = new ContactFieldDialogs(this);
-        this.accentColor = ui.resolveColor(android.R.attr.colorAccent);
         this.scroll = activity.findViewById(R.id.contact_scroll);
         this.container = activity.findViewById(R.id.contact_form);
         this.sections = new Sections(activity, container);
@@ -771,7 +769,8 @@ public final class ContactForm {
     private View addIcon(int label, Runnable onClick) {
         ImageView icon = new ImageView(activity);
         icon.setImageResource(R.drawable.ic_add_entry);
-        icon.setImageTintList(ColorStateList.valueOf(accentColor));
+        icon.setImageTintList(
+                ColorStateList.valueOf(ui.resolveColor(android.R.attr.textColorSecondary)));
         icon.setContentDescription(getS(label));
         icon.setBackgroundResource(resolveAttr(android.R.attr.selectableItemBackgroundBorderless));
         icon.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));

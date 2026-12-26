@@ -264,12 +264,23 @@ pub fn occurrence_window(id: IcalRecurDateTime) -> (String, String) {
 mod tests {
     use serde_json::{Value, json};
 
-    use crate::calendar::{
-        edit::write,
-        occurrence::*,
-        series::remove,
-        tests::{ROMANCE, object},
+    use crate::{
+        calendar::{edit::write, occurrence::*, series::remove},
+        error::REFUSED,
     };
+
+    fn object(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{body}END:VCALENDAR\r\n")
+    }
+
+    /// A zone defined by the object alone, under a name no database
+    /// knows: the rules of Paris since 1996.
+    const ROMANCE: &str = "BEGIN:VTIMEZONE\r\nTZID:/example.org/Romance\r\n\
+         BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nTZOFFSETFROM:+0100\r\n\
+         TZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n\
+         BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nTZOFFSETFROM:+0200\r\n\
+         TZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
+         END:VTIMEZONE\r\n";
 
     const ZONE: &str = "/example.org/Romance";
 
@@ -437,6 +448,37 @@ mod tests {
         assert_eq!(
             occurrence_window(IcalRecurDateTime::parse("20260707T090000").unwrap()),
             ("2026-07-05T09:00:00Z".into(), "2026-07-09T09:00:00Z".into())
+        );
+    }
+
+    /// An override of this and future occurrences is refused for good, the
+    /// server named; plain overrides are not.
+    #[test]
+    fn an_override_of_this_and_future_is_refused_for_good() {
+        let ranged = server().replace(
+            "RECURRENCE-ID;TZID=",
+            "RECURRENCE-ID;RANGE=THISANDFUTURE;TZID=",
+        );
+
+        assert!(refuse_ranges(&server(), "Graph").is_ok());
+        let refused = refuse_ranges(&ranged, "Graph").unwrap_err();
+        assert_eq!(refused.status, Some(REFUSED));
+        assert!(refused.message.starts_with("Graph "), "{}", refused.message);
+    }
+
+    /// An override with no instance to carry it is refused for good, named
+    /// by its occurrence.
+    #[test]
+    fn an_override_of_no_occurrence_is_refused_for_good() {
+        let changes = occurrence_changes(&server(), &server().replace("late", "later")).unwrap();
+
+        let refused = no_instance("Graph", "m", &changes[0]);
+
+        assert_eq!(refused.status, Some(REFUSED));
+        assert!(
+            refused.message.contains("of series m"),
+            "{}",
+            refused.message
         );
     }
 }

@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The sync sheet: the window's background tone, its top corners
-     rounded. -->
+<!-- A bottom sheet: the dialogs' ground, its top corners rounded. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android">
-    <solid android:color="?android:attr/colorBackground" />
+    <solid android:color="@color/dialog_ground" />
     <corners
-        android:topLeftRadius="28dp"
-        android:topRightRadius="28dp" />
+        android:topLeftRadius="@dimen/card_radius"
+        android:topRightRadius="@dimen/card_radius" />
 </shape>

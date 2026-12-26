@@ -14,21 +14,29 @@ public final class SyncPill {
     /**
      * The pill saying where an account stands.
      *
-     * <p>Plain tone when deactivated or never synced; on an accent tint the
-     * bodies its window still downloads ({@code left}, null outside the body
-     * step) or when it last synced; in the error tone when {@code refused}.
+     * <p>Grey when deactivated or never synced; on the accent's wash the bodies
+     * its window still downloads ({@code left}, null outside the body step); on
+     * the green one when it last synced; on the brick one when {@code refused}.
      */
     public static View of(
             Host host, boolean enabled, boolean refused, long stamp, Integer left) {
         boolean signIn = enabled && refused;
         boolean downloading = enabled && !signIn && left != null && left > 0;
-        boolean synced = downloading || (enabled && !signIn && stamp > 0);
+        boolean synced = enabled && !signIn && !downloading && stamp > 0;
         int color =
-                signIn
-                        ? host.resolveColor(android.R.attr.colorError)
-                        : synced
-                                ? host.resolveColor(android.R.attr.colorAccent)
-                                : host.resolveColor(android.R.attr.textColorSecondary);
+                host.getColor(
+                        signIn
+                                ? R.color.error
+                                : downloading
+                                        ? R.color.accent_ink
+                                        : synced ? R.color.ok : R.color.ink_secondary);
+        int wash =
+                host.getColor(
+                        signIn
+                                ? R.color.error_wash
+                                : downloading
+                                        ? R.color.wash
+                                        : synced ? R.color.ok_wash : R.color.selection);
 
         android.widget.ImageView glyph = new android.widget.ImageView(host);
         glyph.setImageResource(signIn ? R.drawable.ic_error : R.drawable.ic_sync);
@@ -55,13 +63,14 @@ public final class SyncPill {
         }
         label.setTextColor(color);
         label.setTextSize(13);
-        label.setTypeface(null, android.graphics.Typeface.BOLD);
+        label.setTypeface(Faces.MEDIUM);
         label.setSingleLine(true);
 
         android.graphics.drawable.GradientDrawable tint =
                 new android.graphics.drawable.GradientDrawable();
-        tint.setCornerRadius(host.dp(15));
-        tint.setColor((color & 0x00ffffff) | 0x24000000);
+        tint.setCornerRadius(
+                host.getResources().getDimensionPixelSize(R.dimen.tag_radius));
+        tint.setColor(wash);
 
         LinearLayout pill = new LinearLayout(host);
         pill.setOrientation(LinearLayout.HORIZONTAL);

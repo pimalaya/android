@@ -15,7 +15,7 @@
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
-use io_pimdir::sql::search;
+use io_pimdir::{search::extract, sql::search};
 
 use crate::offline::shape::{self as store, INDEX, INDEX_MIGRATIONS};
 
@@ -37,12 +37,8 @@ const EXTRACTOR: &str = "pimalaya-android 2";
 /// the shape's own, then io-pimdir's, whose extraction it runs. An index
 /// recording another is rebuilt.
 pub fn extractor() -> String {
-    format!("{EXTRACTOR}, {}", io_pimdir::search::extract::EXTRACTOR)
+    format!("{EXTRACTOR}, {}", extract::EXTRACTOR)
 }
-
-/// The directory of the app's own index statements under pimdir/queries/.
-#[cfg(test)]
-pub const APP: &str = "index";
 
 /// The canonical search statements the bridge binds by name, the only ones
 /// of io-pimdir's the shape serves: the rest read FTS5's posting lists and

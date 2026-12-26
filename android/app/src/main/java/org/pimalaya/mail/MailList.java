@@ -38,6 +38,7 @@ import org.pimalaya.ui.AvatarSlot;
 import org.pimalaya.pimdir.PimdirCollections;
 import org.pimalaya.ui.FilterPanel;
 import org.pimalaya.ui.Dates;
+import org.pimalaya.ui.Faces;
 import org.pimalaya.ui.Host;
 import org.pimalaya.ui.ListFilter;
 import org.pimalaya.ui.ListHeader;
@@ -1100,19 +1101,20 @@ public final class MailList implements SelectionBar.Owner {
         ((TextView) view.findViewById(R.id.message_from)).setText("");
         ((TextView) view.findViewById(R.id.message_date)).setText("");
         ((TextView) view.findViewById(R.id.message_origin)).setText("");
-        AvatarSlot.bind(host, view, "", "", null, false, false);
+        AvatarSlot.bind(host, view, "", "", null, false);
+        view.findViewById(R.id.message_unread).setVisibility(View.GONE);
         view.findViewById(R.id.message_star).setVisibility(View.GONE);
         view.findViewById(R.id.message_attachment).setVisibility(View.GONE);
         view.findViewById(R.id.message_answered).setVisibility(View.GONE);
-        dim(view, false);
+        back(view, false, false);
     }
 
-    /** Draws a row's content faded, its card left as it is. */
-    private static void dim(View view, boolean dimmed) {
-        ViewGroup card = view.findViewById(R.id.row_card);
-        for (int index = 0; index < card.getChildCount(); index++) {
-            card.getChildAt(index).setAlpha(dimmed ? 0.5f : 1f);
-        }
+    /** Steps a row back, its body not on the phone, or brings it forward. */
+    private void back(View view, boolean back, boolean picked) {
+        int ink = Faces.ink(host, back);
+        ((TextView) view.findViewById(R.id.message_from)).setTextColor(ink);
+        ((TextView) view.findViewById(R.id.message_subject)).setTextColor(ink);
+        AvatarSlot.back(view, back, picked);
     }
 
     /**
@@ -1166,7 +1168,8 @@ public final class MailList implements SelectionBar.Owner {
                                 + " · "
                                 + message.accountEmail
                                 + (missing == 0 ? "" : " · " + host.getString(missing)));
-        dim(view, !message.bodied);
+        boolean picked = isSelected(message);
+        back(view, !message.bodied, picked);
 
         // NOTE: keyed by address alone, so a sender respelling their name
         // keeps the colour the eye learned.
@@ -1177,8 +1180,8 @@ public final class MailList implements SelectionBar.Owner {
                 Avatar.letter(message.fromAddress),
                 message.fromAddress,
                 null,
-                isSelected(message),
-                unread);
+                picked);
+        view.findViewById(R.id.message_unread).setVisibility(unread ? View.VISIBLE : View.GONE);
         from.setTypeface(null, unread ? Typeface.BOLD : Typeface.NORMAL);
         subject.setTypeface(null, unread ? Typeface.BOLD : Typeface.NORMAL);
 

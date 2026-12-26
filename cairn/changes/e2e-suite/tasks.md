@@ -110,3 +110,13 @@ Every target with a credential and a fixture: 50 cases, all passed but for two f
 - [x] Test bug: `loadMoreStepsAMailboxPastItsFirstStep[fastmail-jmap]` asserted a first chunk of at least 50 in the scratch mailbox, but a JMAP step walks the account (as Gmail, IMAP and Graph steps do), so newer mail elsewhere took 11 of its 50. The bound is dropped.
 - [x] (fixed by mailbox-refusal-skipped) One mailbox's `EXAMINE` refused fails the whole step (app, robustness): `IMAP EXAMINE failed: NO neverest-live-… doesn't exist.` on microsoft-imap (a folder a concurrent neverest live run made and deleted between the roster and the floor read), and `NO Unknown Mailbox: pimalaya-e2e-…-1 (Failure)` on google-imap at Load more on the test's own label made through the Gmail API seconds before (a fresh session not seeing it yet; the first session had listed it). Neither server sends RFC 5530 `[NONEXISTENT]`, so skipping such a mailbox needs a classification of the refusal in the bridge and a spec line on what the step does with it.
 - The google-imap findings above (no-`SORT` floor, UID-keyed dedup) did not reproduce: both tests passed on the merged tree.
+
+## Runs on both branches, 2026-12-25 and 2026-12-26
+
+Google and Microsoft by CI (51828789955 and 51937330483 on `coroutine-v2`, 51842258918 on `master`), Fastmail from the owner's machine on each branch. Every case that failed on `coroutine-v2` fails on `master` too, or is skipped there for want of JMAP submission: none comes from the io-free migration.
+
+- [x] Test bugs: mail-filter-apply (2026-10-12) ticks the inbox alone off Gmail, and three tests still expected the first step to take the scratch mailbox: `aFirstPassListsAScratchMailboxWhole`, `onMobileDataTheOutboxGoesOutAndNothingIsListed` and, where the first step holds the inbox whole, `loadMoreStepsAMailboxPastItsFirstStep`. They tick it as the filter's *Apply* does (`E2eDevice.tick`). Green on fastmail-imap and fastmail-jmap
+- [ ] The same three on google-imap and microsoft-imap, by CI
+- [ ] google-imap, `aGmailMessageUnderTwoLabelsIsReadOnceAndFiledInBoth`: a label taken off keeps its message in the mailbox after 120 s. Passed on 2026-10-11
+- [ ] google-gmail, `aDeleteMovesIntoTheTrashThenErases`: a message erased from the trash is back under its label on the server. Passed on 2026-10-11
+- [ ] No Fastmail target has ever run by CI: the repository holds none of the three `FASTMAIL_*` secrets, and a target without credentials skips in silence. The owner sets them, and a target asked for by name without its credentials should fail the run

@@ -4,7 +4,6 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.res.ColorStateList;
-import android.graphics.Typeface;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -118,7 +117,7 @@ public final class FilterPanel {
                         15,
                         set ? android.R.attr.textColorPrimary : android.R.attr.textColorSecondary);
         if (set) {
-            shown.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            shown.setTypeface(Faces.MEDIUM);
         }
         ImageView chevron = new ImageView(host);
         chevron.setImageResource(opened ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
@@ -418,7 +417,7 @@ public final class FilterPanel {
                         indent);
         TextView name = text(label, 16, android.R.attr.textColorPrimary);
         if (heads) {
-            name.setTypeface(null, Typeface.BOLD);
+            name.setTypeface(Faces.MEDIUM);
         }
         row.addView(name, weighted());
         if (count != null) {
@@ -430,8 +429,8 @@ public final class FilterPanel {
 
     /** An accented action of an open section, under its choices. */
     public void action(LinearLayout into, CharSequence label, Runnable run) {
-        TextView action = text(label, 14, android.R.attr.colorAccent);
-        action.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        TextView action = text(label, 14, android.R.attr.textColorLink);
+        action.setTypeface(Faces.MEDIUM);
         int start = dimen(R.dimen.item_padding) * 2 + dimen(R.dimen.item_icon);
         action.setPadding(start, host.dp(10), dimen(R.dimen.item_padding), host.dp(10));
         action.setBackgroundResource(
@@ -446,8 +445,8 @@ public final class FilterPanel {
      */
     public void action(LinearLayout into, CharSequence label, int glyph, Runnable run) {
         LinearLayout row = choice(glyph, true, 0);
-        TextView action = text(label, 14, android.R.attr.colorAccent);
-        action.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        TextView action = text(label, 14, android.R.attr.textColorLink);
+        action.setTypeface(Faces.MEDIUM);
         row.addView(action, weighted());
         row.setOnClickListener(view -> run.run());
         into.addView(row);
@@ -467,10 +466,7 @@ public final class FilterPanel {
         pillsRow.setVisibility(pills.getChildCount() > 0 ? View.VISIBLE : View.GONE);
         button.setImageTintList(
                 ColorStateList.valueOf(
-                        host.resolveColor(
-                                active
-                                        ? android.R.attr.colorAccent
-                                        : android.R.attr.textColorPrimary)));
+                        host.getColor(active ? R.color.accent_mark : R.color.ink)));
     }
 
     /** Opens the panel, its height growing. */
@@ -550,10 +546,7 @@ public final class FilterPanel {
         box.setImageResource(glyph);
         box.setImageTintList(
                 ColorStateList.valueOf(
-                        host.resolveColor(
-                                on
-                                        ? android.R.attr.colorAccent
-                                        : android.R.attr.textColorSecondary)));
+                        host.getColor(on ? R.color.accent_mark : R.color.divider)));
         LinearLayout row = row(indent);
         int icon = dimen(R.dimen.item_icon);
         row.addView(box, new LinearLayout.LayoutParams(icon, icon));

@@ -5,43 +5,44 @@
 //!
 //! A native call builds a client, runs one operation and drops it, the
 //! Java transport owning the sockets (one per origin, TLS included) and
-//! the bridge naming the URL each yield wants. [`throttle`] paces and
-//! retries HTTP, [`trust`] guards credentials and redirects.
+//! the bridge naming the URL each yield wants. [`net`] is the catalogue's
+//! net module over it ([`Client::app`]), [`http`] runs io-http's exchanges,
+//! [`throttle`] paces and retries HTTP, [`trust`] guards credentials and
+//! redirects.
 //!
 //! [`webdav`], [`msgraph`] and [`jmap`] hold the backends serving several
 //! domains, each domain adding its verbs in its own file.
 
-#[cfg(test)]
-pub mod fake;
+pub mod http;
 pub mod jmap;
 pub mod msgraph;
+pub mod net;
+#[cfg(test)]
+pub mod script;
 pub mod throttle;
 pub mod trust;
 pub mod webdav;
 
-use core::error::Error as StdError;
-use std::{collections::HashSet, thread, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
-use io_webdav::{
-    coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-    rfc4918::coroutine::WebdavRedirectYield,
-};
-use jiff::Timestamp;
+use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
+use log::debug;
 use percent_encoding::percent_decode_str;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_string};
 use url::Url;
 
 use crate::{
-    client::{
-        throttle::Exchange,
-        trust::{CrossOrigin, Redirects, refuse_cleartext_credential},
-    },
-    error::{BridgeError, coroutine_error},
+    client::{throttle::Exchange, trust::refuse_cleartext_credential},
+    error::BridgeError,
 };
 
 /// The `User-Agent` of every WebDAV request and of the discovery walk.
 pub const USER_AGENT: &str = concat!("pimalaya-android/", env!("CARGO_PKG_VERSION"));
+
+/// How many of the last octets written a client keeps ([`Client::written`]).
+pub const WRITTEN_TAIL: usize = 5;
 
 /// How a request proves who sends it.
 #[derive(Clone, Copy)]
@@ -69,12 +70,49 @@ impl<'a> Auth<'a> {
             Self::Bearer(token) => token,
         }
     }
+
+    /// The whole `Authorization` value: Basic (RFC 7617) for a login and
+    /// its password, Bearer (RFC 6750) for a token.
+    ///
+    /// A login holding a colon is refused: RFC 7617 section 2 ends the
+    /// user-id at the first one.
+    pub fn authorization(&self) -> Result<SecretString, BridgeError> {
+        let value = match *self {
+            Self::Basic { login, password } => {
+                let password = SecretString::from(password);
+                let basic = HttpAuthBasic::new(login, password);
+                basic.map_err(|err| err.to_string())?.to_authorization()
+            }
+            Self::Bearer(token) => return Ok(Self::bearer(token)),
+        };
+        Ok(SecretString::from(value))
+    }
+
+    /// The Bearer (RFC 6750) `Authorization` value of `token`.
+    pub fn bearer(token: &str) -> SecretString {
+        SecretString::from(HttpAuthBearer::new(token).to_authorization())
+    }
+}
+
+/// The most octets one read asks of the transport.
+pub const READ_CHUNK: usize = 16 * 1024;
+
+/// What one read of a stream handed.
+#[derive(Debug, Eq, PartialEq)]
+pub enum StreamRead {
+    /// This many octets, read into the caller's buffer, zero at the end.
+    Into(usize),
+    /// The first octets of an HTTP answer, read whole to tell whether it
+    /// is throttled ([`Client::http_read`]), maybe past the caller's
+    /// buffer; empty at the end.
+    Whole(Vec<u8>),
 }
 
 /// What the bridge asks of the app: its sockets and its store.
 pub trait Host {
-    /// Reads the next chunk from the stream open on `url`, empty at its end.
-    fn read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError>;
+    /// Reads the next octets from the stream open on `url` into `into`,
+    /// at most its length: how many came, zero at its end.
+    fn read(&mut self, url: &str, into: &mut [u8]) -> Result<usize, BridgeError>;
 
     /// Writes and flushes bytes to the stream open on `url`.
     fn write(&mut self, url: &str, bytes: &[u8]) -> Result<(), BridgeError>;
@@ -100,15 +138,7 @@ pub trait Host {
     fn serve(&mut self, request: &str) -> Result<String, BridgeError>;
 
     /// Waits `delay`, failing when the app stops the call during the wait.
-    fn sleep(&mut self, delay: Duration) -> Result<(), BridgeError> {
-        thread::sleep(delay);
-        Ok(())
-    }
-
-    /// The time now, for `Retry-After` dates and waits to the next minute.
-    fn now(&self) -> Timestamp {
-        Timestamp::now()
-    }
+    fn sleep(&mut self, delay: Duration) -> Result<(), BridgeError>;
 }
 
 /// One native call's client over the [`Host`] serving its I/O.
@@ -125,6 +155,17 @@ pub struct Client<H> {
     pub urgent: bool,
     /// The URLs STARTTLS upgraded ([`Self::starttls`]), open to credentials.
     upgraded: Vec<String>,
+    /// The last octets asked written, at most [`WRITTEN_TAIL`], whatever the
+    /// stream: a final line split over two writes seen whole.
+    written: Vec<u8>,
+}
+
+/// Keeps in `tail` the last [`WRITTEN_TAIL`] octets of what it held
+/// followed by `bytes`.
+fn keep_tail(tail: &mut Vec<u8>, bytes: &[u8]) {
+    tail.extend_from_slice(&bytes[bytes.len().saturating_sub(WRITTEN_TAIL)..]);
+    let excess = tail.len().saturating_sub(WRITTEN_TAIL);
+    tail.drain(..excess);
 }
 
 /// Parses an absolute URL off the JNI wire.
@@ -142,90 +183,20 @@ impl<H: Host> Client<H> {
             gmail_pace: None,
             urgent: false,
             upgraded: Vec::new(),
-        }
-    }
-}
-
-/// WebDAV coroutine runners, routing every yield to the target's stream.
-impl<H: Host> Client<H> {
-    /// Runs a coroutine that follows no redirect against `target`.
-    pub fn run<C, T, E>(&mut self, target: &Url, mut coroutine: C) -> Result<T, BridgeError>
-    where
-        C: WebdavCoroutine<Yield = WebdavYield, Return = Result<T, E>>,
-        E: StdError + 'static,
-    {
-        let mut arg: Option<Vec<u8>> = None;
-
-        loop {
-            match coroutine.resume(arg.as_deref()) {
-                WebdavCoroutineState::Complete(Ok(value)) => return Ok(value),
-                WebdavCoroutineState::Complete(Err(err)) => return Err(coroutine_error(&err)),
-                WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-                    self.http_write(target.as_str(), &bytes)?;
-                    arg = None;
-                }
-                WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-                    arg = Some(self.http_read(target.as_str())?);
-                }
-            }
-        }
-    }
-
-    /// Runs a coroutine that may answer 3xx, rebuilding it per target.
-    ///
-    /// [`Redirects`] bounds the chain: a WebDAV request carries the
-    /// account's credential, so a redirect to another origin is refused.
-    pub fn run_redirect<C, T, E>(
-        &mut self,
-        start: &Url,
-        make: impl Fn(&Url) -> C,
-    ) -> Result<T, BridgeError>
-    where
-        C: WebdavCoroutine<Yield = WebdavRedirectYield, Return = Result<T, E>>,
-        E: StdError + 'static,
-    {
-        let mut redirects = Redirects::new(start, CrossOrigin::Refuse);
-        let mut target = start.clone();
-
-        loop {
-            let mut coroutine = make(&target);
-            let mut arg: Option<Vec<u8>> = None;
-
-            loop {
-                match coroutine.resume(arg.as_deref()) {
-                    WebdavCoroutineState::Complete(Ok(value)) => return Ok(value),
-                    WebdavCoroutineState::Complete(Err(err)) => {
-                        return Err(coroutine_error(&err));
-                    }
-                    WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsWrite(bytes)) => {
-                        self.http_write(target.as_str(), &redirects.request(&bytes))?;
-                        arg = None;
-                    }
-                    WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRead) => {
-                        arg = Some(self.http_read(target.as_str())?);
-                    }
-                    WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRedirect {
-                        url,
-                        ..
-                    }) => {
-                        redirects.follow(&target, &url)?;
-                        target = url;
-                        break;
-                    }
-                }
-            }
+            written: Vec::new(),
         }
     }
 }
 
 /// Transport policy, which every byte read or written passes through.
 impl<H: Host> Client<H> {
-    /// Reads the next chunk from the stream open on `url`.
+    /// Reads the next octets from the stream open on `url` into `into`:
+    /// how many came, zero at its end.
     ///
     /// A failure drops the connection ([`Self::reset`]), so the next use
     /// opens another rather than talking on a dead or desynced one.
-    pub fn read(&mut self, url: &str) -> Result<Vec<u8>, BridgeError> {
-        let read = self.host.read(url);
+    pub fn read(&mut self, url: &str, into: &mut [u8]) -> Result<usize, BridgeError> {
+        let read = self.host.read(url, into);
         if read.is_err() {
             self.reset(url);
         }
@@ -240,6 +211,8 @@ impl<H: Host> Client<H> {
         let upgraded = self.upgraded.iter().any(|done| done == url);
         refuse_cleartext_credential(url, bytes, upgraded)?;
 
+        keep_tail(&mut self.written, bytes);
+
         let written = self.host.write(url, bytes);
         if written.is_err() {
             self.reset(url);
@@ -247,10 +220,16 @@ impl<H: Host> Client<H> {
         written
     }
 
+    /// The last octets asked written, at most [`WRITTEN_TAIL`]: what a
+    /// failed run handed over last.
+    pub fn written(&self) -> &[u8] {
+        &self.written
+    }
+
     /// Drops `url`'s connection, the next use opening another.
     pub fn reset(&mut self, url: &str) {
         self.upgraded.retain(|done| done != url);
-        log::debug!(
+        debug!(
             "connection to {} reset",
             url.split('?').next().unwrap_or(url)
         );
@@ -331,7 +310,19 @@ pub fn url_user(url: &str) -> Result<String, BridgeError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::contact::carddav::normalize_vcard;
+    use crate::{client::keep_tail, contact::carddav::normalize_vcard};
+
+    /// A final dot split across writes still ends what the client wrote, so
+    /// a send lost past it reads as handed over.
+    #[test]
+    fn a_final_dot_split_across_writes_hands_the_message_over() {
+        let mut tail = Vec::new();
+        keep_tail(&mut tail, b"Subject: x\r\n\r\nhi\r\n");
+        keep_tail(&mut tail, b".\r\n");
+        assert_eq!(tail, b"\r\n.\r\n");
+        keep_tail(&mut tail, b"QUIT\r\n");
+        assert_eq!(tail, b"UIT\r\n");
+    }
 
     #[test]
     fn url_user_decodes_the_userinfo_an_address_was_written_into() {

@@ -26,9 +26,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/task_new"
-        android:textColor="?android:attr/textColorPrimary"
-        android:textSize="22sp"
-        android:textStyle="bold" />
+        android:textAppearance="@style/Title.Sheet" />
 
     <EditText
         android:id="@+id/capture_text"
@@ -59,9 +57,9 @@
         android:background="?android:attr/selectableItemBackground"
         android:gravity="center_vertical"
         android:text="@string/capture_add_note"
-        android:textColor="?android:attr/colorAccent"
+        android:textColor="@color/accent_ink"
         android:textSize="14sp"
-        android:textStyle="bold" />
+        android:fontFamily="sans-serif-medium" />
 
     <!-- The GTD state, at most one chip on, none a next action
          (CaptureSheet). -->
@@ -101,7 +99,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:background="@drawable/button_tonal"
+        android:background="@drawable/card_background"
         android:padding="12dp"
         android:textColor="?android:attr/textColorPrimary"
         android:textSize="14sp"
@@ -130,7 +128,7 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:text="@string/capture_no_calendar"
-        android:textColor="?android:attr/colorError"
+        android:textColor="@color/error"
         android:textSize="14sp"
         android:visibility="gone" />
 
@@ -150,19 +148,17 @@
 
         <Button
             android:id="@+id/capture_cancel"
-            style="?android:attr/borderlessButtonStyle"
+            style="@style/DialogButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="@android:string/cancel" />
 
         <Button
             android:id="@+id/capture_save"
-            style="?android:attr/borderlessButtonStyle"
+            style="@style/DialogButton.Main"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/capture_save"
-            android:textColor="?android:attr/colorAccent"
-            android:textStyle="bold" />
+            android:text="@string/capture_save" />
 
     </LinearLayout>
 

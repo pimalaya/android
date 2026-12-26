@@ -20,7 +20,7 @@
             android:layout_width="@dimen/spinner"
             android:layout_height="@dimen/spinner"
             android:importantForAccessibility="no"
-            android:indeterminateTint="?android:attr/colorAccent"
+            android:indeterminateTint="@color/accent_mark"
             android:visibility="gone" />
 
         <ImageView
@@ -43,6 +43,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
             android:maxLines="1"
             android:textColor="?android:attr/textColorPrimary"
             android:textSize="15sp" />

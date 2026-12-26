@@ -350,7 +350,7 @@ public final class SyncCoordinator implements MailSync {
                             one == null ? "" : one.accountEmail,
                             changes.actions()));
         }
-        new AlertDialog.Builder(host)
+        new AlertDialog.Builder(host, R.style.AppNotice)
                 .setTitle(R.string.sync_waiting_title)
                 .setMessage(rows.toString())
                 .setPositiveButton(android.R.string.ok, null)
@@ -1049,7 +1049,7 @@ public final class SyncCoordinator implements MailSync {
         List<MailFill.Queue> queues = new ArrayList<>();
         List<String> emails = new ArrayList<>();
         for (AccountEntry account : passes.accountsFor(PimDomain.MAIL)) {
-            MailFill.Queue queue = new MailFill.Queue(fillHost(account.email));
+            MailFill.Queue queue = new MailFill.Queue(host, mail, account.email);
             WorkerPool<MailSession> pool = listingPool(account);
             String accountId = passes.accountIdOf(account.email);
             queues.add(queue);
@@ -1061,7 +1061,7 @@ public final class SyncCoordinator implements MailSync {
                                     new WorkerPool.Source() {
                                         @Override
                                         public String next() {
-                                            MailStore.Edge edge = queue.take();
+                                            MailStore.Edge edge = queue.take(fillAllowed());
                                             if (edge == null) {
                                                 return null;
                                             }
@@ -1099,7 +1099,7 @@ public final class SyncCoordinator implements MailSync {
             Log.d(
                     "pimalaya",
                     "mail fill " + AccountEntry.redacted(emails.get(index)) + ": "
-                            + queues.get(index).outcome());
+                            + queues.get(index).outcome(fillAllowed()));
         }
         closePools(listingPools);
         listing.set(false);
@@ -1111,34 +1111,6 @@ public final class SyncCoordinator implements MailSync {
         if (!bodying.get() && !listing.get()) {
             host.postAlive(() -> screens.dock().filling(false));
         }
-    }
-
-    /** One account's fill queue's reach: what it may do now, its mailboxes. */
-    private MailFill.Host fillHost(String accountEmail) {
-        return new MailFill.Host() {
-            @Override
-            public boolean allowed() {
-                return fillAllowed();
-            }
-
-            @Override
-            public List<MailStore.Edge> edges() {
-                // NOTE: an account that is off syncs nothing, the
-                // background fill included, nor does a mailbox the filter
-                // unticks; one stepped through account-wide (Gmail, JMAP)
-                // holds what its steps brought.
-                MergedFilter filter = MergedFilter.of(host, PimDomain.MAIL);
-                List<MailStore.Edge> edges = mail.edges();
-                edges.removeIf(
-                        edge ->
-                                !edge.accountEmail.equals(accountEmail)
-                                        || edge.allMail
-                                        || !filter.chosen(edge.collection)
-                                        || !AccountActivation.enabled(
-                                                host, edge.accountEmail));
-                return edges;
-            }
-        };
     }
 
     /** The body step's reach: the network rule, the pools, the progress. */
